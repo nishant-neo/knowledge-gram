@@ -1,0 +1,107 @@
+site_name: PyTorch Optimization
+site_description: PyTorch performance, Triton kernels, and an end-to-end LLM pretraining path.
+site_url: https://nishant-neo.github.io/knowledge-gram/
+repo_url: https://github.com/nishant-neo/knowledge-gram
+edit_uri: edit/main/pytorch_optimization_book/
+docs_dir: pytorch_optimization_book
+
+theme:
+  name: material
+  font: false
+  features:
+    - navigation.sections
+    - navigation.footer
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+plugins:
+  - search
+
+markdown_extensions:
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.highlight
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+extra_javascript:
+  - assets/javascripts/mathjax.js
+  - https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-mml-chtml.js
+
+validation:
+  nav:
+    omitted_files: warn
+  links:
+    anchors: warn
+
+nav:
+  - Home: README.md
+  - "Part I: Build the mental model":
+      - "00. Tensors, models, and one training step": chapters/00_tensor_and_model_primer.md
+      - "01. How PyTorch actually executes": chapters/01_execution_and_autograd_runtime.md
+      - "02. Hardware and cost models": chapters/02_hardware_and_cost_models.md
+      - "03. Measurement and experimental design": chapters/03_measurement_and_experiments.md
+      - "04. Profiling and bottleneck diagnosis": chapters/04_profiling_and_diagnosis.md
+  - "Part II: Optimize ordinary PyTorch first":
+      - "05. Tensor layouts and vectorization": chapters/05_tensor_layouts_and_vectorization.md
+      - "06. Autograd and training loops": chapters/06_autograd_and_training_loops.md
+      - "07. Precision, numerical error, and AMP": chapters/07_precision_and_amp.md
+      - "08. Compilation with torch.compile": chapters/08_torch_compile.md
+      - "09. Memory, allocation, and checkpointing": chapters/09_memory_and_checkpointing.md
+  - "Part III: Optimize the surrounding system":
+      - "10. The input and data pipeline": chapters/10_data_pipeline.md
+      - "11. Transfers, streams, and CUDA graphs": chapters/11_transfers_streams_and_graphs.md
+      - "12. Inference, attention, and quantization": chapters/12_inference_attention_and_quantization.md
+      - "13. Distributed training": chapters/13_distributed_training.md
+      - "14. Production performance engineering": chapters/14_production_performance.md
+  - "Part IV: Triton as an optimization tool":
+      - "15. The Triton programming model": chapters/15_triton_programming_model.md
+      - "16. Triton memory and reductions": chapters/16_triton_memory_and_reductions.md
+      - "17. Fusion, softmax, and normalization": chapters/17_triton_fusion_and_normalization.md
+      - "18. Tiled matrix multiplication and tuning": chapters/18_triton_matmul_and_tuning.md
+      - "19. Debugging, profiling, and inspecting kernels": chapters/19_triton_debugging_and_profiling.md
+      - "20. Backward kernels, autograd, and custom operators": chapters/20_triton_backward_and_custom_ops.md
+      - "21. Advanced Triton patterns": chapters/21_triton_advanced_patterns.md
+      - "22. Fused attention in Triton": chapters/22_triton_fused_attention.md
+      - "Lab 1: vector addition and softmax": labs/01_triton_vector_add_softmax.md
+      - "Lab 2: reductions and layer normalization": labs/02_triton_reductions_and_layernorm.md
+      - "Lab 3: matrix multiplication and benchmarking": labs/03_triton_matmul_and_benchmarking.md
+  - "Part V: Scale and serve":
+      - "23. Optimizer steps and fused updates": chapters/23_fused_optimizers.md
+      - "24. Tensor, sequence, and pipeline parallelism": chapters/24_tensor_and_pipeline_parallelism.md
+      - "25. LLM serving systems": chapters/25_llm_serving_systems.md
+  - "Part VI: Synthesize and demonstrate mastery":
+      - "26. Retrieval optimization case study": chapters/26_retrieval_case_study.md
+      - "27. Capstones and mastery checks": chapters/27_capstones_and_mastery.md
+  - "Part VII: LLM pretraining":
+      - "28. Pretrain a decoder-only Transformer": chapters/28_decoder_pretraining.md
+      - "29. Build a pretraining corpus": chapters/29_pretraining_data.md
+      - "30. Plan compute, tokens, and memory": chapters/30_pretraining_compute_budget.md
+      - "31. Launch, observe, and recover a multi-node run": chapters/31_multinode_training_and_recovery.md
+      - "32. Diagnose instability and evaluate progress": chapters/32_pretraining_stability_and_eval.md
+      - "33. Capstone: From a tiny decoder to a cluster pilot": chapters/33_pretraining_capstone.md
+  - Appendices:
+      - "A. Glossary and mathematical toolkit": appendices/a_glossary_and_math.md
+      - "B. Correctness and benchmark recipes": appendices/b_correctness_and_benchmark_recipes.md
+      - "C. Experiment workbook and checklists": appendices/c_experiment_workbook.md
+      - "D. Sources, setup, and compatibility": appendices/d_sources_and_compatibility.md

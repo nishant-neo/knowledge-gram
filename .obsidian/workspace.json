@@ -1,0 +1,255 @@
+{
+  "main": {
+    "id": "1dde9c34d3d3e70e",
+    "type": "split",
+    "children": [
+      {
+        "id": "ef24dcb40a96d2e5",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "fdcbac05a7221d4e",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "Walmart/Data/Search Data.md",
+                "mode": "source",
+                "source": false
+              },
+              "icon": "lucide-file",
+              "title": "Search Data"
+            }
+          },
+          {
+            "id": "14f4c2ab1efd9e4a",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "pytorch_optimization_book/chapters/06_autograd_and_training_loops.md",
+                "mode": "source",
+                "source": false
+              },
+              "icon": "lucide-file",
+              "title": "06_autograd_and_training_loops"
+            }
+          },
+          {
+            "id": "c41471d443b9d157",
+            "type": "leaf",
+            "state": {
+              "type": "release-notes",
+              "state": {
+                "currentVersion": "1.14.4"
+              },
+              "icon": "lucide-book-up",
+              "title": "Release Notes 1.14.4"
+            }
+          },
+          {
+            "id": "1e75921c547e3884",
+            "type": "leaf",
+            "state": {
+              "type": "markdown",
+              "state": {
+                "file": "Papers/Representative LLMs/10. ANCE.md",
+                "mode": "source",
+                "source": false
+              },
+              "icon": "lucide-file",
+              "title": "10. ANCE"
+            }
+          }
+        ],
+        "currentTab": 1
+      }
+    ],
+    "direction": "vertical"
+  },
+  "left": {
+    "id": "00e0a49dce700a7b",
+    "type": "split",
+    "children": [
+      {
+        "id": "c9f89e6e5aa7bdce",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "3171fe156bc17623",
+            "type": "leaf",
+            "state": {
+              "type": "file-explorer",
+              "state": {
+                "sortOrder": "alphabetical",
+                "autoReveal": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-folder-closed",
+              "title": "Files"
+            }
+          },
+          {
+            "id": "916da4c7f8c8c225",
+            "type": "leaf",
+            "state": {
+              "type": "search",
+              "state": {
+                "query": "",
+                "matchingCase": false,
+                "explainSearch": false,
+                "collapseAll": false,
+                "extraContext": false,
+                "sortOrder": "alphabetical"
+              },
+              "icon": "lucide-search",
+              "title": "Search"
+            }
+          },
+          {
+            "id": "22dd9ad87885844e",
+            "type": "leaf",
+            "state": {
+              "type": "bookmarks",
+              "state": {},
+              "icon": "lucide-bookmark",
+              "title": "Bookmarks"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "horizontal",
+    "width": 468.01953125
+  },
+  "right": {
+    "id": "8842da1c146232d7",
+    "type": "split",
+    "children": [
+      {
+        "id": "17c16c40da2104f5",
+        "type": "tabs",
+        "children": [
+          {
+            "id": "4430a0ba735d2f5c",
+            "type": "leaf",
+            "state": {
+              "type": "backlink",
+              "state": {
+                "file": "Generative Recommendations Systems.md",
+                "collapseAll": false,
+                "extraContext": false,
+                "sortOrder": "alphabetical",
+                "showSearch": false,
+                "searchQuery": "",
+                "backlinkCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-coming-in",
+              "title": "Backlinks for Generative Recommendations Systems"
+            }
+          },
+          {
+            "id": "24dda341178e604b",
+            "type": "leaf",
+            "state": {
+              "type": "outgoing-link",
+              "state": {
+                "file": "Generative Recommendations Systems.md",
+                "linksCollapsed": false,
+                "unlinkedCollapsed": true
+              },
+              "icon": "links-going-out",
+              "title": "Outgoing links from Generative Recommendations Systems"
+            }
+          },
+          {
+            "id": "9bdf1c735624cde7",
+            "type": "leaf",
+            "state": {
+              "type": "tag",
+              "state": {
+                "sortOrder": "frequency",
+                "useHierarchy": true,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-tags",
+              "title": "Tags"
+            }
+          },
+          {
+            "id": "c2c9593a117e3014",
+            "type": "leaf",
+            "state": {
+              "type": "outline",
+              "state": {
+                "file": "Generative Recommendations Systems.md",
+                "followCursor": false,
+                "showSearch": false,
+                "searchQuery": ""
+              },
+              "icon": "lucide-list",
+              "title": "Outline of Generative Recommendations Systems"
+            }
+          }
+        ]
+      }
+    ],
+    "direction": "horizontal",
+    "width": 300,
+    "collapsed": true
+  },
+  "left-ribbon": {
+    "hiddenItems": {
+      "bases:Create new base": false,
+      "switcher:Open quick switcher": false,
+      "graph:Open graph view": false,
+      "canvas:Create new canvas": false,
+      "daily-notes:Open today's daily note": false,
+      "templates:Insert template": false,
+      "command-palette:Open command palette": false
+    }
+  },
+  "active": "14f4c2ab1efd9e4a",
+  "lastOpenFiles": [
+    "site/search/search_index.json",
+    "site/search",
+    "site/labs/03_triton_matmul_and_benchmarking/index.html",
+    "site/labs/03_triton_matmul_and_benchmarking",
+    "site/labs/02_triton_reductions_and_layernorm/index.html",
+    "site/labs/02_triton_reductions_and_layernorm",
+    "site/labs/01_triton_vector_add_softmax/index.html",
+    "site/labs/01_triton_vector_add_softmax",
+    "site/labs",
+    "site/chapters/33_pretraining_capstone/index.html",
+    "site/chapters/33_pretraining_capstone",
+    "site/assets/images/favicon.png",
+    "pytorch_optimization_book/chapters/33_pretraining_capstone.md",
+    "pytorch_optimization_book/chapters/32_pretraining_stability_and_eval.md",
+    "pytorch_optimization_book/chapters/31_multinode_training_and_recovery.md",
+    "pytorch_optimization_book/chapters/30_pretraining_compute_budget.md",
+    "pytorch_optimization_book/chapters/29_pretraining_data.md",
+    "pytorch_optimization_book/chapters/28_decoder_pretraining.md",
+    "pytorch_optimization_book/chapters/19_triton_debugging_and_profiling.md",
+    "pytorch_optimization_book/labs/03_triton_matmul_and_benchmarking.md",
+    "pytorch_optimization_book/chapters/21_triton_advanced_patterns.md",
+    "pytorch_optimization_book/chapters/23_fused_optimizers.md",
+    "pytorch_optimization_book/labs/02_triton_reductions_and_layernorm.md",
+    "pytorch_optimization_book/chapters/25_llm_serving_systems.md",
+    "pytorch_optimization_book/chapters/20_triton_backward_and_custom_ops.md",
+    "pytorch_optimization_book/chapters/24_tensor_and_pipeline_parallelism.md",
+    "pytorch_optimization_book/chapters/22_triton_fused_attention.md",
+    "pytorch_optimization_book/chapters/27_capstones_and_mastery.md",
+    "pytorch_optimization_book/chapters/26_retrieval_case_study.md",
+    "pytorch_optimization_book/chapters/05_tensor_layouts_and_vectorization.md",
+    "pytorch_optimization_book/chapters/04_profiling_and_diagnosis.md",
+    "pytorch_optimization_book/chapters/03_measurement_and_experiments.md",
+    "pytorch_optimization_book/chapters/02_hardware_and_cost_models.md",
+    "pytorch_optimization_book/chapters/01_execution_and_autograd_runtime.md",
+    "pytorch_optimization_book/chapters/00_tensor_and_model_primer.md",
+    "Core ML/Relevance/Losses/Ranking Losses, Cross-Encoder vs Bi-Encoder.md",
+    "Core ML/Relevance/Bi-Encoder Distillation from a Teacher Model.md"
+  ]
+}
