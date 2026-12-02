@@ -7,19 +7,42 @@ tags: [pytorch, optimization, tensors, layout, vectorization]
 
 [Book](../README.md) | [Previous](./04_profiling_and_diagnosis.md) | [Next](./06_autograd_and_training_loops.md)
 
-An expression can be cheap to construct and expensive to consume. Transposing a matrix usually moves no elements; multiplying the transposed matrix still requires reading them in an order a backend must support. Optimization therefore starts with two questions: **What storage exists? How will the next operator access it?** Shape alone answers neither.
+In [chapter 04](./04_profiling_and_diagnosis.md), the row-by-row classifier needed a `stack` to put its results into one tensor. Stacking creates a new set of stored values. But when we wrote `features @ weight.T` in [chapter 01](./01_execution_and_autograd_runtime.md), did `.T` also copy the weights? Usually it doesn't: a transpose can keep the values in place and tell PyTorch to read them in a different order.
+
+We'll first trace a tiny tensor by hand, then use the same reasoning to decide when reshaping copies and why broadcasting can still create a large result. The important distinction is between **viewing the same stored values differently** and **allocating space for new values**.
 
 Examples use APIs available since PyTorch 2.9 and were re-run on PyTorch 2.15 (CPU). Standalone examples require PyTorch and run on CPU; they are illustrations and correctness checks, not measured performance results.
 
 ## 5.1 Shape describes coordinates; strides describe addresses
 
-A dense strided tensor combines storage, dtype, shape, strides, and a storage offset. For an index vector $i$, its element address is
+**A stride tells you how many storage slots to move when you increase one index by 1 and leave the other indices unchanged.** There's one stride per dimension. Shape tells you how many rows and columns you can index; strides tell you where to find their values in memory. PyTorch reports strides in **elements**, not bytes.
+
+Imagine the three rows below laid out one after the other in memory. Which value is one column to the right of `5`? Which is one row below it?
+
+```text
+0  1  2  3
+4  5  6  7
+8  9 10 11
+```
+
+These numbers are stored as one flat sequence: `0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11`. Starting at `5`, moving right takes one storage slot (to `6`); moving down takes four (to `9`). PyTorch lists the row stride first and the column stride second, so this tensor's `.stride()` returns `(4, 1)`.
+
+Now transpose the table. The first row becomes `0, 4, 8`. Moving right now takes four slots, and moving down takes one. The shape changes from `(3, 4)` to `(4, 3)`, and the strides swap from `(4, 1)` to `(1, 4)`. **The flat sequence in memory hasn't moved.** Only the instructions for finding a value have changed.
+
+Try finding `6` both ways, counting from storage slot zero:
+
+| Tensor | Where `6` appears | How to find its storage slot |
+| --- | --- | --- |
+| Original | `[1, 2]` | `1 × 4 + 2 × 1 = 6` |
+| Transpose | `[2, 1]` | `2 × 1 + 1 × 4 = 6` |
+
+Both indices reach the **same storage slot**. The code below tests this by changing that slot through the transpose and checking the original.
+
+More generally, a dense strided tensor can start partway into its storage. That starting slot is its **storage offset**. In the following formula, $i_k$ is the index along dimension $k$ and $s_k$ is its stride. Multiply the resulting slot number by the element size to get a byte offset:
 
 $$
 \text{storage base}+\text{element size}\left(\text{offset}+\sum_k i_k s_k\right).
 $$
-
-Strides and offsets are measured in **elements**, not bytes. A contiguous `(3, 4)` FP32 matrix has strides `(4, 1)`: advancing one row advances sixteen bytes. Its transpose has shape `(4, 3)` and strides `(1, 4)`. Coordinate `(2, 1)` in that transpose addresses element six, the original coordinate `(1, 2)`.
 
 **Standalone example - aliasing versus packing:**
 

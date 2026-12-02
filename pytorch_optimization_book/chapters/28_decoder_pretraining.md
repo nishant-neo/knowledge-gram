@@ -7,11 +7,25 @@ tags: [pytorch, llm, pretraining]
 
 [Contents](../README.md) | [Previous](./27_capstones_and_mastery.md) | [Next](./29_pretraining_data.md)
 
-The goal is to train a **base model** by predicting the next token, not to fine-tune an existing model or build a chat assistant. Begin with a model small enough to debug in FP32. The distributed and Triton techniques in earlier chapters should preserve the behavior of this reference, not hide a different objective.
+Our first classifier predicted one label per row. A language model does something familiar, but at every position: given the text up to here, predict which piece comes next. A **token** is one piece of text represented by an integer ID. There is one class score per possible next token, just as the first classifier had one score per class.
+
+We'll train a **base model**, meaning a model that learns this prediction task before any instruction tuning. A **decoder-only Transformer** is the model we'll use: it can look at earlier tokens and the current one, but not later ones. That restriction is called **causal** attention. Otherwise the model could read the answer from the next position rather than learn to predict it.
+
+Read this chapter in three steps: first line up inputs and targets, then follow one batch through the model, then run and restart the CPU example. There is no need to write an attention kernel or set up multiple GPUs yet. Later chapters will replace the synthetic data and scale the workload without losing this reference.
 
 ## The prediction contract
 
-For tokens `[BOS, red, blue, EOS]`, feed `[BOS, red, blue]` and score `[red, blue, EOS]`. Split the input and target once: if a framework computes its own label shift, don't shift again. The logit at position $t$ may depend on the input through $t$, but not on anything later. The loss is the sum of negative log probabilities of eligible targets divided by the number of eligible targets. Padding and any deliberately excluded document transitions contribute neither loss nor denominator. Causal visibility and label eligibility are separate masks.
+Use `BOS` for the beginning of a sequence and `EOS` for its end. For `[BOS, red, blue, EOS]`, line up the input and the answer one position later:
+
+| What the model can see | Target to predict |
+| --- | --- |
+| `BOS` | `red` |
+| `BOS red` | `blue` |
+| `BOS red blue` | `EOS` |
+
+We can train all three predictions in one forward pass. We feed `[BOS, red, blue]`, use a causal mask to limit what each position sees, and compare the scores to `[red, blue, EOS]`. Like the classifier, we use cross-entropy, averaging over the targets we want to score. Padding and excluded document transitions don't count in that average. The rule about **what the model can see** and the rule about **what it is graded on** are separate. If a framework shifts the labels internally, don't shift them again.
+
+For one batch, start with a table of token IDs of shape `(batch, positions)`. An **embedding** turns each ID into a vector. The Transformer blocks mix information from allowed positions and update those vectors. Finally a linear layer, the **vocabulary head**, turns each vector into scores of shape `(batch, positions, vocabulary_size)`. On a first pass, remember that flow; use the table below to look up the names as you read the code.
 
 | Component | What it does | What to check |
 | --- | --- | --- |

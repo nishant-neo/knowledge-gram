@@ -7,7 +7,9 @@ tags: [pytorch, optimization, autograd, training, gradients]
 
 [Book](../README.md) | [Previous](./05_tensor_layouts_and_vectorization.md) | [Next](./07_precision_and_amp.md)
 
-A training loop specifies an optimization algorithm, not merely a sequence of kernels. Moving a gradient reset, changing a loss denominator, or retaining a tensor can change both the answer and the resource budget. The useful unit of reasoning is an **optimizer update**: which examples contribute, which derivative is accumulated, and which state changes exactly once?
+In [chapter 00](./00_tensor_and_model_primer.md), the classifier scored 32 examples, called `backward()` once, and updated its weights once. Suppose only 20 examples fit at a time. Can we run the first 20 and the last 12 separately and still make the same update? Think about which lines we should repeat and which should run only once.
+
+We'll follow what `backward()` keeps and clears, then use that to split a batch without changing its objective. There's a second detail besides where to call `zero_grad()`: if you average each chunk separately and give both averages equal weight, a row in the smaller chunk counts more. The [worked accumulation example](#64-accumulate-the-intended-objective-including-the-tail) shows how to check both the gradient and the resulting update against a one-batch reference.
 
 Examples use APIs available since PyTorch 2.9 and were re-checked on PyTorch 2.15. The standalone script below requires only PyTorch on CPU; its comparisons are intended for execution in a PyTorch-equipped environment.
 

@@ -7,7 +7,9 @@ tags: [pytorch, optimization, compilation, dynamo, inductor]
 
 [Book](../README.md) | [Previous](./07_precision_and_amp.md) | [Next](./09_memory_and_checkpointing.md)
 
-Eager execution dispatches operations as Python reaches them. A compiler can see a larger region, remove intermediate traffic, combine suitable work, and reduce repeated dispatch. It also introduces tracing, generated code, caches, and assumptions that must remain valid. Compilation is useful when those costs are repaid by the workload actually executed--not merely when a decorator succeeds.
+Imagine `y = x.square() + 1`. In eager PyTorch, the square is one operation and the addition is another. A compiler looking at both together might compute each final value without first writing a whole tensor of squares. Combining operations this way is called **fusion**. It is an opportunity, not a promise: the compiler might choose a different implementation, and it has to spend time setting it up.
+
+We'll follow what happens on the first call, what PyTorch can reuse on the next call, and what happens if the input shape changes. Then we'll compare results and timing against eager execution. Keep first-call time separate from repeated-call time, just as in [chapter 03](./03_measurement_and_experiments.md).
 
 API statements were checked against PyTorch 2.15.0 sources. Backend availability and generated kernels depend on the installed build, compiler toolchain, device, and release.
 

@@ -7,13 +7,17 @@ tags: [pytorch, optimization, data-loading, sampling]
 
 [Book](../README.md) | [Previous](./09_memory_and_checkpointing.md) | [Next](./11_transfers_streams_and_graphs.md)
 
-A fast accelerator cannot compensate for missing batches. The input pipeline converts stored records into the exact tensors the model expects: read, decompress, decode, augment, collate, optionally pin, and transfer. Optimization must preserve the identity, frequency, order constraints, labels, and weighting of examples. Silently skipping expensive records can improve throughput while changing the learning problem.
+Until now, our classifier could reuse one batch already in memory. A real job needs the next batch before it can run the next forward pass. Follow a single example: read its stored record, turn the bytes into values the model understands (**decode**), and combine it with other examples into a batch (**collate**). Then transfer the batch if the model lives on a GPU. Those steps make up the **input pipeline**.
+
+We'll first ask which step is making the model wait, then build a CPU loader that turns uneven lists into a batch. Only after that will we add workers and ask whether they help. Faster loading must still preserve which examples and labels the model sees; silently skipping expensive records changes the training problem.
 
 The central distinction is **latency of one batch versus production interval between batches**. A batch might take 40 milliseconds to prepare, yet several workers can collectively produce one every 10 milliseconds. Conversely, a full prefetch queue can temporarily hide a producer that is too slow. Measure beyond its initial contents.
 
 > **Assumptions and evidence.** Examples use public PyTorch APIs checked against the official **v2.15.0** sources below. The standalone script needs PyTorch, but not CUDA; its assertions check coverage and masks, not speed. These are teaching examples, not PyTorch benchmarks.
 
 ## 10.1 Model the stages before adding workers
+
+Imagine the CPU spends 24 ms preparing a batch and the GPU spends 8 ms consuming it. With one worker and overlap, the GPU still waits for the CPU; with enough workers, the GPU may become the limit instead. The rule inside the formula below is the same one we used in [chapter 01's overlap example](./01_execution_and_autograd_runtime.md#5-find-the-path-that-sets-the-step-time): when stages run side by side, the slowest sustained stage sets the pace.
 
 Let a batch require $D$ compressed bytes, storage bandwidth $B_s$, CPU decoding/collation work $C$ CPU-seconds, effective worker parallelism $W$, pinning time $t_p$, transfer time $t_h$, and device time $t_g$. An optimistic steady-state bound is
 

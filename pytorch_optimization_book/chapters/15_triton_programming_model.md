@@ -9,7 +9,11 @@ tags: [triton, gpu, kernels, foundations]
 
 ## Why Triton appears this late
 
-Triton is a language and compiler for writing custom GPU computations, using Python syntax and operations on logical blocks of values. It is not NVIDIA Triton Inference Server, and it does not make arbitrary Python code run efficiently on a GPU.
+In the first chapters, we asked PyTorch to do the math and let it choose the GPU code. Now we'll write the GPU code for one deliberately simple operation: add two lists of numbers, element by element. The addition isn't the lesson. The lesson is how to divide the work, keep each worker in bounds, and check its result against `a + b` in PyTorch.
+
+**Triton** is a language and compiler for writing GPU computations using Python syntax. Instead of describing what every individual thread does, we usually describe what happens to a **tile**, a group of values treated as one unit. Triton isn't NVIDIA Triton Inference Server, and it doesn't turn arbitrary Python into GPU code.
+
+First separate the code that launches work from the code that runs on the GPU. Then work through the example with ten numbers below. Once you can say which program writes the last output, you're ready to open the vector-add lab; the later specialization details can wait.
 
 The preceding chapters are prerequisites because a kernel is only one possible intervention. If data loading dominates, a faster kernel cannot supply missing input. If compiled PyTorch already fuses the region well, a hand-written implementation adds maintenance without necessarily adding performance. If an algorithm performs unnecessary all-pairs work, eliminating that work can matter more than accelerating it.
 
@@ -40,6 +44,16 @@ A logical tile of 1,024 elements does not mean 1,024 explicitly indexed GPU thre
 This is Triton's productivity advantage and a source of beginner mistakes. You control which data a program owns and how it is addressed, while the compiler handles much of the fine-grained execution mapping. You still own bounds, races, layouts, and resource trade-offs.
 
 ## Prove ownership before writing a kernel
+
+Suppose there are ten output positions and each Triton program handles four. Lay out the jobs on paper first:
+
+| Program | Positions it describes | Positions it may actually read and write |
+| --- | --- | --- |
+| 0 | 0, 1, 2, 3 | 0, 1, 2, 3 |
+| 1 | 4, 5, 6, 7 | 4, 5, 6, 7 |
+| 2 | 8, 9, 10, 11 | 8, 9 |
+
+Nothing exists at positions 10 and 11. A **mask** is a keep-or-skip test that tells the load and store not to touch those positions. Also notice that each real position is assigned to exactly one program. That's **ownership**: program 2, and only program 2, writes output 9. Once you can check that on paper, the general rule is the same idea written with symbols.
 
 For vector length `N` and tile width `B`, launch `ceil(N/B)` programs. Program `p` handles logical indices `pB + lane`, for `lane` in `[0, B)`, and accesses memory only when the index is below `N`.
 

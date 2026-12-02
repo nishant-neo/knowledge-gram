@@ -9,7 +9,9 @@ tags: [retrieval, case-study, inference, methodology]
 
 ## Scope and evidence
 
-The repository context includes retrieval evaluation involving request histories, candidate items, embedding-based scoring, model inference, and writing joined results. This chapter uses that kind of workload as a teaching case.
+Imagine a search system has already found 100 possible matches for a request. Now it needs to score those 100 candidates, not compare every request with every item in the catalog. For this chapter, an **embedding** is a vector of numbers representing a request or an item, and the scoring step compares the vectors for the pairs we were asked to score.
+
+We'll follow one batch from the list of requested pairs to the scores we write out. The first decision isn't which GPU kernel to use. It's which pairs we must score at all. Then we'll estimate the memory, establish a reference, and use the benchmark and profiler habits from [chapters 03](./03_measurement_and_experiments.md) and [04](./04_profiling_and_diagnosis.md) to decide where to look for gains.
 
 It does **not** claim that a particular repository function has been profiled, that a proposed rewrite is applicable without inspection, or that any speedup below was measured. The numbers are explicitly hypothetical. The objective is to practice moving from an application contract to a defensible experiment.
 

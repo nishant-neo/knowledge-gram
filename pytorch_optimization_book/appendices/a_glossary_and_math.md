@@ -33,10 +33,11 @@ Use this as a reference while reading, not as a substitute for deriving the exam
 
 ## Execution and systems vocabulary
 
+For the GPU hardware and thread hierarchy, see [GPU terminology](#gpu-terminology).
+
 | Term | Meaning and common confusion |
 | --- | --- |
-| Dispatcher | Selects operator implementations based on properties such as device and dtype. |
-| Kernel | A device computation launched over parallel workers. One framework operator can launch multiple kernels. |
+| Dispatcher | Routes an operator call to implementations using information such as the tensor's device and layout. |
 | Launch overhead | Cost of arranging/enqueuing work, important for small kernels. |
 | Stream | Ordered queue of device work. Separate streams need explicit dependencies where required. |
 | Event | A device ordering/timing object; scope and stream placement determine its meaning. |
@@ -48,11 +49,28 @@ Use this as a reference while reading, not as a substitute for deriving the exam
 | Tail latency | High-quantile latency, such as p95/p99, under a specified workload and sampling policy. |
 | Cold start | Initialization or first-use costs before the warmed path exists. |
 | Warm-up | Deliberate preparation before a steady-state measurement; not permission to hide production-relevant cold costs. |
-| Occupancy | Resident work relative to a hardware limit. More is not automatically better. |
-| Coalescing | Combining nearby workers' memory accesses into efficient transactions where the hardware permits. |
 | Spill | Live values placed in a slower memory level because a faster resource is insufficient. |
 | Arithmetic intensity | Operations per byte at a specified memory level. |
 | Roofline | A bound relating attainable compute rate to compute peak, bandwidth, and intensity. |
+
+## GPU terminology
+
+Start by separating **the work you launch** (threads and blocks) from **the hardware that runs it** (SMs). NVIDIA hardware groups the threads within a block into warps.
+
+| Term | What it means |
+| --- | --- |
+| CUDA | NVIDIA's software platform for GPU computing. It isn't the GPU itself. |
+| GPU kernel | A function launched on the GPU. Its threads run the same code, often on different pieces of data. One PyTorch operator can launch multiple kernels. |
+| GPU thread | One logical worker running kernel code. It can use its index to pick a piece of data. It isn't a physical core. |
+| Warp | A group of 32 threads from the same block that NVIDIA hardware schedules together. A thread's position in the warp is its **lane**. |
+| Thread block | A group of threads that all run on the same SM. You choose the block size when launching a CUDA kernel; the hardware groups the threads into warps. |
+| Grid | The full set of blocks in one kernel launch. Blocks can run on different SMs or in successive waves if they don't all fit at once. |
+| Streaming multiprocessor (SM) | A hardware unit inside an NVIDIA GPU. It contains warp schedulers, arithmetic units, and resources such as registers and shared memory. It can host multiple blocks when resources permit. |
+| Resident warp | A warp that has resources assigned on an SM, even when it is waiting for data. |
+| Occupancy | Resident warps divided by the maximum number of resident warps on an SM. It is not the percentage of time the GPU is busy. |
+| Coalescing | Combining the memory requests from threads in a warp into fewer transactions when their addresses allow it. |
+
+In the [ReLU example](../chapters/02_hardware_and_cost_models.md#coalescing-parallelism-and-occupancy), the grid has **two blocks of 128 threads**, and each block has **four warps of 32 threads**. The two blocks can run on different SMs, but the four warps of any one block run on the same SM.
 
 ## Training, compiler, and kernel vocabulary
 

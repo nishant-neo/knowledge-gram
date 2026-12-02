@@ -7,11 +7,15 @@ tags: [benchmarking, experiments, correctness]
 
 [Contents](../README.md) | [Previous](./02_hardware_and_cost_models.md) | [Next](./04_profiling_and_diagnosis.md)
 
+We have two ways to compute the classifier's first layer: call it once per row or once for the whole batch. [Chapter 02](./02_hardware_and_cost_models.md) counted the same dot products in both. Now we'll find out what the cost model couldn't tell us: **which version finishes sooner on our CPU, under the same conditions?** You can run the main experiment without a GPU.
+
+On a first read, follow three steps: [decide what to time](#define-the-question-before-choosing-a-timer), [check that the two versions agree](#correctness-is-a-gate-not-a-final-footnote), then [run the experiment](#a-complete-cpu-microbenchmark). After you have a result, return to warm-up and read the GPU section to see how the same timing question changes on a GPU.
+
 ## Define the question before choosing a timer
 
-"How fast is this model?" is underspecified. You might mean time to first response, steady-state forward latency, training step time, examples per second, tokens per second, peak memory, or time to reach an accuracy target.
+"How fast is this model?" could mean how long it takes to score a batch or how long it takes to train. We only changed the first layer, so start with the smaller question. Put the start of the timer just before the layer call or row loop. Stop when the `(32, 8)` result is ready. That includes stacking the rows in the loop; without stacking, the two versions don't return the same kind of result. It excludes generating the input and initializing the weights, since neither happens inside the layer.
 
-Write a measurement boundary in ordinary language:
+Where we start and stop is the **measurement boundary**. For a separate GPU experiment, we might write:
 
 > Measure one already-initialized forward pass, with input resident on the GPU, including output allocation but excluding input generation, transfers, compilation, and postprocessing.
 
@@ -21,7 +25,7 @@ Record the unit of useful work too. Samples/s is ambiguous when sequence lengths
 
 ## Correctness is a gate, not a final footnote
 
-The candidate implementation should pass its correctness contract before its timings influence a decision. Check:
+In our experiment the contract is a `(32, 8)` output with the same scores, allowing small floating-point differences. `torch.testing.assert_close` checks the two tensors before we start timing. If a candidate returns only the first row, it might be very fast, but it doesn't pass. Check other promises when they apply:
 
 - Shape, dtype, device, and layout promises.
 - Numerical agreement with a suitable reference.
@@ -51,47 +55,54 @@ Do not delete shared compilation caches or change system-wide GPU settings to ma
 
 ## A complete CPU microbenchmark
 
-This standalone PyTorch example checks paired row-dot implementations, then measures them with an explicit one-thread policy. It intentionally makes no prediction about the winner.
+Run this standalone example on a CPU. It recreates the input and first layer from [chapter 01](./01_execution_and_autograd_runtime.md). Before you run it, predict which version will finish sooner and why. Both use the same weights, batch, and CPU thread setting.
 
 ```python
 import torch
 import torch.utils.benchmark as benchmark
+from torch import nn
 
-torch.manual_seed(3)
-x = torch.randn(2048, 128)
-y = torch.randn_like(x)
-
-
-def multiply_sum(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return (a * b).sum(dim=1)
+torch.manual_seed(0)
+features = torch.randn(32, 4)
+layer = nn.Linear(4, 8)
 
 
-def einsum_dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    return torch.einsum("nd,nd->n", a, b)
+def row_loop():
+    return torch.stack([layer(row) for row in features])
 
 
-torch.testing.assert_close(
-    multiply_sum(x, y), einsum_dot(x, y), rtol=1e-4, atol=1e-5
-)
-results = []
-for name, operation in (("multiply_sum", multiply_sum), ("einsum", einsum_dot)):
-    timer = benchmark.Timer(
-        stmt="operation(x, y)",
-        globals={"operation": operation, "x": x, "y": y},
-        num_threads=1,
-        label="paired row dot",
-        sub_label="2048 x 128, float32, CPU",
-        description=name,
-    )
-    results.append(timer.blocked_autorange(min_run_time=0.3))
+def batched():
+    return layer(features)
+
+
+with torch.no_grad():
+    torch.testing.assert_close(row_loop(), batched())
+    results = []
+    for name, operation in (("row loop", row_loop), ("batched", batched)):
+        timer = benchmark.Timer(
+            stmt="operation()",
+            globals={"operation": operation},
+            num_threads=1,
+            label="classifier first layer",
+            sub_label="32 x 4, float32, CPU",
+            description=name,
+        )
+        results.append(timer.blocked_autorange(min_run_time=0.3))
 benchmark.Compare(results).print()
 ```
 
-`Timer` performs warm-up and manages accelerator synchronization where applicable. `blocked_autorange` chooses repeated blocks so timer overhead is relatively small and collects multiple measurements. Its reported per-run time is not the same quantity as a raw `timeit` total.
+Start by reading the unit at the bottom of the table. Each number is the median time for **one call on the full batch**, not the time for all the repetitions. `Timer` warms up the operation. `blocked_autorange` times groups of repeated calls so the cost of reading the clock doesn't dominate a small operation. No gradients are recorded: this is a forward-only result, not a training speedup.
+
+Your table can tell you which version was faster on this setup. It can't tell you *why*. The row loop calls the layer more often, but the calls can also use different math implementations. We'll look for evidence of what actually ran in the next chapter.
 
 The thread count is not cosmetic. Repeating the comparison with the deployment's thread budget can change the relative result. Keep the rest of the workload fixed while investigating it.
 
 ## GPU events and host wall time answer different questions
+
+Recall the [CPU/GPU timeline](./01_execution_and_autograd_runtime.md#4-put-the-same-step-on-a-gpu): Python can finish submitting work before the GPU finishes executing it. If you start a stopwatch on the CPU, call `operation()`, and stop immediately, you might mostly time submission. There are two ways to ask a better question:
+
+- **How long elapsed on the GPU stream?** Put GPU timing markers, called *events*, before and after the operation in the stream. The device records each marker when it gets there.
+- **How long would the host wait for the full result?** Clear earlier work, start a CPU timer, submit the operation, and wait for it to finish before stopping the timer.
 
 The following standalone GPU example provides two boundaries. It requires a working CUDA/ROCm PyTorch environment; it does not pretend CPU fallback is a GPU test.
 
@@ -179,9 +190,9 @@ Do not add all three changes and attribute the result to your favorite one.
 3. When preallocation is part of the deployable candidate and the comparison intentionally includes that API change. It is not a fair claim of kernel-only improvement with otherwise identical allocation policy.
 4. Instrumentation, stack recording, shape tracking, and trace collection alter execution. Use profiling to explain and a representative low-overhead benchmark to quantify.
 
-## Summary
+## Take your timing into chapter 04
 
-A trustworthy result specifies useful work, boundary, environment, state, warm-up, sampling, and correctness. These details are not administrative overhead; they determine what the number means.
+Write down your two timings, their units, and what they exclude. In [chapter 04](./04_profiling_and_diagnosis.md), you'll trace the same two functions and check whether the row loop really asked PyTorch to apply the linear layer 32 times as often.
 
 ## Official reading
 

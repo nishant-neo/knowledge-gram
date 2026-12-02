@@ -7,6 +7,10 @@ tags: [profiling, diagnosis, performance]
 
 [Contents](../README.md) | [Previous](./03_measurement_and_experiments.md) | [Next](./05_tensor_layouts_and_vectorization.md)
 
+Bring the two timings from [chapter 03](./03_measurement_and_experiments.md). They tell you how long each first-layer implementation took, not what PyTorch did inside it. In this chapter we'll use a profiler to check one prediction: **the row loop asks PyTorch to apply the linear layer 32 times, while the batched version asks once.** Then we'll use that same habit to read a more complicated training or inference trace.
+
+On a first read, [run the CPU trace](#a-complete-cpu-profiling-example) and look at the call counts. Read the timeline and scoring-batch sections next. Save profiler schedules and device-specific options for when you need to profile a longer run.
+
 ## A profiler answers where, not automatically why
 
 A benchmark says that a defined workload takes some amount of time. A profiler gives observations about operations, call counts, shapes, allocations, and timing relationships. The optimization task is to turn those observations into a causal hypothesis.
@@ -36,43 +40,42 @@ The correct next step after a suspicious table entry is often a timeline, not a 
 
 ## A complete CPU profiling example
 
-This standalone example needs PyTorch, not torchvision or a downloaded model. It warms a small network, profiles a bounded region, and writes a local trace only when you run it.
+This standalone example repeats the CPU benchmark's setup, but profiles just **one call of each implementation**. Predict the number of linear calls and stack calls before running it. The script prints the operator names as PyTorch reports them: `aten::linear` is a name for the linear operator, not the name of a GPU kernel.
 
 ```python
 import torch
 from torch import nn
 from torch.profiler import ProfilerActivity, profile, record_function
 
-torch.manual_seed(4)
-model = nn.Sequential(
-    nn.Linear(128, 256), nn.ReLU(), nn.Linear(256, 64)
-).eval()
-inputs = torch.randn(128, 128)
+torch.manual_seed(0)
+torch.set_num_threads(1)
+features = torch.randn(32, 4)
+layer = nn.Linear(4, 8)
 
-with torch.inference_mode():
-    for _ in range(5):
-        model(inputs)
-    with profile(
-        activities=[ProfilerActivity.CPU],
-        record_shapes=True,
-        profile_memory=True,
-    ) as prof:
-        for _ in range(8):
-            with record_function("inference_batch"):
-                with record_function("forward"):
-                    outputs = model(inputs)
-                with record_function("postprocess"):
-                    outputs.square().sum(dim=1)
 
-print(
-    prof.key_averages(group_by_input_shape=True).table(
-        sort_by="self_cpu_time_total", row_limit=12
-    )
-)
-prof.export_chrome_trace("pytorch_cpu_trace.json")
+def row_loop():
+    return torch.stack([layer(row) for row in features])
+
+
+def batched():
+    return layer(features)
+
+
+with torch.no_grad():
+    torch.testing.assert_close(row_loop(), batched())
+    for name, operation in (("row_loop", row_loop), ("batched", batched)):
+        with profile(activities=[ProfilerActivity.CPU], record_shapes=True) as prof:
+            with record_function(name):
+                operation()
+        stats = prof.key_averages()
+        counts = {event.key: event.count for event in stats}
+        print(f"{name}: linear={counts.get('aten::linear', 0)}, "
+              f"stack={counts.get('aten::stack', 0)}")
+        print(stats.table(sort_by="self_cpu_time_total", row_limit=8))
+        prof.export_chrome_trace(f"{name}_cpu_trace.json")
 ```
 
-The labels communicate application intent. Without them, the trace may show matrix multiplications and reductions without revealing whether they belong to the model, metric computation, or postprocessing.
+Expect `linear=32, stack=1` for the row loop and `linear=1, stack=0` for the batched call. The `record_function` label is a named region that groups the work for one implementation. Its total CPU time can include the linear calls underneath it, so don't add the parent time to the child times. Also, 32 linear calls doesn't prove dispatch is responsible for the entire timing difference: the backend can do different work for a vector and a matrix. Use the trace to check what changed; use the benchmark to put a number on the difference.
 
 For a CUDA profiling run, deliberately move the model/inputs to the intended GPU, request `ProfilerActivity.CPU` and `ProfilerActivity.CUDA`, warm the actual path, and sort by device time. Current releases (checked against 2.15) name these aggregates `device_time_total` and `self_device_time_total`; the older `cuda_time_total`-style attribute names are deprecated aliases. Do not interpret the CPU example as a substitute for measuring GPU kernels.
 
@@ -131,7 +134,7 @@ Inspect the following in order:
 
 1. **CPU supply:** Is the application preparing the next unit of work in time?
 2. **Copies:** Are transfers repeated, unexpectedly large, blocking, or serialized?
-3. **Device occupancy in time:** Are there large idle intervals between useful kernels?
+3. **Device timeline:** Are there large idle intervals between useful kernels? This is a question about GPU busy time, not the warp occupancy defined in chapter 02.
 4. **Kernel pattern:** Few long kernels, many tiny kernels, or repeated layout conversions?
 5. **Synchronization:** Which dependencies cause the host or other streams to wait?
 6. **Memory:** Which tensors or workspaces become live near the peak?
@@ -169,16 +172,23 @@ If the initial assumption of serial execution was wrong, redraw the critical pat
 
 ## Make the hypothesis falsifiable
 
-Write what observation would disprove your proposed explanation.
+These are possible explanations for a slow or memory-hungry run, not facts you can read straight from a trace. **Dominates** means you suspect something accounts for much of the runtime or memory you're measuring. Here's what each label means:
 
-| Hypothesis | Supporting observation | Useful intervention | Falsifying result |
+- **Python dispatch dominates.** The host spends enough time calling PyTorch and submitting many small GPU operations that the GPU sometimes waits for the next one. Think of the classifier's [32 separate layer calls versus one batched call](./01_execution_and_autograd_runtime.md#2-compare-one-batched-call-with-32-row-calls). The GPU gaps in the table are a clue, not proof: other things can leave the GPU waiting too.
+- **Repeated copies dominate.** The program spends much of its time moving the same data again and again. For example, a loop might copy the same fixed weight tensor from CPU to GPU on every iteration even though the GPU could keep and reuse it.
+- **Recompilation dominates slow calls.** With [`torch.compile`](./08_torch_compile.md), a compiled version may not cover a new input shape. The first call at that shape can spend time compiling another version, while later calls at the same shape reuse it. This hypothesis is about those slow calls, not necessarily the average.
+- **Saved activations dominate peak memory.** An **activation** is an intermediate result, like the classifier's ReLU output. It's still **live** if its storage has to stay in memory, for example because backward needs it to compute a weight gradient. The hypothesis is that these saved results account for much of the memory in use at the busiest point of the step, rather than weights, optimizer state, or temporary buffers. If the peak grows with batch size while the model stays the same, that's a clue, not proof: other buffers can grow too.
+
+Pick one explanation, change one thing, and measure the same outcome again. Decide in advance what result would count against your explanation:
+
+| Hypothesis | What to look for | What to try | What would count against it |
 | --- | --- | --- | --- |
-| Python dispatch dominates | Many tiny kernels with host gaps | Batch/vectorize a fixed region | Dispatch count falls but latency is unchanged |
-| Repeated copies dominate | Large copy intervals every step | Keep immutable state resident | Copy volume disappears but critical path remains elsewhere |
-| Dynamic compilation dominates | Slow new-shape calls and compiler logs | Bucket representative shapes | Recompilation stops but latency tails persist |
-| Peak memory is live activations | Peak tracks sequence/batch size | Checkpoint a measured region | Peak is dominated by unrelated state |
+| Python dispatch dominates | Short GPU operations with gaps while the host submits work | Batch equivalent operations, keeping the same useful work | Calls and host submission time drop, but the measured workload takes just as long |
+| Repeated copies dominate | The same CPU-to-GPU transfer appears every step | Move the fixed tensor to GPU once before the loop | The repeated copies disappear, but step time barely changes |
+| Recompilation dominates slow calls | Slow calls on new shapes line up with recompilation logs | Warm up the same shapes before repeating the test | The logs show no recompilation on the rerun, but the slow calls persist |
+| Saved activations dominate peak memory | Many saved forward results are still in memory at the peak | Try [activation checkpointing](./09_memory_and_checkpointing.md#95-checkpointing-changes-what-backward-must-reconstruct): save fewer intermediate results and recompute them during backward | Saved activation memory drops substantially at the original peak, but total memory in use there barely changes |
 
-Falsification is progress. Record rejected hypotheses so you do not repeat them six weeks later.
+Ruling out an explanation is progress: it tells you where not to spend more time.
 
 ## Exercises
 
@@ -194,9 +204,9 @@ Falsification is progress. Record rejected hypotheses so you do not repeat them 
 3. No. Allocations can be freed and reused, and their live intervals may not overlap the actual peak. Conversely, retained storage can matter even with little new allocation activity.
 4. The fused region may be off the critical path or too small a fraction; the new kernel may consume more resources or do more traffic. Measurement noise and queueing are other possibilities to test.
 
-## Summary
+## Take your trace into chapter 05
 
-Use profiling to localize and explain, not to choose the largest-looking number blindly. Label application regions, inspect dependencies, test one causal hypothesis, and return to low-overhead measurement before declaring success.
+Our trace showed a `stack` in one version and not the other. Stacking builds a new result in memory; other operations, like transposing, may only change how an existing result is read. In [chapter 05](./05_tensor_layouts_and_vectorization.md), we'll learn to predict which is which before a profiler has to tell us.
 
 ## Official reading
 

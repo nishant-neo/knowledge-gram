@@ -7,9 +7,11 @@ tags: [pytorch, optimization, distributed, ddp, fsdp]
 
 [Book](../README.md) | [Previous](./12_inference_attention_and_quantization.md) | [Next](./14_production_performance.md)
 
-Distribution adds resources and coordination costs simultaneously. Begin with a correct, profiled single-GPU training run: input throughput, forward/backward time, optimizer time, peak memory, validation trajectory, and checkpoint behavior. Otherwise, additional GPUs can hide a slow input pipeline or make a normalization error harder to detect.
+Imagine running the classifier's batch of 32 rows on two GPUs. Put an identical model on each GPU. Give rows 0-15 to the first and rows 16-31 to the second. They can do their forward and backward work separately, but if each updates its weights using only its own rows, the two models can diverge. Before the update, combine the gradients so both models use the same gradient for all 32 rows. That's **data parallelism**: split the examples, not the model's computation for a given example.
 
-A **rank** is one participating process. A common CUDA arrangement uses one rank per GPU, with the local device selected before CUDA model work and communication initialization. Every rank must follow a compatible collective schedule. DDP does not partition the dataset for you.
+We'll first check when averaging gradients gives the right answer, then look at how each worker gets its rows. Only after that will we ask whether moving the gradients between devices is worth the time we save. Start from a measured single-GPU run so you can tell what adding a device actually changed.
+
+Each participating process has a number called its **rank**. A common setup uses one process per GPU. Averaging gradients across processes is a **collective**: all members of the group must take part in the matching operations. PyTorch's **DistributedDataParallel (DDP)** handles gradient synchronization; you still have to give the processes their own rows.
 
 > **Scope and evidence.** DDP, sampler, and FSDP2 contracts were checked against official PyTorch **v2.15.0** sources. The training fragments assume initialized distributed execution; they were exercised only on CPU with the `gloo` backend, which checks API use and gradient arithmetic, not GPU communication performance.
 

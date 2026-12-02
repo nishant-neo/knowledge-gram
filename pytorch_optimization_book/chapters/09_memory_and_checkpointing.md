@@ -7,7 +7,9 @@ tags: [pytorch, optimization, memory, checkpointing, offload]
 
 [Book](../README.md) | [Previous](./08_torch_compile.md) | [Next](./10_data_pipeline.md)
 
-Memory optimization changes which computations are feasible. It can also change runtime by introducing copies, recomputation, smaller batches, or a different allocator policy. Begin with **what remains live at the peak**, not a ritual for lowering the number displayed by a GPU monitoring utility.
+Imagine increasing the classifier's batch size until a training step no longer fits on the GPU. Which values were still needed when it ran out of room? Recall that the second layer needs the first layer's activation during [backward](./01_execution_and_autograd_runtime.md#3-follow-the-saved-values-into-lossbackward). If we keep more rows, we also keep more of those values. A value is **live** as long as something still needs it or keeps its storage alive.
+
+We'll first distinguish memory in use from memory PyTorch has set aside for reuse. Then we'll look at what is live at the busiest point in a step and try a way to save memory: discard some forward values and recompute them when backward needs them. That's **activation checkpointing**, not saving model weights to disk.
 
 Examples follow PyTorch 2.15 (APIs checked against v2.15.0 sources). CUDA measurements require CUDA-enabled PyTorch and a suitable GPU; the checkpoint correctness script requires only PyTorch on CPU. No GPU runtime results are asserted here.
 

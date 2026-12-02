@@ -7,7 +7,9 @@ tags: [pytorch, optimization, precision, amp, numerics]
 
 [Book](../README.md) | [Previous](./06_autograd_and_training_loops.md) | [Next](./08_torch_compile.md)
 
-Precision is a resource allocation decision. Smaller representations reduce storage and traffic and may unlock different arithmetic units, but they also change rounding, overflow, and underflow. The optimization target is not "use the smallest dtype." It is **complete the intended task within a justified error budget**, including its gradients and training trajectory.
+So far our classifier's inputs have been FP32: four bytes for each number. Could we use two bytes instead? Think of a calculator with fewer display digits. It can round two nearby numbers to the same value. It may also be unable to display a number at all if it is too large or too small. Floating-point formats make those two trade-offs separately: **precision** is how finely they distinguish values, and **range** is how large or small the values can be.
+
+First compare the formats, then see why a calculation can fail even when its final answer fits. Only then change the training loop with **automatic mixed precision (AMP)**, which lets selected operations use different precisions. Our goal isn't to make every number smaller; it's to save work without breaking the model's training or predictions.
 
 API examples use interfaces available since PyTorch 2.9 and were re-checked against PyTorch 2.15. The numerical CPU example requires PyTorch; the explicitly labeled CUDA script additionally requires a supported NVIDIA GPU and CUDA-enabled PyTorch. Neither reports a performance measurement.
 

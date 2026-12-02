@@ -7,7 +7,9 @@ tags: [inference, serving, kv-cache, llm]
 
 [Contents](../README.md) | [Previous](./24_tensor_and_pipeline_parallelism.md) | [Next](./26_retrieval_case_study.md)
 
-[Chapter 12](./12_inference_attention_and_quantization.md) optimized one model invocation. A serving system faces a different problem: requests arrive unpredictably, each owns a key/value cache that grows every step, and a scheduler decides every few milliseconds which requests run, wait, or lose their memory. The objective is **goodput**, completed requests that meet latency objectives per unit of hardware, not tokens per second in isolation.
+[Chapter 12](./12_inference_attention_and_quantization.md) optimized a model invocation. Now imagine two people sending prompts to the same GPU. One has already received a token and is waiting for the next. The other just arrived with a long prompt. If we finish the long prompt first, we might generate a lot of tokens per second while leaving the first person staring at a stalled response.
+
+The **scheduler** decides which requests get GPU work next. It also has to fit their **key/value (KV) caches** in memory: these hold information about earlier tokens so the model needn't recompute it on every new token. We'll follow a request first, then see why cache allocation and batching affect what the user experiences. The measure we care about is **goodput**: the rate of completed requests that meet the latency targets, normalized by hardware when comparing deployments.
 
 This chapter derives the mechanisms modern engines share and gives each a small reference implementation that checks its correctness contract. The references are test oracles, not production engines.
 

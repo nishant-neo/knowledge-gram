@@ -14,6 +14,8 @@ The route starts with tensors and a training step. It progresses through executi
 
 **Starting knowledge:** Basic Python. The opening chapter supplies the tensor/model vocabulary; prior CUDA experience is not required.
 
+**New to PyTorch?** Start with [the first training step](./chapters/00_tensor_and_model_primer.md) and follow the [zero-to-hero route](#zero-to-hero-start-here). You only need a CPU for the opening experiments. On a first pass, run the small example and answer its main question; come back for hardware details and reference tables when you have a reason to use them.
+
 **Destination:** Independently investigate a workload, defend an optimization using evidence, implement selected fused/reduction kernels, and maintain a reproducible performance and correctness report. Finishing a book is not a substitute for running the experiments.
 
 ## Read in a browser (localhost)
@@ -156,19 +158,28 @@ Read the exercises before expanding their solutions. Return to the same workload
 
 ## Reading paths
 
-### New to PyTorch optimization
+### Zero to hero: start here
 
-Read in order. Spend the first two weeks on chapters 00-04, not on kernel tuning. A plausible longer route is 12-16 weeks at 4-6 hours per week, with more time for projects and access to a GPU.
+**To run the opening examples:** Install a CPU build of PyTorch using the [official installation selector](https://pytorch.org/get-started/locally/) for your operating system. Save each standalone Python example in its own file, such as `classifier.py`, and run `python classifier.py` in the environment where you installed PyTorch. The documentation-only environment used to build this site does not install PyTorch.
 
-| Stage | Chapters | Required output |
+The first five chapters are one experiment, not five topics to memorize. Keep your script, prediction, timing, and trace:
+
+1. [Train a tiny classifier](./chapters/00_tensor_and_model_primer.md). Point to the line that actually changes a weight.
+2. [Look inside the first layer](./chapters/01_execution_and_autograd_runtime.md). Check that 32 calls and one batched call produce the same scores.
+3. [Make a cost prediction](./chapters/02_hardware_and_cost_models.md). The two versions do the same arithmetic, so what might the row loop spend extra time on?
+4. [Measure the two versions](./chapters/03_measurement_and_experiments.md). Record the times and what you chose not to measure.
+5. [Open a trace](./chapters/04_profiling_and_diagnosis.md). Find the extra layer calls and the stack. Decide what the trace explains and what it doesn't.
+
+From there, build on work you have already done. You don't need to finish every advanced topic to start a project.
+
+| Where to go | First task | You're ready to move on when... |
 | --- | --- | --- |
-| Fundamentals | 00-04 | A correct reference implementation, baseline timings, and annotated trace |
-| PyTorch practice | 05-09 | A comparison of vectorization, precision, compilation, and memory trade-offs |
-| Whole-system reasoning | 10-14 | A pipeline/service or training report with a realistic objective |
-| Kernel engineering | 15-19 and labs 1-3 | A correct strided reduction, a tested matmul, and a carefully measured fused operator |
-| Training-grade kernels | 20-22 | A custom operator with a verified backward and a fused attention forward checked against SDPA |
-| Systems at scale | 23-25 | An optimizer, parallelism, or serving study with a cost model and measured evidence |
-| Independent work | 26-27 | A reproducible report with rejected hypotheses and regression tests |
+| **II. Optimize ordinary PyTorch** ([start with layouts](./chapters/05_tensor_layouts_and_vectorization.md)) | Change one value through a transpose and check where it changes in the original. Then split a batch without changing its update. | You can check both the answer and the cost before and after a change. |
+| **III. Optimize the surrounding system** ([start with the input pipeline](./chapters/10_data_pipeline.md)) | Follow one example from storage to a batch, and locate where the model might wait. | You can say whether faster loading, transfers, or model code would help, and how you'd test that. |
+| **IV. Write a GPU kernel** ([start with Triton](./chapters/15_triton_programming_model.md)) | Assign ten outputs to three programs on paper, then run the vector-add lab on a supported setup. Read the advanced kernel chapters after you can explain the last tile. | You can show every output has one writer and check your result against PyTorch. |
+| **V. Scale or serve** ([start with the optimizer step](./chapters/23_fused_optimizers.md)) | Count the values read and written in one weight update. Then choose the branch that matches your goal: distribute training or serve requests. | You can identify a limit in bytes, communication, or request latency before proposing a change. |
+| **VI. Pull it together** ([start with the retrieval case study](./chapters/26_retrieval_case_study.md)) | Decide which request-item pairs must be scored before timing the implementation. | Your report explains one tested change and one hypothesis you ruled out. |
+| **VII. Pretrain a language model** ([start with the tiny decoder](./chapters/28_decoder_pretraining.md)) | Write the next-token targets by hand, then train and restart the CPU reference. | You can explain the prediction task and verify a restart before planning a GPU run. |
 
 ### Already know PyTorch; optimizing inference
 
