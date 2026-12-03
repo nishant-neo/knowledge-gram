@@ -15,7 +15,7 @@ Examples follow PyTorch 2.15 (APIs checked against v2.15.0 sources). CUDA measur
 
 ## 9.1 Allocated, reserved, and externally visible are different quantities
 
-`torch.cuda.memory_allocated()` reports currently allocated tensor memory through PyTorch's CUDA allocator. `memory_reserved()` reports the memory managed by its caching allocator, including reusable cached blocks. Freeing a tensor can reduce allocated memory while leaving reserved memory unchanged.
+PyTorch's CUDA **allocator** obtains device memory and hands it out to tensors. It can keep freed blocks for reuse instead of immediately returning them to the driver. `torch.cuda.memory_allocated()` reports currently allocated tensor memory through that allocator; `memory_reserved()` also includes blocks it still manages but can reuse. Freeing a tensor can therefore reduce allocated memory while leaving reserved memory unchanged.
 
 `max_memory_allocated()` and `max_memory_reserved()` report peaks since their statistics were reset. Their maxima need not occur at the same instant, so subtracting the two maxima does not yield a meaningful "peak wasted memory" measurement. Resetting peak statistics does not free storage.
 
@@ -27,6 +27,15 @@ An external utility also sees memory outside these counters: CUDA context overhe
 
 Storage remains live while anything references it: model state, gradients, saved backward tensors, Python lists, closures, hooks, views, or outputs held by a caller. The graph lifetime rules from [Chapter 06](./06_autograd_and_training_loops.md) explain why delaying backward can retain whole forward histories.
 
+**Predict.** A loop keeps `output.detach()` in a list and deletes the original variable after each update. Will the GPU storage used by those outputs be free at the start of the next update?
+
+<details markdown="1">
+<summary>Check the two kinds of ownership</summary>
+
+No. The list still owns a tensor that uses each output's storage. Detaching breaks the connection to the operations that produced it; it does not copy the values or move them off the GPU. Compare allocated memory at the start of successive updates to look for this pattern.
+
+</details>
+
 `history.append(output.detach())` removes differentiation history but still retains each output on its device. A bounded detached scalar metric is different from an unbounded collection of detached activations. Moving retained diagnostics to CPU trades device memory for host memory and transfer cost; it does not make an unlimited archive safe.
 
 Views add a less obvious lifetime. A tiny slice can retain its original large allocation, and `detach()` preserves that alias. If an independently stored small sample is needed, clone the detached slice and release every reference to the original. Logical `numel() * element_size()` counts a view's addressed elements, not necessarily the backing allocation it keeps alive.
@@ -36,6 +45,8 @@ Compare allocated memory at the **same lifecycle point** across iterations, afte
 ## 9.3 Fragmentation requires evidence, not just a reserved gap
 
 A caching allocator reuses blocks to avoid repeatedly asking the driver for memory. Fragmentation occurs when available pieces cannot conveniently satisfy a requested allocation, often because live blocks separate otherwise free regions or allocation sizes vary substantially.
+
+Think of a simplified block map: `[free 3][live 2][free 3]`, in MiB. There are 6 MiB free in total, but a single 5 MiB request cannot fit in either hole. Compare that with `[live 2][free 6]`: same totals, different answer. A real allocator can ask for more device memory or use other blocks, so a failed allocation still needs evidence about the available blocks and device capacity.
 
 The gap between reserved and allocated includes useful cache; it is not itself proof of fragmentation. Inspect `torch.cuda.memory_summary()`, `memory_stats()`, and, for deeper investigation, `memory_snapshot()`. With the native allocator, inactive split blocks can support a fragmentation hypothesis. Some statistics and tuning controls are allocator-backend-specific.
 
@@ -88,11 +99,15 @@ def measure_step(step, device="cuda:0"):
 
 The peak includes allocations already live at entry. Subtracting the starting allocation gives an incremental high-water mark, not total allocation traffic. This synchronized wall-clock boundary measures host work plus completion of device work, not only kernel duration.
 
+Read the return fields in time order. If a toy step enters at 100 MiB, rises to 180 MiB during backward, and exits at 100 MiB, an end-of-step reading misses the entire 80 MiB excursion. The first synchronization keeps earlier work out of the timing window; the last keeps the stopwatch running until the update finishes.
+
 Warm-up executes real updates: use independently restored training states when comparing alternatives. Measure cold-start memory separately when [compilation](./08_torch_compile.md) or graph capture matters. A single measured step is a diagnostic sample, not a statistically reliable performance result; repeat representative blocks without introducing cache-clearing behavior absent from deployment.
 
 ## 9.5 Checkpointing changes what backward must reconstruct
 
 Activation checkpointing avoids retaining selected internal tensors and recomputes them during backward. Parameters, boundaries needed for replay, outputs referenced elsewhere, and non-checkpointed activations remain live. It is not model serialization or an optimizer-state checkpoint.
+
+Picture a region `x → first layer → h → second layer → y`. If the second layer's weight gradient needs `h`, ordinary backward can read the saved `h`. With the two layers checkpointed as one region, backward can rebuild `h` from the saved boundary `x` and the layer parameters. Keeping an extra reference to `h` outside the region defeats that particular saving. Changing a parameter inside the region would also make the replay a different calculation.
 
 Use `torch.utils.checkpoint.checkpoint(..., use_reentrant=False)` explicitly. In 2.15, omitting the argument warns and falls back to the older reentrant variant, and the documentation states that a future release will raise instead. The recommended non-reentrant implementation supports broader autograd usage and can stop recomputation once needed intermediates have been recovered. It still records graph structure; "checkpointed" does not mean "executed under no-grad with no graph."
 

@@ -5,11 +5,40 @@ tags: [pytorch, optimization, inference, attention, quantization]
 
 # 12. Inference, attention, and quantization
 
-[Book](../README.md) | [Previous](./11_transfers_streams_and_graphs.md) | [Next](./13_distributed_training.md)
+[Book](../README.md) | [Previous: Inference roadmap](./34_inference_optimization_path.md) | [Next: LLM serving](./25_llm_serving_systems.md)
 
-Inference removes backward computation, but it does not create one universal workload. A classifier serving small requests, a transformer processing a long prompt, and a decoder generating one token at a time stress different resources. Optimize a specified request distribution under a quality and latency contract, not an isolated matrix multiplication.
+In [chapter 00](./00_tensor_and_model_primer.md), we trained a classifier and then asked it to make predictions without updating its weights. That second job is **inference**: take a model whose weights are already set and use it to make predictions. Now imagine requests arriving throughout the day. Should we score each as it arrives, or collect several and group them into one call? Grouping can do more work per second, but the first request in a batch may spend longer waiting for an answer.
+
+On a first read, [run the CPU classifier below](#start-here-make-predictions-without-training), then [work through the batching example](#122-batching-improves-utilization-but-can-worsen-tails). Those two steps teach the main workflow: **get a correct prediction, measure a concrete change, and check that it improves what users care about**. Come back to compilation, attention, and quantization when you have a workload that needs them.
 
 > **Compatibility boundary.** Core API behavior below was checked against official PyTorch **v2.15.0** sources; quantization configuration details against **torchao v0.18.0**. These versions identify inspected contracts, not a claim that arbitrary wheels, devices, and compiler backends are compatible. The SDPA example runs on CPU; no GPU execution or timing is reported.
+
+## Start here: Make predictions without training
+
+Take the same `4 → 8 → 2` classifier. Instead of computing a loss and calling `backward()`, ask for the class with the highest score. Call `model.eval()` to select evaluation behavior, and use `torch.inference_mode()` to tell PyTorch it won't need to compute gradients. They do different jobs: `eval()` changes how layers such as dropout behave; inference mode changes what PyTorch tracks. Our tiny classifier has no dropout, but the same setup works for models that do.
+
+This standalone CPU example uses fixed random weights so you don't need a saved model. It checks that grouping requests preserves the predictions, not that those predictions are accurate.
+
+```python
+import torch
+from torch import nn
+
+torch.manual_seed(0)
+requests = torch.randn(32, 4)
+model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 2))
+model.eval()
+
+with torch.inference_mode():
+    one_at_a_time = torch.stack([model(row) for row in requests])
+    together = model(requests)
+    torch.testing.assert_close(together, one_at_a_time)
+    predictions = together.argmax(dim=1)
+    torch.testing.assert_close(predictions, one_at_a_time.argmax(dim=1))
+
+print(f"{predictions.numel()} requests, same predicted classes")
+```
+
+Now we have a **baseline**: the simple behavior we'll compare against. To time a batch that's already available, reuse the CPU timing method from [chapter 03](./03_measurement_and_experiments.md#a-complete-cpu-microbenchmark). That measures execution, not how long someone had to wait for a batch to fill. For a service, measure from request arrival to completed response as well. If the batch finishes sooner but requests spend longer waiting in line, that can still be a bad change.
 
 ## 12.1 Establish the correct eager and compiled baselines
 
@@ -35,17 +64,24 @@ Choose tolerances for the actual dtype and task, following [chapter 07](./07_pre
 
 ## 12.2 Batching improves utilization but can worsen tails
 
-Larger batches amortize dispatch and weight reads and can turn small matrix operations into efficient GEMMs. However, waiting to fill a batch consumes latency budget; padding and one long request can delay many short ones. Dynamic batching therefore needs both a maximum batch/token budget and a maximum wait.
+Larger batches spread the cost of launching operations and reading weights over more predictions. They can also turn several small operations into one efficient matrix multiplication (often called a **GEMM**). However, waiting to fill a batch consumes latency budget; padding and one long request can delay many short ones. **Dynamic batching** groups requests as they arrive, so give the scheduler both a maximum batch/token budget and a maximum wait.
 
 Measure useful examples or output tokens, not padded tokens. Separate time to first token, inter-token latency, and complete-request latency. Continuous batching can retire completed sequences and admit new ones during decoding, but requires correct per-request cache ownership, positions, and cancellation handling. Its scheduling benefit is not a property of calling `torch.compile`. [Chapter 25](./25_llm_serving_systems.md) develops these serving-system mechanisms in depth.
 
-**Hypothetical worked scenario.** Batch-one execution takes 3 ms; batch eight takes 12 ms. Device throughput rises from 333 to 667 requests/s, but a request waiting 15 ms for that larger batch experiences at least 27 ms before other overhead. A 20 ms service objective would reject this policy despite its higher throughput.
+**Predict.** Say one request takes 3 ms to run alone and eight take 12 ms together. The first request waits 15 ms for the other seven. Does the larger batch meet a 20 ms response deadline for that first request?
+
+<details markdown="1">
+<summary>Check device throughput against response latency</summary>
+
+No. Device throughput rises from roughly 333 to 667 requests/s, but the first response takes at least $15+12=27$ ms. A later arrival can get the same prediction sooner because it spends less time waiting for the batch. Measure latency from each request's own arrival.
+
+</details>
 
 ## 12.3 Prefill and decode have different cost models
 
-For batch $B$, sequence length $S$, query heads $H_q$, and head dimension $d$, forming attention scores and applying values costs approximately $4BH_qS^2d$ FLOPs for full dense attention. Causal structure can reduce work in supporting kernels. Projections and feed-forward layers add terms approximately linear in $S$ and quadratic in model width.
+**Prefill** processes the prompt positions together. **Decode** processes each new position as generation proceeds. In attention, a *query* scores candidate *keys*, and those scores determine how much of each candidate's *value* to mix into the result. A **KV cache** keeps old keys and values, so decode can reuse them instead of recomputing them. For a four-token prompt, dense prefill has a $4\times4$ score grid per head before masking. At a later step with one query and five available keys, the grid is $1\times5$: one new row, not five.
 
-**Prefill** processes many prompt positions together, often exposing substantial matrix parallelism. **Decode** processes new positions against cached keys and values. Caching avoids recomputing past projections, but each new token still attends over the relevant history: attention work per step grows approximately as $4BH_qSd$.
+An attention **head** is one of the model's parallel sets of these comparisons; $d$ is the width of a query or key vector in a head. For batch $B$, sequence length $S$, and $H_q$ query heads, full dense prefill uses roughly $4BH_qS^2d$ floating-point operations to score keys and mix values, counting multiply and add separately. Causal attention restricts which keys are visible and supporting kernels can skip some work. Projections and feed-forward layers add terms approximately linear in $S$ and quadratic in model width. Decode with one new position and $S$ available keys replaces the square grid with one row: about $4BH_qSd$ operations per step.
 
 For $L$ layers, $H_{kv}$ key/value heads, and $b$ bytes per cached element,
 
@@ -81,6 +117,8 @@ Two further arguments matter for decoder inference. `enable_gqa=True` lets keys 
 
 **Standalone example - CPU, finite FP32 tensors.** Two queries occupy absolute positions three and four; keys occupy zero through four. Every query has at least one valid key. Fully masked rows require an explicit application policy rather than reliance on backend-dependent edge behavior.
 
+Before running it, write the two mask rows. The query at position three allows `[True, True, True, True, False]`; the query at position four allows all five. If you got one and two allowed keys, respectively, you used the row numbers rather than the queries' positions in the sequence.
+
 ```python
 import math
 
@@ -114,7 +152,7 @@ The explicit implementation is a small correctness oracle, not the preferred pro
 
 ## 12.5 Quantization exchanges representation error for resource savings
 
-Uniform affine quantization represents a value approximately as
+**Quantization** stores values on a coarser grid. In uniform affine quantization, a *scale* $s$ sets the spacing, a *zero point* $z$ is the integer code for zero, and $q_{\min},q_{\max}$ are the smallest and largest available codes. Clipping moves anything outside the code range to the nearest endpoint. For example, with $s=0.25$, $z=0$, and signed four-bit codes $[-8,7]$, the value $0.62$ rounds to code $2$ and decodes to $0.50$; $3.0$ clips to code $7$ and decodes to $1.75$. These are two different sources of error:
 
 $$
 q=\operatorname{clip}(\operatorname{round}(x/s)+z,q_{\min},q_{\max}),
@@ -191,4 +229,4 @@ Checked 2026-12-01.
 - [TorchAO quantization API, v0.18.0](https://github.com/pytorch/ao/blob/v0.18.0/torchao/quantization/quant_api.py) and [release README](https://github.com/pytorch/ao/blob/v0.18.0/README.md).
 - [TorchAO maintenance and current workflow context](https://github.com/pytorch/ao/blob/main/README.md), a moving reference to recheck before deployment.
 
-[Book](../README.md) | [Previous](./11_transfers_streams_and_graphs.md) | [Next](./13_distributed_training.md)
+[Book](../README.md) | [Previous: Inference roadmap](./34_inference_optimization_path.md) | [Next: LLM serving](./25_llm_serving_systems.md)

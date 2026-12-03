@@ -9,7 +9,9 @@ tags: [triton, autograd, custom-operators, torch-library, layer-norm, amp]
 
 [Chapter 17](./17_triton_fusion_and_normalization.md#what-training-would-additionally-require) ended with a forward-only layer-normalization kernel. Its wrapper rejected any tensor that required gradients and listed the unfinished training work: a backward formula, a reduction across rows for the affine gradients, saved state, autograd and compiler integration, stream and aliasing semantics, and tests. This chapter does that work and turns the kernel into a training operator.
 
-The same steps apply to any custom training kernel: derive the vector-Jacobian product, decide which program owns each gradient element, write the contract down, integrate with autograd, register the operator so the compiler can reason about it, and test what each layer of integration promises.
+Start with what the rest of the model is asking for. The forward answers “what is the output?” The backward receives one loss sensitivity per output and answers “what is the loss sensitivity of each input?” For `y = 3x`, an incoming gradient of `2` gives an input gradient of `6`. With many outputs, each input receives the sum of all the paths from those outputs. This multiplication of the incoming gradient vector by the matrix of local derivatives (the **Jacobian**) is the **vector-Jacobian product**. We calculate the product directly, not the whole matrix.
+
+Keep three questions separate as you work through layer normalization: What are the gradients? Which Triton program writes each of them? What must PyTorch know to differentiate and compile the call? Solving them in that order gives you a reference for each layer before you add the next.
 
 APIs were checked against PyTorch 2.15 and Triton 3.9.0, the versions installed in this book's validation environment, and against the official documentation. Several of the APIs are recent:
 
@@ -24,7 +26,7 @@ APIs were checked against PyTorch 2.15 and Triton 3.9.0, the versions installed 
 
 ## What "training-ready" means
 
-A kernel that computes correct forward values is a component, not yet a training operator. Training-ready means every item in this table has an explicit answer and a test:
+A kernel that computes correct forward values is a component, not yet a training operator. An operator's **contract** is what callers can rely on, not what happened to work in one test. For instance, accepting a noncontiguous incoming gradient is a different promise from returning a contiguous output; neither follows from the other. Training-ready means every item below has an explicit answer and a test. Here **aliasing** means two tensors share storage, **mutation** means writing into existing storage, and a device **stream** orders queued work. An **automatic mixed precision (AMP)** policy specifies where the operator can use lower precision and where it needs higher precision.
 
 | Obligation | Question it answers | In this chapter |
 | --- | --- | --- |
@@ -50,7 +52,9 @@ r=(v+\epsilon)^{-1/2},\qquad
 y_i=\hat{x}_i\gamma_i+\beta_i .
 $$
 
-The kernels call `r` `rstd`. Let `dy` be the incoming gradient and define `g_i = dy_i * gamma_i`, the gradient with respect to `xhat_i`. Three partial derivatives follow from the definitions, using `sum_k (x_k - mu) = 0` for the variance:
+The kernels call `r` `rstd`. Let `dy` be the incoming gradient and define `g_i = dy_i * gamma_i`, the gradient with respect to `xhat_i`. **Predict:** Can there be a nonzero gradient at input feature 1 if only output feature 0 has a nonzero `dy`? **Check:** Yes. Both input features affect the row mean and variance, so changing input 1 can change output 0. Account for those indirect paths as well as the direct path from `x_i` to `xhat_i`.
+
+Three partial derivatives follow from the definitions, using `sum_k (x_k - mu) = 0` for the variance:
 
 $$
 \frac{\partial\mu}{\partial x_j}=\frac{1}{D},\qquad
@@ -101,7 +105,7 @@ Recomputation pays when forward would need an extra output only for training, or
 
 ## Who owns `dgamma` and `dbeta`?
 
-Every row contributes to every element of `dgamma` and `dbeta`. A one-program-per-row grid therefore has many writers for each affine-gradient element. Three strategies are common:
+Every row contributes to every element of `dgamma` and `dbeta`, the gradients of the learned scale and shift. Picture two rows with incoming gradients `[2, -1]` and `[5, 4]`. **Predict:** If each row program writes its own `dbeta` directly to the final two slots, will those slots contain `[7, 3]`? **Check:** No. A plain store replaces an earlier contribution; it doesn't add. A **reduction** needs either separate slots for partial values and a later sum or a mechanism that adds safely when writers share a slot. Three strategies are common:
 
 | Strategy | Mechanism | Deterministic bits? | Extra memory | Extra launches |
 | --- | --- | --- | --- | --- |
@@ -627,7 +631,7 @@ Under `TRITON_INTERPRET=1` in the validation VM, the script passed every asserti
 
 ## Registering the operator with `torch.library`
 
-`TritonLayerNorm.apply` works in eager mode, and `torch.compile` can often trace an `autograd.Function`. A registered operator gives three more things:
+`TritonLayerNorm.apply` works in eager mode, and `torch.compile` can often trace an `autograd.Function`. Registration declares an operator to PyTorch, separately from the code that launches its kernel. Imagine tracing a call with an input of shape `(3, 5)`. The compiler can plan for a fresh `(3, 5)` output without seeing any of the fifteen values. A **FakeTensor** carries metadata such as shape, stride, dtype, and device for this purpose; it cannot tell you whether the normalized numbers are correct. A registered operator gives three more things:
 
 - **An identity.** The operator appears as `torch.ops.book_ln.forward` in graphs and exported programs.
 - **A metadata contract.** Compilers trace with FakeTensors and never run your kernel while tracing.

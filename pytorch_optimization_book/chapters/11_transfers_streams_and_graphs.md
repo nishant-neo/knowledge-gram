@@ -5,19 +5,35 @@ tags: [pytorch, optimization, cuda, streams, cuda-graphs]
 
 # 11. Transfers, streams, and CUDA graphs
 
-[Book](../README.md) | [Previous](./10_data_pipeline.md) | [Next](./12_inference_attention_and_quantization.md)
+[Book](../README.md) | [Previous](./10_data_pipeline.md) | [Next](./13_distributed_training.md)
 
-Asynchronous execution is not permission to ignore dependencies. It separates the time Python submits work from the time hardware completes it. Three independent questions govern every asynchronous optimization: **Can work overlap? Is its execution ordered correctly? Does its storage remain valid?** Answer all three before interpreting a faster host timer.
+In [chapter 10](./10_data_pipeline.md), a batch ended up in CPU memory. Now follow it across to the GPU: Python can submit the copy and move on while the device is still working. A **CUDA stream** is an ordered queue of device work. One queue might copy the next batch while another runs the model on the current batch, but putting work in two queues does not tell either queue when its inputs are safe to use.
+
+First draw what can run together, then draw the dependency between copy and compute, and finally mark when each buffer can be reused. These are three independent checks: **overlap, ordering, and storage lifetime**. The first script puts those checks into practice; the second uses a repeated launch sequence to show what CUDA graph replay saves and what it leaves unchanged.
 
 > **CUDA-only scope.** Both standalone examples require a CUDA-enabled PyTorch build and one NVIDIA GPU. Contracts were checked against PyTorch **v2.15.0** official sources. They are syntax/source checked, not locally GPU-executed; there is no CPU fallback that purports to validate CUDA behavior.
 
 ## 11.1 Pinned memory and the meaning of nonblocking
 
-Ordinary host memory is pageable. CUDA transfers may need staging through page-locked memory; explicitly pinned memory provides a stable source for DMA. Pinning itself costs time and consumes a limited host resource. Calling `pin_memory()` immediately before every transfer adds a host copy and can lose to an ordinary transfer. Prefer producing pinned batches ahead of consumption, as in [chapter 10](./10_data_pipeline.md).
+The host is the CPU side. Ordinary host memory is **pageable**: the operating system can move its pages. CUDA transfers may need to stage data through **pinned** (page-locked) memory, a stable source for direct memory access (DMA), where hardware handles the transfer. Pinning itself costs time and consumes a limited host resource. Calling `pin_memory()` immediately before every transfer adds a host copy and can lose to an ordinary transfer. Prefer producing pinned batches ahead of consumption, as in [chapter 10](./10_data_pipeline.md).
 
 `tensor.to(device, non_blocking=True)` requests avoiding a host-side synchronization where supported. It does **not** promise simultaneous copy and computation. Pageable staging, unavailable copy engines, dependencies, small transfers, bandwidth contention, and stream placement can prevent overlap.
 
 In particular, copying an input and then consuming it on the **same stream** serializes those two operations. Useful overlap usually means transferring batch $n+1$ while computing batch $n$, with pinned source memory, independent work, a separate stream, and capable hardware.
+
+| Queue | First interval | Next interval |
+| --- | --- | --- |
+| Copy | Transfer A | Transfer B |
+| Compute | Wait for A | Run model on A |
+
+**Predict.** Can the model start on B as soon as it finishes A?
+
+<details markdown="1">
+<summary>Check which copy needs to finish</summary>
+
+Only if B's transfer has finished too. The dependency is between each batch and its own copy, not between the compute stream and every copy on the copy stream. An **event** is a marker in a stream; recording it just after B's copy gives the compute stream a point to wait for.
+
+</details>
 
 **Hypothetical worked scenario.** A transfer takes 4 ms and computation 10 ms. Serialized execution needs 14 ms/batch. An ideal two-stage pipeline approaches $\max(4,10)=10$ ms/batch after filling, not 4 ms. Its first result still needs roughly 14 ms, and the final drain remains. Shared memory-system contention may increase either stage's duration.
 
@@ -31,7 +47,7 @@ A stream preserves its own operation order. Different streams have no implicit a
 
 Thus a cross-stream consumer typically needs both an ordering edge and lifetime protection. Retaining tensors and explicitly joining their uses back to the allocation stream can replace `record_stream`, but requires disciplined ownership.
 
-Host buffers introduce another hazard: after an asynchronous H2D copy starts, **do not mutate or refill its pinned source until that copy completes**. Keeping the Python object alive prevents deallocation, not mutation. GPU stream waits do not stop the CPU from executing `zero_()` on that host buffer. A buffer pool needs a copy-completion event before returning a source slot to its producer. Likewise, asynchronous D2H results must not be read on the CPU before completion.
+Host buffers introduce another hazard: after submitting an asynchronous host-to-device (H2D) copy, **do not mutate or refill its pinned source until that copy completes**. Keeping the Python object alive prevents deallocation, not mutation. GPU stream waits do not stop the CPU from executing `zero_()` on that host buffer. A buffer pool needs a copy-completion event before returning a source slot to its producer. Likewise, asynchronous device-to-host (D2H) results must not be read on the CPU before completion.
 
 ## 11.3 A small, lifetime-safe transfer pipeline
 
@@ -88,7 +104,7 @@ The example queues the next transfer before the current model invocation, permit
 
 CUDA graphs reduce repeated CPU submission overhead by capturing a launch sequence and replaying it. They do not automatically fuse kernels, reduce tensor traffic, or repair a slow decoder. Distinguish CUDA graph capture from the compiler graphs in [chapter 08](./08_torch_compile.md), although compilers may use CUDA graphs internally.
 
-Replay uses the same captured virtual addresses. Keep input, output, model state, and graph alive. Copy new values **into** static input storage; rebinding a Python variable does not update the graph. Shapes, layouts, and the captured operation sequence must remain compatible. Python branches execute during capture, not per replay; data-dependent Python control flow and CPU/GPU synchronization such as `.item()` are unsuitable. The 2.15 documentation permits a branch on GPU data only when it is expressed with `torch.cond`.
+Replay uses the same captured virtual addresses. Imagine capturing `out = 2 * static_input` with input values `[1, 3]`. Predict what happens if you point the Python name `static_input` at a new tensor containing `[5, 6]`: the graph still reads its original address. Copy `[5, 6]` **into** the original storage instead and the replay can produce `[10, 12]`. Keep input, output, model state, and graph alive. Shapes, layouts, and the captured operation sequence must remain compatible. Python branches execute during capture, not per replay; data-dependent Python control flow and CPU/GPU synchronization such as `.item()` are unsuitable. The 2.15 documentation permits a branch on GPU data only when it is expressed with `torch.cond`.
 
 Warm up on a side stream before capture so initialization and library setup happen outside the captured region. `torch.cuda.graph` supplies a capture stream; raw capture methods have additional stream responsibilities. During capture, exclude other noncaptured CUDA work in the process. RNG has specialized graph-safe rules: do not infer that every random generator or state-management operation is capturable.
 
@@ -204,4 +220,4 @@ Checked 2026-12-01.
 - [Tensor API documentation source, v2.15.0](https://github.com/pytorch/pytorch/blob/v2.15.0/torch/_tensor_docs.py): `record_stream` and `copy_`.
 - [Official pinned-memory/nonblocking tutorial source](https://github.com/pytorch/tutorials/blob/main/intermediate_source/pinmem_nonblock.py): overlap requirements and host-buffer mutation hazards; this moving reference contains hardware-specific measurements, not guarantees.
 
-[Book](../README.md) | [Previous](./10_data_pipeline.md) | [Next](./12_inference_attention_and_quantization.md)
+[Book](../README.md) | [Previous](./10_data_pipeline.md) | [Next](./13_distributed_training.md)

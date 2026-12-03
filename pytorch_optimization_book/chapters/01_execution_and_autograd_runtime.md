@@ -103,6 +103,15 @@ In the script, `hidden` is visible because we gave it a name. In the original `n
 
 We stopped at `loss.backward()` to inspect the gradient. The next line in the original loop, `optimizer.step()`, consumes that gradient and changes the weights. This gives us the dependencies to trace on a GPU: **scores before loss, loss before backward, gradients before update**.
 
+**Pause and predict:** `features` doesn't require a gradient. Does that mean backward can forget the feature values before it computes the first layer's weight gradients?
+
+<details markdown="1">
+<summary>Check which values backward needs</summary>
+
+There is no gradient on `features` in this script because we didn't ask PyTorch to compute one. That doesn't make the features disposable: the first linear layer still needs their *values* to compute its own weight gradients. Whether a tensor needs a derivative and whether a backward formula needs its value are two different questions.
+
+</details>
+
 ## 4. Put the same step on a GPU
 
 Suppose the classifier and its inputs are already on a CUDA device. In GPU documentation, the CPU side is the **host** and the GPU side is the **device**. Python still runs on the host. When it calls `model(features)`, PyTorch does some work on the host and **enqueues** (submits) GPU work to a **stream**, an ordered queue. When the call returns, `logits` is a CUDA tensor that the next call can use to submit more GPU work; its values don't have to be ready yet. This is **asynchronous execution**: submitting work and finishing it are separate events.

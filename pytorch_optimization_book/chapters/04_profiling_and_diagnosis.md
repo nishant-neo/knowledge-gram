@@ -36,6 +36,15 @@ Profiler tables commonly show:
 
 Adding parent and child total times double-counts work. Adding concurrent device intervals can exceed wall time. A large CPU time for a synchronization function can reflect waiting for earlier GPU work.
 
+**Pause and predict:** In a simplified trace, `row_loop` takes 12 ms total, including 9 ms in its linear calls. Does `12 + 9` tell you the time spent in the loop?
+
+<details markdown="1">
+<summary>Check the nesting</summary>
+
+No. Picture a 12 ms bar for `row_loop` with the linear calls drawn *inside* it. Adding 9 ms again counts those calls twice. If the linear calls are the only children in this simplified trace, the parent has 3 ms of self time.
+
+</details>
+
 The correct next step after a suspicious table entry is often a timeline, not a rewrite.
 
 ## A complete CPU profiling example
@@ -129,6 +138,14 @@ Use a small active window after startup for steady state, plus a separate captur
 Record-shapes instrumentation can alter object lifetimes and overhead. Confirm performance conclusions outside the profiler.
 
 ## A timeline reading method
+
+Here's what to look for before worrying about exact operator names. In this sketch, time moves right. The CPU submits work for batch B while the GPU runs A, so the two rows overlap. The gap after A is where you should ask "what is B waiting for?" The picture alone doesn't tell you whether it is a slow transfer, late submission, or another dependency.
+
+```text
+CPU: [submit A] [--- submit B ---]
+GPU:            [-- run A --]     [-- run B --]
+                            ^ gap ^
+```
 
 Inspect the following in order:
 

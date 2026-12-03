@@ -15,7 +15,16 @@ API examples use interfaces available since PyTorch 2.9 and were re-checked agai
 
 ## 7.1 Range and precision solve different problems
 
-The exponent controls scale; the fraction controls spacing between nearby representable values. For ordinary normalized binary values, the leading significand bit is implicit.
+Try a decimal analogy: `1.23 × 10^4` means `12,300`. The **exponent** (`4`) determines the scale; the digits in `1.23` determine how finely you can distinguish numbers at that scale. Floating-point hardware uses base two instead of ten, but the roles are similar. The exponent controls the scale and the stored fraction bits help set the spacing between nearby values. For ordinary normalized binary values, the leading significand bit is implicit.
+
+**Pause and predict:** FP16 and BF16 both use two bytes. If your main concern is representing `100,000` as a finite value, which one would you try first? If your concern is distinguishing nearby values around `1`, which one has smaller steps?
+
+<details markdown="1">
+<summary>Check range and spacing separately</summary>
+
+BF16 has the larger range; `100,000` is above FP16's largest finite value. FP16 has the smaller gap above `1`. Neither format is automatically better for a whole operation: look at intermediate values too.
+
+</details>
 
 | Format | Storage | Exponent / stored fraction bits | Smallest positive normal | Largest finite value | Gap above 1 |
 | --- | --- | --- | --- | --- | --- |
@@ -56,6 +65,8 @@ Similarly, directly exponentiating a logit of 12 exceeds FP16 range. Stable soft
 
 ## 7.3 Autocast chooses operation precision, not a universal model dtype
 
+Think of **autocast** as a rule for how to run each eligible operation, not a command to rewrite every stored number. For example, on CUDA with FP16 autocast, a linear layer can run in FP16 while cross-entropy runs in FP32. We still give the optimizer FP32 parameters in the conventional recipe. This is how one forward pass can use both formats without asking the reader to cast each tensor by hand.
+
 Modern AMP uses `torch.amp.autocast` and, for the common CUDA FP16 training recipe, `torch.amp.GradScaler`. The older device-specific `torch.cuda.amp` entry points are deprecated in the checked documentation.
 
 Keep model parameters and optimizer construction in FP32 for the conventional recipe. Put forward and loss computation inside autocast; put backward outside it. Eligible operations choose their documented execution dtype. This does not mean every activation, reduction, parameter, or optimizer buffer becomes FP16.
@@ -69,6 +80,8 @@ BF16 often does not need loss scaling because of its wider exponent range, but i
 ## 7.4 Scaling, clipping, and step skipping form one protocol
 
 Multiplying a loss by scale $S$ multiplies its derivatives by $S$. Small gradients can then survive lower-precision intermediate arithmetic. Before updating FP32 parameters, gradients must be divided by $S$. Scaling cannot repair a forward activation that already became infinite, nor can it make an FP16-incompatible pretrained model safe.
+
+For one hypothetical gradient, scaling a loss by `128` turns a gradient of `0.000001` into `0.000128` in exact arithmetic. Dividing by `128` before the update restores the intended magnitude; it doesn't undo any rounding that already happened. Clipping belongs **after** that division: otherwise you'd compare `0.000128`, not `0.000001`, to the clip threshold. In the typical FP16 recipe, the **gradient scaler** manages the scale and skips the update if it finds non-finite gradients.
 
 **Standalone CUDA training script - one optimizer and an update-based scheduler.** This uses ordinary, unfused SGD and default automatic scale updates. The scale-comparison skip test assumes a finite positive scale and no manually supplied `new_scale`; it is not a general multiple-optimizer protocol.
 

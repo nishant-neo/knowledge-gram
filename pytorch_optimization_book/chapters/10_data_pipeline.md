@@ -17,7 +17,7 @@ The central distinction is **latency of one batch versus production interval bet
 
 ## 10.1 Model the stages before adding workers
 
-Imagine the CPU spends 24 ms preparing a batch and the GPU spends 8 ms consuming it. With one worker and overlap, the GPU still waits for the CPU; with enough workers, the GPU may become the limit instead. The rule inside the formula below is the same one we used in [chapter 01's overlap example](./01_execution_and_autograd_runtime.md#5-find-the-path-that-sets-the-step-time): when stages run side by side, the slowest sustained stage sets the pace.
+Follow two batches instead of one: while the GPU trains on batch A, the CPU can prepare batch B. Time from storage to the first result includes both stages, but after that the stages can work side by side. The [overlap rule from chapter 01](./01_execution_and_autograd_runtime.md#5-find-the-path-that-sets-the-step-time) tells us to look for the stage with the slowest sustained output. In the bound below, **pinning** means making host storage nonpageable so it can serve as the source for suitable asynchronous transfers.
 
 Let a batch require $D$ compressed bytes, storage bandwidth $B_s$, CPU decoding/collation work $C$ CPU-seconds, effective worker parallelism $W$, pinning time $t_p$, transfer time $t_h$, and device time $t_g$. An optimistic steady-state bound is
 
@@ -39,6 +39,15 @@ Tiny random files pay metadata and seek/request overhead repeatedly. Sequential 
 Decode only required fields and avoid repeated conversions through Python lists. Open worker-local file handles lazily rather than serializing live connections. Bound retries, surface corrupt records, and count failures; an unbounded retry becomes a tail-latency problem.
 
 Collation determines more than stacking. Specify dtype, padding value, valid-position mask, lengths, and identifiers. Padded targets must not accidentally contribute to the loss denominator. Returning a dictionary of tensors also lets the standard pinning traversal recognize its contents; custom batch classes need a suitable `pin_memory()` method.
+
+**Predict.** Collate rows `[7, 9]` and `[4]` into a rectangular batch `[[7, 9], [4, 0]]`. If the training objective averages a loss over real tokens, what mask and denominator should it use?
+
+<details markdown="1">
+<summary>Check the batch contract</summary>
+
+Use `[[True, True], [True, False]]` and divide the sum of valid losses by three, not four. The extra slot is a storage convenience, not a training example. The example below constructs this mask by comparing each column index with that row's original length.
+
+</details>
 
 ## 10.3 A loader that also works with zero workers
 
@@ -119,7 +128,7 @@ if __name__ == "__main__":
         assert sorted(seen) == list(range(23))
 ```
 
-The assertions audit coverage and mask consistency, not performance. Change workers independently of pinning, then measure an actual dataset.
+Read the assertions as two separate promises. The mask count verifies how many positions are real in each row; sorted IDs verify that every one of the 23 records arrived exactly once, including the final three-record batch. Neither proves speed. Start with this zero-worker baseline, vary workers independently of pinning, then measure an actual dataset.
 
 ## 10.4 Replication, seeds, and sample ownership
 
@@ -129,7 +138,7 @@ PyTorch derives each worker's seed from a base seed and worker identifier. In cu
 
 Persistent workers do not rerun `worker_init_fn` each epoch. Editing `dataset.epoch` in the parent does not generally edit worker replicas. For augmentations that must remain identical despite worker-count changes, derive randomness from a documented stable combination of run seed, epoch, sample ID, and augmentation view; do not use Python's process-randomized `hash()`. Carry epoch information through an explicit worker-visible mechanism.
 
-Map-style sampling selects indices in the main process. Do not combine a custom sampler with `shuffle=True`; a custom batch sampler also replaces the loader's batch-size/drop policy. Iterable datasets instead need explicit sharding across both ranks and workers, or each replica can emit the same records. Their `drop_last=True` can drop a tail **per worker**, and `len(loader)` can be only an estimate.
+A **map-style** dataset answers requests for indices, like `TokenRows` above. A **sampler** chooses those indices in the main process before workers fetch them. Do not combine a custom sampler with `shuffle=True`; a custom batch sampler also replaces the loader's batch-size/drop policy. An **iterable** dataset, by contrast, yields its own records as it advances. If two workers each open the same unpartitioned stream, each can produce records A, B, and C; faster iteration would then count duplicates. Explicit sharding assigns disjoint subsets across distributed processes (ranks) and their workers. For iterable datasets, `drop_last=True` can drop a tail **per worker**, and `len(loader)` can be only an estimate.
 
 ## 10.5 Bucketing without changing the objective
 

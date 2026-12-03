@@ -7,15 +7,17 @@ tags: [triton, matmul, tuning, gpu]
 
 [Contents](../README.md) | [Previous](./17_triton_fusion_and_normalization.md) | [Next](./19_triton_debugging_and_profiling.md)
 
+In a linear layer, every output feature uses the same input row but different weights. That shared input is one opportunity for **reuse**: load a value once, then use it in several calculations. We'll first work one output tile by hand, then check what happens at each edge of the matrix. Only after the kernel agrees with a reference do we ask which tile size suits a GPU and workload.
+
 ## Reuse is the central idea
 
-Matrix multiplication is not simply a large collection of unrelated dot products. A value from `A` participates in multiple output columns, and a value from `B` participates in multiple output rows. A good implementation reuses those values near the arithmetic hardware.
+Matrix multiplication is not simply a large collection of unrelated dot products. A value from `A` participates in multiple output columns, and a value from `B` participates in multiple output rows. Say `A = [[1, 2], [3, 4]]` and `B = [[5, 6], [7, 8]]`. Give one program all four outputs. The first pair of inner positions (index zero in `A`'s columns and `B`'s rows) contributes `[[5, 6], [15, 18]]`. The next contributes `[[14, 16], [28, 32]]`. Adding the two gives `[[19, 22], [43, 50]]`. Notice that the input value `1` was needed for both `5` and `6` in the first contribution. We don't need to load it twice.
 
-For `(M, K) @ (K, N)`, assign each program an output tile `(BM, BN)`. It iterates over K in chunks of width `BK`, loads `(BM, BK)` and `(BK, BN)` input tiles, and accumulates their product into FP32 values.
+For `(M, K) @ (K, N)`, the output has `M` rows and `N` columns, while `K` is the number of terms in each output's dot product. Assign each program an output tile `(BM, BN)`. It iterates over K in chunks of width `BK`, loads `(BM, BK)` and `(BK, BN)` input tiles, and accumulates their product into FP32 values.
 
 For one K chunk, useful arithmetic is approximately `2*BM*BN*BK`. With FP16 inputs, input traffic is ideally `2*(BM*BK + BK*BN)` bytes, ignoring cache sharing between programs and output stores.
 
-For square output tiles, increasing width from 32 to 128 raises this idealized input arithmetic intensity from 16 to 64 FLOP/byte. But the FP32 accumulator grows from 1,024 to 16,384 logical values. That resource cost explains why bigger is not automatically better.
+**Arithmetic intensity** is the number of arithmetic operations performed per byte moved. For square output tiles, increasing width from 32 to 128 raises this idealized input arithmetic intensity from 16 to 64 FLOP/byte. But the FP32 **accumulator**, which holds running totals for the tile, grows from 1,024 to 16,384 logical values. That resource cost explains why bigger is not automatically better.
 
 ## A deliberately simple implementation
 
@@ -130,6 +132,15 @@ The random-input tolerances are a starting point for the bounded test distributi
 
 The final M tile may contain invalid rows. The final N tile may contain invalid columns. The final K chunk may contain invalid reduction positions.
 
+**Predict.** Say `M=3`, `N=5`, `K=3`, with two positions per tile in each direction for this pencil-and-paper example. The last program along both output dimensions describes rows `[2, 3]` and columns `[4, 5]`. Which result does it store, and which inner position of its final K chunk contributes?
+
+<details markdown="1">
+<summary>Check the output edges and the sum edge</summary>
+
+Only output `(2, 4)` exists. The last K chunk describes `[2, 3]`, but only index `2` contributes; both input loads fill the invalid K position with zero. The output mask handles rows and columns, not K. The input masks handle the applicable output dimension *and* K.
+
+</details>
+
 All three matter:
 
 - Invalid M/N input accesses must be masked.
@@ -158,11 +169,11 @@ Compare against the application's accuracy needs, not only a nominal output dtyp
 
 Possible knobs include `BM`, `BN`, `BK`, `num_warps`, `num_stages`, tile ordering, and target-specific features. Change one conceptual mechanism at a time until you understand the trade-off.
 
-Increasing `BK` reduces the number of K-loop iterations and changes scheduling/resource use, but for fixed `BM` and `BN` it does not by itself increase the idealized input arithmetic intensity derived above: `BK` cancels from the ratio.
+Increasing `BK` reduces the number of K-loop iterations and changes scheduling/resource use. If you double `BK` with `BM` and `BN` fixed, each full chunk performs twice the arithmetic but also reads twice the input bytes. So `BK` cancels from the idealized intensity ratio above. If timing improves, look for a different explanation, such as reduced loop overhead or a better schedule.
 
 Increasing `BM` or `BN` increases reuse within a program, but also grows the accumulator or input tiles. Too few output tiles can leave compute units without enough independent work.
 
-Software pipelining may overlap loads with computation, but additional stages need resources. A configuration that wins on one GPU generation, dtype, or shape family can lose on another.
+**Software pipelining** schedules a load for a future K chunk while computing on the current one. Overlap can hide load time, but additional stages need resources to hold the in-flight data. A configuration that wins on one GPU generation, dtype, or shape family can lose on another.
 
 ## A small autotuning integration fragment
 

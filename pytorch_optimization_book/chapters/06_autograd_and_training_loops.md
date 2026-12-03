@@ -42,6 +42,8 @@ After validation, restore the intended training modes, including any deliberatel
 
 ## 6.3 A missing gradient is not a gradient containing zero
 
+Imagine a model with two output heads: one scores class labels and the other predicts a number. This batch trains only the classification head. Its gradient might be exactly zero for a particular weight. The unused head, on the other hand, may get no gradient at all. The optimizer can tell those cases apart: a tensor full of zeros is an input to an update; `None` means there's no gradient to use for that parameter.
+
 `optimizer.zero_grad(set_to_none=True)`, the default since PyTorch 2.0, removes gradient references for parameters owned by that optimizer. Backward creates gradients as needed. This can avoid writing zeros into existing buffers, but allocator caching means the corresponding device reservation need not disappear.
 
 The semantic difference matters. Standard PyTorch optimizers skip parameters whose gradient is `None`. A zero gradient tensor still participates in an update: momentum or weight decay can move that parameter. `set_to_none=False` zeros existing gradients; it does not manufacture a gradient for every parameter that has never received one.
@@ -49,6 +51,24 @@ The semantic difference matters. Standard PyTorch optimizers skip parameters who
 Manual gradient code must therefore check `p.grad is not None`. Clear at the beginning of each accumulation group, not every microbatch and not merely every epoch. Also remember that `optimizer.zero_grad()` covers its parameter groups, whereas `model.zero_grad()` covers the module's parameters.
 
 ## 6.4 Accumulate the intended objective, including the tail
+
+Think of the two chunks as parts of **one** update. Each chunk small enough to run on its own is called a **microbatch**. In the example at the start of this chapter the first 20 rows should contribute `20/32` of the total mean, and the remaining 12 should contribute `12/32`.
+
+```text
+clear gradients
+    |-- first 20 rows -> backward on 20/32 × their mean loss
+    |-- last 12 rows  -> backward on 12/32 × their mean loss
+apply one optimizer update
+```
+
+**Pause and predict:** If you clear the gradients just before the second backward call, which rows still influence the update?
+
+<details markdown="1">
+<summary>Check what the optimizer sees</summary>
+
+Only the last 12. The second backward call has no way to recover the first chunk's gradient after you clear it. The script below checks the accumulated gradient against a single full-batch backward pass, so a misplaced reset becomes a detectable error.
+
+</details>
 
 For microbatch $j$, let $n_j$ be its number of equally weighted examples and $\bar L_j$ its mean loss. The effective-batch objective is
 

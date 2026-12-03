@@ -5,11 +5,13 @@ tags: [projects, study, mastery, experiments]
 
 # 27. Capstones and mastery checks
 
-[Contents](../README.md) | [Previous](./26_retrieval_case_study.md) | [Next: LLM pretraining](./28_decoder_pretraining.md) | [Experiment workbook](../appendices/c_experiment_workbook.md)
+[Contents](../README.md) | [Previous](./24_tensor_and_pipeline_parallelism.md) | [Next: LLM pretraining](./28_decoder_pretraining.md) | [Experiment workbook](../appendices/c_experiment_workbook.md)
 
 ## What "zero to advanced" should mean
 
-Knowing API names is not mastery. A capable optimization engineer can specify a problem, create a trustworthy reference, isolate a bottleneck, make a measured intervention, explain failures, and defend the final trade-offs.
+A teammate asks, “Can you make this faster?” Before choosing a tool, ask what result must stay the same and where the clock starts and stops. A **reference** is the implementation you trust for correctness; a **baseline** is the unchanged version you measure against. They can be different: a simple FP64 loop may be the clearest reference, while the current production library call is the fair performance baseline. The projects below practice making and defending that distinction.
+
+Start with A for a CPU-only experiment you can finish end to end. Try B and C to practice preserving an update or a compiled workload's semantics; D and F turn the same habits toward input and communication bottlenecks. For custom kernels, E isolates one row reduction, G adds training integration, and H scales the reduction idea to attention. Choose I for optimizer or model-parallel work, or J for serving. You do not need to complete every project before starting a track; use the prerequisites listed with each one.
 
 The projects below deliberately do not require a fixed percentage speedup. Hardware and workloads differ, and a strong baseline may be difficult to beat. A reproducible negative result with a sound explanation is better evidence of skill than a large but invalid speedup.
 
@@ -60,6 +62,8 @@ Use a small MLP and a fixed synthetic dataset first. Disable dropout/batch-depen
 
 For a mean loss over examples, accumulate sample-summed losses and divide by the true group sample count, or weight each microbatch mean accordingly. Dividing every microbatch by a fixed accumulation count is wrong when microbatches or the last group have unequal sizes.
 
+Make the smallest test one that can fail: three per-example gradients are `2, 4, 9`, with the first two in one microbatch and the third alone. **Predict:** Is the mean of the two microbatch means the full-batch result? **Check:** No. Equal weight gives `(3 + 9)/2 = 6`; weighting by sample count gives `(2·3 + 9)/3 = 5`. Now test the same pattern with tensors and compare optimizer state as well as the final weights.
+
 Reset model, optimizer, RNG, inputs, and gradient state before comparing implementations. AMP comparisons require numerical and longer-run quality checks, not exact equality. With gradient scaling, unscale before clipping.
 
 If dropout or batch normalization makes microbatch execution differ from a full batch, explain why. Do not hide a changed optimization trajectory behind loose tolerances.
@@ -102,6 +106,8 @@ Use a representative CPU preprocessing workload and a GPU model. Begin with a co
 ### Solution strategy
 
 One device stream already provides ordering, not necessarily overlap. Useful transfer/compute overlap usually needs independent work, appropriate copy behavior, explicit stream dependencies, and safe lifetimes.
+
+Draw two batches before tuning workers: transfer of batch A must precede compute on A, but transfer of B may overlap compute on A if it uses an independent buffer. If a trace shows overlap but the delivered batch order or values change, it is not a successful optimization. That check belongs beside the timing, not after the fastest configuration is chosen.
 
 Do not overwrite pinned source buffers until the transfer has completed. Do not allow allocator reuse of a device tensor while another stream still uses it. Treat `record_stream` and waits as lifetime/order tools with specific purposes, not interchangeable incantations.
 
@@ -267,6 +273,8 @@ Report goodput, not peak tokens per second. A configuration whose queue grows du
 Expect outputs to change with batch composition. Divergences at tiny top-two margins indicate [batch variance](./25_llm_serving_systems.md#batch-invariance-why-outputs-change-with-batch-composition); divergences at large margins indicate a bug, so bisect by disabling prefix caching, chunking, and speculation one at a time. CPU-only readers can complete the capacity calculation of step 1, simulated versions of step 4, and the bound of step 6 with chapter 25's code, and must label the remaining steps as unverified.
 
 ## A report rubric
+
+Try these hypothetical observations before writing your first report: a 40 ms step includes an 8 ms region that you make twice as fast. **Predict:** With everything else unchanged and no overlap, what should step time be? **Check:** 36 ms, not 20 ms. If you still see 40 ms, check that the step trace includes the faster region and look for another region that grew or for overlap that invalidates the serial assumption. Record the prediction, the differing observation, and the next test. That is stronger evidence than “the kernel got twice as fast” on its own.
 
 | Category | Evidence |
 | --- | --- |

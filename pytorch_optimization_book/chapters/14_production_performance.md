@@ -5,9 +5,11 @@ tags: [pytorch, optimization, production, latency, reproducibility]
 
 # 14. Production performance engineering
 
-[Book](../README.md) | [Previous](./13_distributed_training.md) | [Next](./15_triton_programming_model.md)
+[Book](../README.md) | [Previous: LLM serving](./25_llm_serving_systems.md) | [Next: NVIDIA Triton Inference Server](./35_nvidia_triton_inference_server.md)
 
-A production optimization succeeds when it improves a service or training objective under real constraints. A faster kernel can coexist with worse user latency, higher failure rates, or lower model quality. State the contract first: workload, offered load, successful throughput, latency percentiles, memory/cost limits, and quality thresholds.
+A profiler says the model now runs in 6 ms instead of 10 ms. A customer says the app feels slower. Both can be right: the timer may exclude time spent in a queue. Start by following the request from arrival to response. Next, replay traffic that can expose waiting, including bursts. Finally, decide what evidence would let you deploy or force you to roll back.
+
+Write the contract before measuring: what work requests ask for, how many arrive per second (**offered load**), how many complete successfully per second (**successful throughput**), and how long different requests wait. Add memory and cost limits, quality thresholds, and an acceptable failure rate. Otherwise moving work or failures outside a timer can masquerade as an improvement.
 
 Nothing in this chapter is a measured claim about this repository. Numerical scenarios are hypothetical, and the standalone queue example is a deliberately simplified model.
 
@@ -15,7 +17,7 @@ Nothing in this chapter is a measured claim about this repository. Numerical sce
 
 Request latency can include network transit, queueing, preprocessing, batch formation, transfers, model execution, postprocessing, and serialization. Define where timestamps begin and end. GPU event time measures a device interval, not client-observed service latency.
 
-The median, p50, describes a typical request; p95 and p99 describe slower portions of the distribution. Quantile definitions differ, so name the estimator. Do not average worker p99 values and label the result global p99: merge observations or compatible histograms, then calculate the quantile.
+A **percentile** describes a position in the sorted latency observations. The median (p50) describes a typical request; p95 and p99 show what users near the slow end see, often called **tail latency**. In the *nearest-rank* estimator, sort the values, multiply the percentile as a fraction by the count, round up, and count from one. With five responses at `[6, 8, 8, 9, 40]` ms, p50 is the third value (8 ms) and p95 is the fifth (40 ms). Quantile definitions differ, so name the estimator. Do not average worker p99 values and label the result global p99: merge observations or compatible histograms, then calculate the quantile.
 
 Report offered, admitted, completed, failed, timed-out, and rejected requests separately. Counting only successful responses can hide overload and censor the worst latencies. For generation, distinguish time to first token, inter-token latency, and completion time, conditional on prompt/output lengths; [chapter 25](./25_llm_serving_systems.md) applies these metrics to LLM serving schedulers and KV-cache management.
 
@@ -29,7 +31,7 @@ where $\bar L$ is average requests in the system, $\lambda$ completed throughput
 
 ## 14.2 Why utilization amplifies tails
 
-Consider the idealized M/M/1 queue: Poisson arrivals at rate $\lambda$, independent exponential service at rate $\mu$, one server, and $\lambda<\mu$. Its mean residence time and latency quantile are
+Even if a server clears requests faster than they arrive *on average*, two arriving together can make the second wait. The busier the server, the less slack it has to clear that backlog. For an idealized example, consider the **M/M/1** queue: arrivals independently distributed over time as a Poisson process at rate $\lambda$, independent exponential service times with mean $1/\mu$, one server, and $\lambda<\mu$. Its mean residence time and latency quantile are
 
 $$
 \mathbb E[W]=\frac1{\mu-\lambda},
@@ -48,7 +50,9 @@ A closed-loop client sends another request after a response. As the server slows
 
 Replay burst patterns, request-size correlations, cache locality, retries, and a realistic mix of models. Poisson arrivals are a useful synthetic baseline, not a universal model of production traffic.
 
-**Standalone standard-library example - deterministic, one FCFS server, fixed 4 ms service, no batching, drops, or network.** Both traces offer roughly 200 requests/s; the bursty trace releases ten every 50 ms. This demonstrates queue arithmetic, not PyTorch performance.
+**Standalone standard-library example - one first-come, first-served server, fixed 4 ms service, no batching, drops, or network.** Both traces offer roughly 200 requests/s; the bursty trace releases ten every 50 ms. Unlike the queue model above, this example uses fixed arrival and service times. It demonstrates queue arithmetic, not PyTorch performance.
+
+**Predict.** If the first three requests all arrive at time zero, when do they finish? Each starts at the later of its arrival and the previous finish, so the answers are 4, 8, and 12 ms. Now predict what happens if they arrive 5 ms apart, then run the script to check the same reasoning on longer traces.
 
 <!-- book-test: stdlib -->
 ```python
@@ -127,7 +131,7 @@ Use the [experiment workbook](../appendices/c_experiment_workbook.md) to retain 
 
 `python -m torch.utils.collect_env` can supplement this manifest in an installed environment; it does not capture model identity, workload semantics, or every deployment option. Review environment reports before sharing because they can expose paths or host details.
 
-Progress through staged gates: reference-output and task-quality checks; focused operator/model benchmarks; end-to-end load replay; a limited canary with rollback; then broader deployment. Canary comparisons need matched traffic slices and enough duration to encounter cold paths and bursts.
+Use stages in which each test answers a different question: reference-output and task-quality checks ask whether behavior is acceptable; focused benchmarks ask whether the changed work got faster; end-to-end replay asks whether users would benefit under load. Then try a **canary**, a deployment to a limited share of real traffic with a tested way back, before releasing more broadly. Canary comparisons need matched traffic slices and enough duration to encounter cold paths and bursts.
 
 Set absolute service limits and relative regression limits. For example, a **hypothetical** gate might require p99 below 150 ms at a specified offered load, no more than 0.2 percentage points of accuracy loss, and adequate memory headroom. These values are not defaults. Test long contexts, concurrency extremes, cancellation, and recovery as well as common shapes.
 
@@ -192,4 +196,4 @@ Checked 2026-12-01; PyTorch contracts use v2.15.0.
 - [Environment collection utility](https://github.com/pytorch/pytorch/blob/v2.15.0/torch/utils/collect_env.py).
 - [NVIDIA Perf Analyzer request-generation controls](https://github.com/triton-inference-server/perf_analyzer/blob/main/docs/cli.md): concurrency, request rates, and constant/Poisson arrivals. This inference-server tool is distinct from the Triton kernel language in later chapters.
 
-[Book](../README.md) | [Previous](./13_distributed_training.md) | [Next](./15_triton_programming_model.md)
+[Book](../README.md) | [Previous: LLM serving](./25_llm_serving_systems.md) | [Next: NVIDIA Triton Inference Server](./35_nvidia_triton_inference_server.md)

@@ -7,7 +7,7 @@ tags: [optimizers, training, fusion, memory]
 
 [Contents](../README.md) | [Previous](./22_triton_fused_attention.md) | [Next](./24_tensor_and_pipeline_parallelism.md)
 
-> **Part V. Scale and serve: advanced PyTorch systems.** Parts I-IV built cost models, optimized ordinary PyTorch, and wrote Triton kernels. Part V applies those tools to whole systems: the optimizer step (this chapter), [tensor and pipeline parallelism](./24_tensor_and_pipeline_parallelism.md), and [serving](./25_llm_serving_systems.md).
+> **Part V. Advanced training systems.** Parts I-IV built cost models, optimized ordinary PyTorch, and wrote Triton kernels. Part V applies those tools to the optimizer step and to [tensor and pipeline parallelism](./24_tensor_and_pipeline_parallelism.md). For serving, see [Part VIII](./34_inference_optimization_path.md).
 
 Return to the line that actually changed a weight in our first classifier: `optimizer.step()`. In plain SGD, one weight update reads the weight and its gradient, subtracts the learning-rate-scaled gradient, and writes the new weight. AdamW does more: it also reads and updates two running statistics for each weight. The arithmetic for one weight is short, but a large model must move those values for millions or billions of weights. A computation that mostly reads and writes data in this fashion is called a **streaming workload**.
 
@@ -19,7 +19,7 @@ Start by counting the reads and writes for one weight. Then compare how PyTorch 
 
 ### Bytes per parameter
 
-PyTorch's AdamW with learning rate $\eta$, decoupled weight decay $\lambda$, and step $t$ performs, for every element:
+Read the following update as a recipe for a single weight $\theta$. The gradient $g$ comes from backward. AdamW carries two **moments**, running averages of $g$ and $g^2$, called $m$ and $v$. Because they start at zero, **bias correction** compensates for that initial pull toward zero. **Decoupled weight decay** shrinks $\theta$ separately instead of changing the gradient used to update the moments. With learning rate $\eta$, decay $\lambda$, and step $t$, PyTorch's AdamW performs:
 
 $$
 \begin{aligned}
@@ -30,7 +30,9 @@ v &\leftarrow \beta_2 v + (1-\beta_2)\,g^2,\\
 \end{aligned}
 $$
 
-The bias corrections depend only on $t$, so they are scalars. An ideal implementation reads $\theta$, $g$, $m$, $v$ once and writes $\theta$, $m$, $v$ once: in FP32, $16+12=28$ bytes per parameter for about a dozen FLOPs, an arithmetic intensity near 0.5 FLOP/byte--far below any accelerator's [ridge point](./02_hardware_and_cost_models.md#arithmetic-intensity-and-the-roofline).
+For a tiny first step, take $g=-2$, $m=v=0$, $\beta_1=1/2$, and $\beta_2=3/4$. The new $m$ is $-1$ and the new $v$ is $1$. Those are the values saved for the next step; the bias-corrected values $-2$ and $4$ are only needed while evaluating this update. The bias correction factors depend only on $t$ and the betas, so they are scalars for a parameter group with the same step and betas.
+
+**Predict:** Which of the four FP32 values read by the update does an ideal AdamW kernel not need to write back? **Check:** The gradient $g$ is input only. Read $\theta$, $g$, $m$, $v$ once and write $\theta$, $m$, $v$ once: $16+12=28$ bytes per parameter for about a dozen FLOPs. The ratio of work to bytes moved, or **arithmetic intensity**, is near 0.5 FLOP/byte, far below the [ridge point](./02_hardware_and_cost_models.md#arithmetic-intensity-and-the-roofline) where an accelerator goes from bandwidth-limited to compute-limited.
 
 | One-pass update | Reads per parameter | Writes per parameter | Bytes |
 | --- | --- | --- | --- |
@@ -134,7 +136,9 @@ For a hypothetical 400-tensor model, eight operations per tensor, and 36 tensors
 
 ## Three implementations in torch.optim
 
-The **for-loop** (single-tensor) path issues several kernels per parameter. The **foreach** path groups tensors by device and dtype and calls `torch._foreach_*` operations, one launch per operation per batch of tensors ("horizontal fusion" in the docs). The **fused** path adds vertical fusion: the whole update for a batch runs in one kernel such as `torch._fused_adamw_`.
+The **for-loop** (single-tensor) path issues several kernels per parameter tensor. The **foreach** path groups tensors by device and dtype and calls `torch._foreach_*` operations, one launch per operation per batch of tensors ("horizontal fusion" in the docs). The **fused** path adds vertical fusion: the whole update for a batch runs in one kernel such as `torch._fused_adamw_`.
+
+Picture three small tensors, each needing two simple operations. In this idealized count the loop launches six kernels; grouping across tensors gives two launches; combining the two operations as well gives one. These are different savings: grouping removes launches, while combining operations can also keep intermediates off device memory. For one huge tensor, only the second mechanism helps in this model; real paths have the batching limits and extra work described below.
 
 ### Which optimizers and devices have which path
 
@@ -252,6 +256,8 @@ Three consecutive runs in the shared validation VM (102,912 elements):
 Loop and foreach were bitwise identical here; fused differed by one FP32 rounding step at unit scale because it evaluates the formula in another order. Earlier six-thread runs, while other jobs shared the VM, gave fused medians from 0.49 ms to 77 ms. Read the table as evidence of numerical agreement and a working harness, not speed: **CPU timing does not predict GPU behavior**, where launch overhead, batching limits, bandwidth, and asynchrony all differ. Measure on the target device with [chapter 03](./03_measurement_and_experiments.md#gpu-events-and-host-wall-time-answer-different-questions)'s discipline.
 
 ## The work around the step
+
+Don't stop the memory ledger at `optimizer.step()`. The gradient may be read to undo loss scaling, read again to compute the clipping factor, and read and written to apply it. Unscaling converts gradients back to the original loss's units; clipping limits their norm. For one gradient of `2` scaled to `16`, clipping at norm `1` before unscaling gives `1/8` instead of `1`. The order of the passes in the diagram is a correctness requirement, not just a timing choice.
 
 ```mermaid
 flowchart LR
@@ -848,6 +854,8 @@ For Adam, AdamW, and SGD, `fused=True` already provides one-pass multi-tensor CU
 ## Designing an optimizer experiment
 
 ### Measure the optimizer's share
+
+Decide whether you are timing just the update or everything after backward that prepares parameters for the next forward. A faster update that leaves clipping and gradient clearing untouched might barely change the latter. Measure both boundaries and report the fraction of total step time spent in the region you actually changed.
 
 In v2.15.0, `step` and `zero_grad` emit profiler ranges named `Optimizer.step#<Class>.step` and `Optimizer.zero_grad#<Class>.zero_grad`, so no loop changes are needed.
 

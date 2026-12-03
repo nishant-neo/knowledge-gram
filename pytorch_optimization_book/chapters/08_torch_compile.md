@@ -25,7 +25,24 @@ Start with a stable tensor-heavy module or function. Expand the boundary only wh
 
 ## 8.2 Guards are executable assumptions
 
+Imagine that the compiler prepared a version for the classifier's contiguous batch of shape `(32, 4)`. It cannot blindly use that version for every future input. It first checks what that version assumed. Think of the following as a decision sketch, not a promise to generate exactly one version per shape:
+
+```text
+new input -> does an existing version's guard pass?
+              yes -> reuse that version
+              no  -> try capturing another version, or run eagerly
+```
+
 A captured region is specialized under assumptions about its inputs and environment. **Guards** check those assumptions before reusing compiled code. They can cover tensor shape, stride, dtype, device, gradient requirements, module state, Python values, and object identity.
+
+**Pause and predict:** In a straightforward tensor computation with no value-dependent Python, which change is more likely to invalidate a guard: replacing the contents of a `(32, 4)` FP32 input or passing a `(32, 4)` BF16 input?
+
+<details markdown="1">
+<summary>Check what the existing version assumed</summary>
+
+The dtype change is the likely candidate. Changing ordinary values without changing guarded properties generally leaves the version reusable. Check the actual guards rather than assuming this from a slow call; the logging section shows how.
+
+</details>
 
 Changing a tensor's ordinary data values does not inherently require recompilation. Changing an input from contiguous to transposed may. A Python float used as a coefficient can be specialized by value, so repeatedly changing it may produce variants even when tensor shapes stay fixed.
 
@@ -34,6 +51,8 @@ On a call, the runtime looks for an existing variant whose guards pass. If none 
 An optimizer or scheduler inside the compiled boundary can introduce changing Python learning rates or counters. Compiling only the model can avoid those particular guards, although it also leaves optimizer overhead outside the optimized region.
 
 ## 8.3 Graph breaks are not the same as recompilation
+
+Think about two calls to the same function. A **break** is about where capture stops *within* a call: for example, the compiler may hand control back to Python for logging before capturing more tensor work. A **recompile** is about what can be reused *between* calls: a later input may not match any existing variant. A function can compile again for a new dtype without ever breaking its graph.
 
 A **graph break** occurs when capture cannot continue through some code. With the normal `fullgraph=False` behavior, supported regions can be compiled around unsupported Python execution. A **recompilation** instead means previously captured variants cannot serve a later call. A program can have either problem, both, or neither.
 

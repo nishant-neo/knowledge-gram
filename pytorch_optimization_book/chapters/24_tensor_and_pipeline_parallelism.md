@@ -5,17 +5,19 @@ tags: [distributed, parallelism, tensor-parallel, pipeline]
 
 # 24. Tensor, sequence, and pipeline parallelism
 
-[Contents](../README.md) | [Previous](./23_fused_optimizers.md) | [Next](./25_llm_serving_systems.md)
+[Contents](../README.md) | [Previous](./23_fused_optimizers.md) | [Next](./27_capstones_and_mastery.md)
 
 [Chapter 13](./13_distributed_training.md) divided 32 examples between two GPUs. This time, give both GPUs the *same* rows, but ask one to compute the first four hidden features of the classifier's first layer and the other to compute the last four. Neither GPU produces a complete hidden row by itself. The work we split is inside the layer, not across the batch. That's **tensor parallelism** (TP).
 
-We could instead put the first layer on one GPU and the second on another, sending the intermediate values across. That's **pipeline parallelism** (PP), a split between layers. With text, we can also split work across token positions (**sequence or context parallelism**, depending on what the algorithms split). We'll compare what each split saves in memory and what it needs to send between devices. The tiny classifier doesn't need these techniques; it lets us see where the splits are before applying them to bigger models.
+We could instead put the first layer on one GPU and the second on another, sending the intermediate values across. That's **pipeline parallelism** (PP), a split between layers. With text, we can also split work across token positions: **sequence parallelism** here splits otherwise replicated regions of the layer, while **context parallelism** splits attention work across the sequence itself. The tiny classifier doesn't need these techniques; it's a way to see the split before scaling it up.
+
+For each approach, draw two boxes, one per **rank** (a participating process, usually with its own GPU). Label which weights and intermediate activations each rank holds, then draw arrows only when data has to cross the boundary. We'll count memory first, name what those arrows do, then use a two-rank MLP and a pipeline timeline to check the consequences for training.
 
 Scope and evidence: APIs were checked against the PyTorch 2.15 documentation and an installed 2.15 CPU build. The four distributed scripts ran on CPU with gloo and two processes, which checks placement, gradient algebra, and debugging behavior but not GPU performance, NCCL, or overlap. The DTensor and pipelining scripts also need NumPy installed (2.15 uses it in `torch.distributed.tensor.debug` and in pipeline metadata exchange). All bandwidths, FLOP rates, and model sizes are hypothetical. DTensor, TP, and pipelining are documented as experimental or alpha, so pin your version.
 
 ## When data parallelism stops being enough
 
-Three pressures push training beyond DDP and FSDP.
+Distributed Data Parallel (**DDP**) keeps a full replica on every rank; Fully Sharded Data Parallel (**FSDP**) divides stored training state across ranks but assembles a complete unit of parameters when that unit runs. A **microbatch** is the smallest slice of the batch that goes through a forward/backward unit of work. Even if each rank stores only a fraction of the optimizer state, one assembled layer and its activations still need to fit for that microbatch. Three pressures push training beyond DDP and FSDP.
 
 1. **One layer on one microbatch no longer fits.** FSDP must gather each unit's full parameters for compute, and it leaves activations untouched. Activations grow linearly with sequence length, or quadratically if attention scores are stored. Once one gathered unit plus one microbatch's activations exceed device memory, no FSDP degree helps.
 2. **The global batch cannot keep growing.** Each data-parallel rank needs at least one sample, so the global batch is at least `d × microbatch`. Past some size, the model needs more examples to reach the same quality ([time to target quality](./13_distributed_training.md#135-sharding-solves-a-different-memory-problem)). Model parallelism adds devices without enlarging the batch.
@@ -76,7 +78,9 @@ It prints about 1,043 GiB per device for pure DP and 16.3 GiB for both FSDP 64 a
 
 ## Collectives and their cost model
 
-Every strategy here reduces to five communication patterns. Let `n` be the byte size of the full logical tensor and `p` the number of ranks in the group. (In the pipeline section `p` counts stages, one rank per stage.)
+A **collective** is a coordinated communication operation in which every rank of a group participates. Start with two full-size partial vectors: rank 0 has `[1, 2]`, rank 1 has `[3, 5]`. An **all-reduce** sums them and puts `[4, 7]` on both ranks. A **reduce-scatter** computes the same sum but puts only `[4]` on rank 0 and `[7]` on rank 1. **Predict:** If those shards are already the right sums, how can both ranks get `[4, 7]` back? **Check:** An **all-gather** concatenates the shards; another sum is not needed.
+
+The table also includes direct sends and receives, which involve only a pair. Let `n` be the byte size of the full logical tensor and `p` the number of ranks in the group. (In the pipeline section `p` counts stages, one rank per stage.)
 
 | Operation | Before, on each rank | After | Bytes each rank sends (ring) | Typical use |
 | --- | --- | --- | --- | --- |
@@ -144,7 +148,7 @@ The per-layer forward FLOP count `24bsh² + 4bs²h` is from Narayanan et al. (20
 
 ### The MLP: column-parallel, then row-parallel
 
-A transformer MLP computes `Y = GeLU(XA)` and `Z = YB` with `X ∈ ℝ^{n×h}` (`n` tokens), `A ∈ ℝ^{h×f}`, and `B ∈ ℝ^{f×h}`. There are two ways to split `A` across `t` ranks.
+A transformer multilayer perceptron (**MLP**) expands the feature dimension, applies an elementwise nonlinearity (here GeLU), then projects back. It computes `Y = GeLU(XA)` and `Z = YB` with `X ∈ ℝ^{n×h}` (`n` tokens), `A ∈ ℝ^{h×f}`, and `B ∈ ℝ^{f×h}`. Think of one token going from 2 input features to 4 hidden features and back to 2 output features. **Predict:** If each rank owns two distinct hidden features, does it need the other two to apply GeLU? **Check:** No. But each final output feature can depend on all four hidden features, so the two ranks must combine their partial projections. Compare that with splitting the first projection along its summation dimension:
 
 - **Split `A` by rows**, and `X` by columns. Then `XA = Σᵢ XᵢAᵢ`, and the partial sums must be added before GeLU, because `GeLU(a+b) ≠ GeLU(a) + GeLU(b)`. That costs a synchronization point before every nonlinearity.
 - **Split `A` by columns**: `A = [A₁, …, A_t]`. Each rank computes `Yᵢ = GeLU(XAᵢ)` exactly, since GeLU is elementwise, and holds an `n × f/t` slice of the MLP's largest activation. Now split `B` by **rows**, `B = [B₁; …; B_t]`, so that
@@ -549,6 +553,15 @@ $$
 $$
 
 A small bubble needs `m ≫ p`, and under GPipe every stage stores activations for all `m` microbatches before its first backward; GPipe itself pairs the schedule with recomputation, keeping only stage-boundary activations.
+
+For two stages and two microbatches `A` and `B`, the forward timeline is:
+
+| Forward slot | 1 | 2 | 3 |
+| --- | --- | --- | --- |
+| Stage 0 | A | B | idle |
+| Stage 1 | idle | A | B |
+
+**Predict:** How much of the available stage time is idle? **Check:** Two of the six cells, or one third. The backward pass mirrors the fill and drain, so the same fraction appears in the idealized GPipe formula. Adding microbatches fills more cells but also means more forward activations must wait for backward.
 
 **1F1B**, from PipeDream and used synchronously as PipeDream-Flush, gives stage `r` (from 0) `p - r - 1` warm-up forwards, then alternates one forward with one backward, then drains. The bubble is **the same** as GPipe's, but stage `r` never holds more than `p - r` microbatches, so `m` can grow to shrink the bubble without growing memory.
 

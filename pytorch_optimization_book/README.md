@@ -8,7 +8,7 @@ tags: [pytorch, optimization, book, index]
 
 This is a study book, not a list of performance tricks. It develops a way to reason about PyTorch programs, measure them honestly, identify the limiting resource, change the right layer, and verify that the result still computes the intended problem.
 
-**Material:** 34 chapters, three hands-on Triton labs, and four appendices across 42 linked notes. Chapters include worked reasoning, runnable examples, failure modes, and exercises with solutions. A dedicated LLM pretraining part ends with a capstone that moves from a runnable tiny decoder to a multi-node pilot.
+**Material:** 37 chapters, three hands-on Triton kernel labs, and four appendices across 45 linked notes. Chapters include worked reasoning, runnable examples, failure modes, and exercises with solutions. The inference part includes hands-on chapters on NVIDIA Triton Inference Server and vLLM.
 
 The route starts with tensors and a training step. It progresses through execution, hardware, measurement, profiling, layouts, differentiation, precision, compilation, memory, input pipelines, inference, and distributed training. Triton is a substantial later part of the book, after the reader has learned when a custom kernel is justified: it runs from the programming model through debugging, training-ready backward kernels, advanced patterns, and fused attention. The book then scales out to optimizer steps, tensor and pipeline parallelism, and LLM serving. The last part applies the training foundations to pretraining a decoder-only base model.
 
@@ -66,6 +66,8 @@ All book notes and the three Triton labs live inside this folder. Official docum
 
 ## How to study rather than skim
 
+On a first pass, follow the chapter's small example and pause before opening its answer. Use diagrams to trace a value, a request, or a unit of work. Once you can explain what happens without the diagram, return to the derivation or hardware notes. You don't need to memorize the advanced details to keep reading.
+
 For each chapter:
 
 1. **Predict:** Explain the expected execution or cost before running anything.
@@ -103,9 +105,7 @@ Read the exercises before expanding their solutions. Return to the same workload
 | --- | --- |
 | [10. The input and data pipeline](./chapters/10_data_pipeline.md) | How do storage, decoding, workers, padding, and sampling starve an accelerator? |
 | [11. Transfers, streams, and CUDA graphs](./chapters/11_transfers_streams_and_graphs.md) | When is asynchronous work actually overlapped, ordered, and safe? |
-| [12. Inference, attention, and quantization](./chapters/12_inference_attention_and_quantization.md) | How do batching, KV caches, SDPA, precision, and quantization alter the trade-offs? |
 | [13. Distributed training](./chapters/13_distributed_training.md) | Which memory and communication problems do DDP and sharding solve? |
-| [14. Production performance engineering](./chapters/14_production_performance.md) | How do latency tails, admission control, reproducibility, and regression gates change the objective? |
 
 ## Part IV: Triton as an optimization tool
 
@@ -123,19 +123,17 @@ Read the exercises before expanding their solutions. Return to the same workload
 | [Lab 2: reductions and layer normalization](./labs/02_triton_reductions_and_layernorm.md) | Arbitrary-width strided reductions, a LayerNorm kernel, a reusable test matrix, and a bandwidth benchmark |
 | [Lab 3: matrix multiplication and benchmarking](./labs/03_triton_matmul_and_benchmarking.md) | A stride-general tiled matmul with grouped ordering, a fused epilogue, autotuning, and a TFLOP/s report |
 
-## Part V: Scale and serve: advanced PyTorch systems
+## Part V: Advanced training systems
 
 | Chapter | Main questions |
 | --- | --- |
 | [23. Optimizer steps and fused updates](./chapters/23_fused_optimizers.md) | Why is an optimizer step memory-bound, and how do foreach, fused, compiled, and custom updates change it? |
 | [24. Tensor, sequence, and pipeline parallelism](./chapters/24_tensor_and_pipeline_parallelism.md) | How are layers and models split across devices, and what communication and bubbles does each split create? |
-| [25. LLM serving systems](./chapters/25_llm_serving_systems.md) | How do KV-cache paging, continuous batching, prefix reuse, and speculative decoding change serving capacity and latency? |
 
 ## Part VI: Synthesize and demonstrate mastery
 
 | Chapter | Main questions |
 | --- | --- |
-| [26. Retrieval optimization case study](./chapters/26_retrieval_case_study.md) | How do you improve an end-to-end embedding/scoring workload without changing candidate semantics? |
 | [27. Capstones and mastery checks](./chapters/27_capstones_and_mastery.md) | What concrete experiments demonstrate beginner, intermediate, and advanced competence? |
 
 ## Part VII: LLM pretraining
@@ -148,6 +146,20 @@ Read the exercises before expanding their solutions. Return to the same workload
 | [31. Launch, observe, and recover a multi-node run](./chapters/31_multinode_training_and_recovery.md) | How do you launch distributed training, preserve the token objective, and restore committed progress? |
 | [32. Diagnose instability and evaluate progress](./chapters/32_pretraining_stability_and_eval.md) | How do you distinguish a recipe regression from a data change and decide whether to continue? |
 | [33. Capstone: From a tiny decoder to a cluster pilot](./chapters/33_pretraining_capstone.md) | What evidence should a single-device, multi-GPU, and multi-node pilot produce? |
+
+## Part VIII: Inference optimization and serving
+
+Read this part in the order shown. Chapter numbers and links are unchanged so existing bookmarks still work.
+
+| Chapter | What you'll do |
+| --- | --- |
+| [34. From prediction to production](./chapters/34_inference_optimization_path.md) | Follow one prediction, then a streaming response, then two users sharing one GPU. |
+| [12. Inference, attention, and quantization](./chapters/12_inference_attention_and_quantization.md) | Start with the CPU classifier, then study batching, attention backends, and lower precision. |
+| [25. LLM serving systems](./chapters/25_llm_serving_systems.md) | Work through KV caching, scheduling, and speculative decoding, then see where serving engines fit. |
+| [14. Production performance engineering](./chapters/14_production_performance.md) | Measure realistic traffic and reason about queueing, overload, and safe rollouts. |
+| [35. NVIDIA Triton Inference Server](./chapters/35_nvidia_triton_inference_server.md) | Serve the classifier, check the scores against PyTorch, and measure dynamic batching. |
+| [36. Serve and benchmark an LLM with vLLM](./chapters/36_vllm_serving.md) | Stream a response, compare one user with overlapping requests, and interpret latency and throughput. |
+| [26. Retrieval optimization case study](./chapters/26_retrieval_case_study.md) | Practice the same measurement and optimization workflow on a non-generative workload. |
 
 ## Appendices
 
@@ -177,13 +189,13 @@ From there, build on work you have already done. You don't need to finish every 
 | **II. Optimize ordinary PyTorch** ([start with layouts](./chapters/05_tensor_layouts_and_vectorization.md)) | Change one value through a transpose and check where it changes in the original. Then split a batch without changing its update. | You can check both the answer and the cost before and after a change. |
 | **III. Optimize the surrounding system** ([start with the input pipeline](./chapters/10_data_pipeline.md)) | Follow one example from storage to a batch, and locate where the model might wait. | You can say whether faster loading, transfers, or model code would help, and how you'd test that. |
 | **IV. Write a GPU kernel** ([start with Triton](./chapters/15_triton_programming_model.md)) | Assign ten outputs to three programs on paper, then run the vector-add lab on a supported setup. Read the advanced kernel chapters after you can explain the last tile. | You can show every output has one writer and check your result against PyTorch. |
-| **V. Scale or serve** ([start with the optimizer step](./chapters/23_fused_optimizers.md)) | Count the values read and written in one weight update. Then choose the branch that matches your goal: distribute training or serve requests. | You can identify a limit in bytes, communication, or request latency before proposing a change. |
-| **VI. Pull it together** ([start with the retrieval case study](./chapters/26_retrieval_case_study.md)) | Decide which request-item pairs must be scored before timing the implementation. | Your report explains one tested change and one hypothesis you ruled out. |
+| **V. Scale training** ([start with the optimizer step](./chapters/23_fused_optimizers.md)) | Count the values read and written in one weight update, then see what changes when training spans devices. | You can identify a limit in bytes or communication before proposing a change. |
+| **VI. Pull it together** ([choose a capstone](./chapters/27_capstones_and_mastery.md)) | Apply the measurement workflow to a project of your choice. | Your report explains one tested change and one hypothesis you ruled out. |
 | **VII. Pretrain a language model** ([start with the tiny decoder](./chapters/28_decoder_pretraining.md)) | Write the next-token targets by hand, then train and restart the CPU reference. | You can explain the prediction task and verify a restart before planning a GPU run. |
 
-### Already know PyTorch; optimizing inference
+### Optimizing inference
 
-Start at 02-04, then 05, 07-12, and 14. Use 15-19 and 22 only after profiling identifies a plausible kernel-level opportunity. Read 25 for serving, then finish with 26.
+Start with [Part VIII](./chapters/34_inference_optimization_path.md). It starts with the CPU inference walkthrough and branches by what the workload is waiting for. For a non-generative optimization project, try [the retrieval case study](./chapters/26_retrieval_case_study.md). Read the Triton internals when profiling identifies a plausible kernel-level opportunity or when learning to write kernels is itself the goal.
 
 ### Training and scaling focus
 

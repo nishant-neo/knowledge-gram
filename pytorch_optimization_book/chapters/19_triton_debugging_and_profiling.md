@@ -9,9 +9,9 @@ tags: [triton, debugging, profiling]
 
 ## Debugging is an experiment, not a search
 
-Chapters 15-18 wrote kernels that pass their checks. This chapter is about the kernel that does not, and the one that passes but runs slower than predicted. Both tempt the same bad habit: changing things until the symptom disappears. A mask added "just in case", a doubled tolerance, or a copied `num_warps` can hide a defect instead of explaining it.
+Your Triton kernel doubles a vector correctly at length 128 but leaves the final element untouched at length 129. Where would you look first: the arithmetic, the number of programs launched, or GPU bandwidth? If the last element was never written, start with the **grid** (the set of program instances launched) and the **mask** (the condition deciding which lanes may read or write). Faster memory cannot fix an absent write, and a larger tolerance cannot explain it.
 
-Treat a failure the way [chapter 4](./04_profiling_and_diagnosis.md) treats a slow program: state a hypothesis that predicts something observable, run the smallest experiment that could refute it, and change one thing at a time. The tools below run from cheap and portable (a reference comparison, the CPU interpreter) to expensive and hardware-specific (compiled artifacts, sanitizers, profilers).
+First narrow down *which values* are wrong by comparing with a known-good reference. Then use the CPU interpreter, which executes Triton programs one at a time, to check your arithmetic and indexing. Only after that choose a GPU tool: a memory checker for illegal accesses, compiler output to see what instructions were generated, or a profiler to explain where time goes. As in [chapter 4](./04_profiling_and_diagnosis.md), state a prediction you could disprove and change one thing at a time.
 
 Versions matter more here than anywhere else in the book, because environment variables, IR spellings, and log formats change between releases. Everything below was checked against Triton 3.9.0 and PyTorch 2.15.0. Quoted interpreter outputs, compiler messages, and code-generation results come from a CPU-only Linux machine with those versions. GPU-only commands are labeled and were not run.
 
@@ -38,7 +38,11 @@ flowchart TD
 
 ### Shrink to the smallest failing shape
 
-A failure at `(4096, 4093)` produces millions of numbers. A failure at `(1, 5)` with `BLOCK=4` produces a handful you can trace by hand. Shrink each dimension until the failure disappears and keep the last failing size, but do not shrink only through powers of two: many Triton bugs need a size that is *not* a multiple of the tile. This standard-library simulation plants the classic coverage bug, a grid computed with floor division, and searches for the first failure.
+A failure at `(4096, 4093)` produces millions of numbers. Shrink one dimension at a time, keeping a smaller case only if it preserves the failure's signature. Do not shrink only through powers of two: many Triton bugs need a size that is *not* a multiple of the tile.
+
+Try a row of length 9 with `BLOCK=4`. Program 0 owns indices 0–3, program 1 owns 4–7, and program 2 would own 8–11. **Predict:** If we launch only `9 // 4` programs, can changing the third program's mask fix index 8?
+
+**Check:** No third program runs. Round the grid up to three programs, then let the mask admit index 8 but reject 9–11. Grid and mask answer different questions: *who turns up?* and *which of their lanes may touch memory?* The simulation makes this coverage mistake on purpose and searches for the first failure.
 
 <!-- book-test: stdlib -->
 ```python
@@ -91,6 +95,8 @@ The first failing size is 1, where nothing is computed at all, while sizes 4 and
 | Small relative errors everywhere | Precision, accumulation order, FMA contraction | FP64 reference |
 
 Two cheap habits make patterns readable. Allocate outputs with `torch.full(shape, float("nan"))` while debugging, so an element nobody wrote shows up as NaN rather than plausible leftover memory. And fill inputs with values that *encode their coordinates*, such as `1000 * row + column`, so a wrong output reveals which input element produced it.
+
+Read those probes together. If valid inputs are finite and a trailing cell remains NaN, test whether its store executed. If the cell instead contains the value for a neighboring column in an identity-copy test, inspect address arithmetic first. A **stride** is the number of storage elements you skip when an index increases by one; in a view taking every second column, adjacent logical columns can be two storage elements apart.
 
 ## The interpreter: sequential programs on the CPU
 
@@ -554,6 +560,8 @@ Under `TRITON_INTERPRET=1` with Triton 3.9.0, the buggy half of the run printed:
 
 ### Reading the report
 
+Read the value comparison and the **guard band** (extra storage initialized to a sentinel value around the output) as separate tests. In the first case, ask whether returning the expected tensor rules out a memory bug. It doesn't: the tensor can be correct while the neighboring storage is not. Inspect the guard before moving on to the indexing error.
+
 **Missing masks.** The contiguous case has *no* wrong values, so `assert_close` would pass; only the guard band shows the bug. The last column block covers columns 32-47 of a 37-wide row, so 11 lanes per row wrote past it (`3 * 11 = 33`), and the decoded values show they also *loaded* physical columns 37-47. Here those accesses hit guard memory. With an ordinary contiguous output, row `r`'s tail would overwrite the first 11 columns of row `r+1`, and the survivor would depend on which program ran last. The interpreter always runs row `r` first, so it would *repair* the damage every time, while a GPU would be right on some runs and wrong on others. The last row's tail would leave the allocation: an illegal access, or silent corruption of a neighbor. This is how a masking bug masquerades as a race.
 
 **Ignored stride.** Output column `c` holds physical column `c` instead of `2c`; column 0 is correct only because `0 = 2 * 0`. The encoded values turn "108 wrong numbers", which is all a random-valued test would report, into one sentence: the kernel ignored `stride_xc`.
@@ -564,7 +572,7 @@ The corrected kernel converts the program ID to 64 bits before deriving the row 
 
 ## Inspecting compiled artifacts
 
-Once the logic is right, compiled artifacts show *what the compiler produced*: vectorized loads or not, tile layouts, matrix instructions, and spills.
+Once the logic is right, compiled artifacts show *what the compiler produced*: whether one load instruction moves several values, how tile elements map to lanes, whether specialized matrix instructions appear, and whether values that would normally live in registers had to be moved out to memory (a **spill**). Ask a concrete question before opening a dump: for example, did the contiguous layout enable wider loads than the sliced layout?
 
 ### From a launch handle
 
@@ -723,7 +731,7 @@ A cache hit skips compilation, which is the usual reason a dump "does nothing": 
 
 ## Profiling: from timers to hardware counters
 
-Profile a correct kernel, climb from cheap timers to hardware counters, and stop once you can explain the number.
+Time a correct kernel before requesting hardware counters (measurements such as bytes moved or instructions executed). Suppose two versions each take 12 μs on the device, but one call takes 50 μs from Python and the other 20 μs. **Predict:** Do the kernel times support a claim that the second version moves data faster? **Check:** No. Inspect the host/device timeline for launches, waits, or surrounding work; ask for bandwidth counters only if the kernel's own time still needs explaining.
 
 ### Timing with `triton.testing`
 

@@ -5,13 +5,13 @@ tags: [triton, gpu, kernels, foundations]
 
 # 15. The Triton programming model
 
-[Contents](../README.md) | [Previous](./14_production_performance.md) | [Next](./16_triton_memory_and_reductions.md)
+[Contents](../README.md) | [Previous](./13_distributed_training.md) | [Next](./16_triton_memory_and_reductions.md)
 
 ## Why Triton appears this late
 
 In the first chapters, we asked PyTorch to do the math and let it choose the GPU code. Now we'll write the GPU code for one deliberately simple operation: add two lists of numbers, element by element. The addition isn't the lesson. The lesson is how to divide the work, keep each worker in bounds, and check its result against `a + b` in PyTorch.
 
-**Triton** is a language and compiler for writing GPU computations using Python syntax. Instead of describing what every individual thread does, we usually describe what happens to a **tile**, a group of values treated as one unit. Triton isn't NVIDIA Triton Inference Server, and it doesn't turn arbitrary Python into GPU code.
+**Triton** is a language and compiler for writing GPU computations using Python syntax. A **kernel** is the function the GPU runs. Instead of telling every individual thread what to do, we usually describe what happens to a **tile**, a group of values treated as one unit. Triton isn't NVIDIA Triton Inference Server, and it doesn't turn arbitrary Python into GPU code.
 
 First separate the code that launches work from the code that runs on the GPU. Then work through the example with ten numbers below. Once you can say which program writes the last output, you're ready to open the vector-add lab; the later specialization details can wait.
 
@@ -23,7 +23,7 @@ Use Triton when a measured region has a plausible opportunity: unusual fusion, a
 
 A typical Triton program contains ordinary host Python and a function decorated with `@triton.jit`.
 
-Host code validates shapes/devices/dtypes, allocates outputs, chooses launch dimensions, and supplies specialization parameters. Device code constructs addresses, loads tiles, computes, and stores results.
+The **host** is the CPU running Python; the **device** is normally the GPU. For vector addition, the host checks that the inputs are compatible, allocates an output, and launches enough copies of the kernel to cover it. Each copy, called a **program instance**, finds its own addresses, reads the values, adds them, and writes its part of the output. The host can also supply values known to the compiler when it builds a particular kernel variant; those are *specialization parameters*.
 
 Inside device code, `tl` generally refers to `triton.language`, not PyTorch. `torch.arange` allocates a framework tensor; `tl.arange` describes logical indices inside a device program. A call to an arbitrary Python library does not become a GPU implementation just because it appears beneath a JIT decorator.
 
@@ -37,7 +37,7 @@ Three dimensions must remain distinct:
 
 1. **Grid size:** How many program instances execute.
 2. **Logical tile size:** How many values one program describes.
-3. **Worker configuration:** Settings such as `num_warps`.
+3. **Worker configuration:** Settings such as `num_warps`, the requested number of hardware thread groups per program. On NVIDIA, a warp is a group of 32 threads; hardware details vary by target.
 
 A logical tile of 1,024 elements does not mean 1,024 explicitly indexed GPU threads. A worker can process multiple values, and reductions can require communication among workers.
 
@@ -55,7 +55,7 @@ Suppose there are ten output positions and each Triton program handles four. Lay
 
 Nothing exists at positions 10 and 11. A **mask** is a keep-or-skip test that tells the load and store not to touch those positions. Also notice that each real position is assigned to exactly one program. That's **ownership**: program 2, and only program 2, writes output 9. Once you can check that on paper, the general rule is the same idea written with symbols.
 
-For vector length `N` and tile width `B`, launch `ceil(N/B)` programs. Program `p` handles logical indices `pB + lane`, for `lane` in `[0, B)`, and accesses memory only when the index is below `N`.
+For vector length `N` and tile width `B`, launch `ceil(N/B)` programs. Call a position inside a tile a logical **lane**; it need not correspond to a single hardware thread. Program `p` handles logical indices `pB + lane`, for `lane` in `[0, B)`, and accesses memory only when the index is below `N`.
 
 The proof has two parts:
 
@@ -64,7 +64,14 @@ The proof has two parts:
 
 This proves the ownership formula, not that an arbitrary implementation uses it correctly.
 
-For `N = 1,031`, `B = 256`, program 4 begins at 1,024 and has seven valid lanes. The launch still describes a full tile. Masking prevents the remaining lanes from accessing invalid memory.
+**Predict.** Change the input length to 1,031 and the tile width to 256. How many programs do you launch? Which part of the final tile is safe to touch?
+
+<details markdown="1">
+<summary>Check the grid and final tile</summary>
+
+Launch five programs. Program 4 begins at 1,024 and has seven valid positions (1,024 through 1,030). The launch still describes a full tile of 256 logical positions. Masking keeps the other 249 from accessing memory. The script below tests that the valid indices cover the input exactly once.
+
+</details>
 
 The following standard-library exercise checks this logical partition on small inputs. It does **not** validate GPU compilation or races in a real kernel.
 
@@ -107,7 +114,7 @@ Pointer arithmetic constructs addresses; it does not read them. Adding one to a 
 
 ## Specialization is a performance and operational trade-off
 
-Tile shapes need compile-time information. Declaring a parameter `tl.constexpr` lets the compiler specialize on its value. More specialization can remove branches and expose optimization opportunities, but also creates more compiled variants.
+Tile shapes need compile-time information. Declaring a parameter `tl.constexpr` lets the compiler build a variant for its value. Picture getting separate versions for `BLOCK=128` and `BLOCK=256`: the compiler can plan for a known tile size in each, but the first use of one does not compile the other. More specialization can remove branches and expose optimization opportunities, but also creates more compiled variants.
 
 Do not declare every scalar constant without considering input diversity. Thousands of request-specific values can create unnecessary compilation/cache pressure if treated as specialization dimensions.
 
@@ -119,7 +126,7 @@ A kernel is launched asynchronously. Returning an output object is not proof tha
 
 Programs can execute in any order. Ordinary loads and stores are not a grid-wide barrier. A program that spins until another program produces data can deadlock if scheduling/resource assumptions are wrong.
 
-Mask loads as well as stores. `tl.where(valid, tl.load(ptr), 0)` does not make an otherwise unsafe load safe; value expressions can be evaluated before selection. Use the load's mask.
+Mask loads as well as stores. Go back to program 2 in the ten-element example: discarding positions 10 and 11 *after* reading them would not undo an out-of-bounds access. `tl.where(valid, tl.load(ptr), 0)` makes that mistake because value expressions can be evaluated before selection. Put the mask on `tl.load` itself.
 
 For indirect access, a valid logical lane is not sufficient. A valid lane can contain an invalid gathered index. The access contract must constrain or check the loaded indices as well.
 

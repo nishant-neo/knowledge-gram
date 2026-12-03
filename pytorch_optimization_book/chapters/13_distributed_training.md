@@ -5,7 +5,7 @@ tags: [pytorch, optimization, distributed, ddp, fsdp]
 
 # 13. Distributed training
 
-[Book](../README.md) | [Previous](./12_inference_attention_and_quantization.md) | [Next](./14_production_performance.md)
+[Book](../README.md) | [Previous](./11_transfers_streams_and_graphs.md) | [Next](./15_triton_programming_model.md)
 
 Imagine running the classifier's batch of 32 rows on two GPUs. Put an identical model on each GPU. Give rows 0-15 to the first and rows 16-31 to the second. They can do their forward and backward work separately, but if each updates its weights using only its own rows, the two models can diverge. Before the update, combine the gradients so both models use the same gradient for all 32 rows. That's **data parallelism**: split the examples, not the model's computation for a given example.
 
@@ -18,6 +18,15 @@ Each participating process has a number called its **rank**. A common setup uses
 ## 13.1 What DDP averages
 
 DistributedDataParallel replicates a model, computes local gradients, and ordinarily averages them across its process group. For $R$ ranks with equally sized local batches, averaging gradients of local mean losses gives the gradient of the global mean loss.
+
+**Predict.** On rank 0, one example contributes a scalar gradient of $0$. On rank 1, three examples each contribute $4$. If each rank computes a local mean, what does DDP produce? What gradient do all four examples give together?
+
+<details markdown="1">
+<summary>Check what gets equal weight</summary>
+
+DDP averages the local means, so $(0+4)/2=2$. The example mean is $(0+4+4+4)/4=3$. The model copies need to agree with one another, but agreement alone does not make the update correct. The local scaling below compensates for that distinction.
+
+</details>
 
 Unequal local sizes break that shortcut. Let rank $r$ contribute $n_r$ examples and loss sum $S_r$. The desired example-mean objective is
 
@@ -48,11 +57,13 @@ Two independent tail policies exist:
 
 **Hypothetical example.** Ten examples over three ranks become twelve sample draws with sampler padding, or nine with sampler dropping. Neither is exact once-only validation over all ten examples. Deduplicate/weight padded validation records using explicit ownership metadata, or use an exact evaluation partition and a collective schedule compatible with uneven work.
 
+To see why the two `drop_last` settings are separate, use ordered indices `0–4` and two ranks. Padding gives `[0, 1, 2, 3, 4, 0]`; taking alternating positions gives `[0, 2, 4]` and `[1, 3, 0]`. A loader with batch size two and `drop_last=True` then removes `4` on rank 0 and the padded `0` on rank 1. Dropping locally happened *after* rank ownership was assigned.
+
 Equal examples need not mean equal work: variable sequence lengths create stragglers. Length-aware global batching can balance token or attention-work budgets, but must preserve sampling and update counts. Naively letting one rank exhaust its iterator early can hang peers. DDP's uneven-input facilities have separate contracts; they do not automatically make arbitrary extra collectives safe.
 
 ## 13.3 Accumulation with a correct final group
 
-Accumulation postpones optimizer updates and can reduce communication frequency. `no_sync()` must contain the **forward and backward** of nonsynchronizing microsteps. Wrapping only `backward()` is insufficient. The final backward of every accumulation group must synchronize, including the final short group of an epoch.
+**Gradient accumulation** splits an update into smaller forward/backward passes called **microsteps**. Backward adds into existing gradients; then the optimizer updates once after the group. With five microsteps and a group size of three, the groups are `[1, 2, 3]` and `[4, 5]`: synchronize on 3 and 5, update after each, and clear gradients before the next group. This can reduce communication frequency. `no_sync()` must contain the **forward and backward** of nonsynchronizing microsteps. Wrapping only `backward()` is insufficient.
 
 **Integration fragment - initialized ordinary DDP, default process group and gradient averaging, no custom communication hook or join mode.** Every rank has the same number of nonempty microbatches and matching accumulation boundaries, though their batch sizes may differ. Inputs are host tensors; targets are one-dimensional class indices with no class weighting or ignored labels. All model parameters participate each microstep. AMP and clipping are deliberately omitted.
 
@@ -101,7 +112,7 @@ For uniform batches this scaling reduces to the usual microbatch-mean divided by
 
 ## 13.4 Communication, overlap, and stragglers
 
-DDP groups gradients into buckets and launches reductions as buckets become ready during backward. Smaller buckets can start earlier but pay more collective startup overhead; larger buckets amortize overhead but may leave a longer communication tail.
+DDP groups gradients into **buckets**, batches of gradients sent together. An **all-reduce** combines each rank's contribution and returns the combined result to every rank. Suppose backward finishes layer B before layer A. If B's gradients fill a bucket, its collective can start while A is still computing; if the bucket includes both layers, it has to wait for A. Smaller buckets can start earlier but pay more collective startup overhead; larger buckets spread that overhead across more bytes but may leave a longer communication tail after backward compute ends.
 
 For a simplified ring all-reduce of $G$ gradient bytes over $R$ ranks,
 
@@ -121,11 +132,11 @@ A useful step model is forward time plus the larger of backward computation and 
 
 DDP normally keeps full parameters, gradients, and optimizer state on every rank. With FP32 parameters/gradients and two FP32 Adam moment buffers, that persistent payload is approximately $16P$ bytes for $P$ parameters, before activations and other storage. [Chapter 23](./23_fused_optimizers.md) examines optimizer-state layout and fused update kernels.
 
-Full sharding distributes these states. Conceptually, a layer group all-gathers parameters for computation, optionally releases them after forward, gathers again for backward when needed, and reduce-scatters gradients to their owners. Persistent state can approach $16P/R$, but activations, temporarily unsharded groups, communication buffers, and prefetching remain. Mixed precision changes the accounting.
+Full sharding distributes these states. For a two-value parameter vector, picture rank 0 storing the left value and rank 1 the right. An **all-gather** gives each rank both values just in time to compute on its own inputs. The temporary full vector can be released after forward and gathered again for backward. A **reduce-scatter** combines gradient contributions from both ranks but gives each owner only its slice of the result. Persistent state can approach $16P/R$, but activations, temporarily unsharded groups, communication buffers, and prefetching remain. Mixed precision changes the accounting.
 
 Grouping determines both peak memory and collective efficiency. One enormous group creates large temporary storage; tiny groups increase startup costs. Resharding saves memory at additional communication cost. CPU offload substitutes host memory and transfer costs for device capacity.
 
-Different FSDP generations expose different interfaces. For new code, use FSDP2's `torch.distributed.fsdp.fully_shard`, applied bottom-up to each block and then to the root. Each call defines one all-gather/reduce-scatter group, so the modules you shard replace DDP's `bucket_cap_mb` as the grouping knob. Parameters become dim-0-sharded `DTensor`s in place, so construct the optimizer afterward. The older `FullyShardedDataParallel` wrapper (FSDP1) remains importable, but the official documentation points users to FSDP2 and a migration guide.
+PyTorch calls this approach **fully sharded data parallelism** (FSDP). For new code, use FSDP2's `torch.distributed.fsdp.fully_shard`, applied bottom-up to each block and then to the root. Each call defines one all-gather/reduce-scatter group, so the modules you shard replace DDP's `bucket_cap_mb` as the grouping knob. Parameters become `DTensor`s (distributed tensors) sharded along their first dimension in place, so construct the optimizer afterward. The older `FullyShardedDataParallel` wrapper (FSDP1) remains importable, but the official documentation points users to FSDP2 and a migration guide.
 
 Do not translate DDP accumulation mechanically. FSDP2 skips gradient reduction through `set_requires_gradient_sync(False)` rather than `no_sync()`, and unsynchronized gradients stay unsharded, so avoiding communication costs memory. The loss scaling from section 13.3 still applies because reduction averages over ranks by default.
 
@@ -214,4 +225,4 @@ Checked 2026-12-01.
 - [FSDP2 `fully_shard` guide, v2.15.0](https://github.com/pytorch/pytorch/blob/v2.15.0/docs/source/distributed.fsdp.fully_shard.md) and [source](https://github.com/pytorch/pytorch/blob/v2.15.0/torch/distributed/fsdp/_fully_shard/_fully_shard.py): grouping, overlap, resharding, `set_requires_gradient_sync`, and FSDP1 comparison.
 - [Distributed Checkpoint documentation, v2.15.0](https://github.com/pytorch/pytorch/blob/v2.15.0/docs/source/distributed.checkpoint.md): sharded save/load and state-dict helpers.
 
-[Book](../README.md) | [Previous](./12_inference_attention_and_quantization.md) | [Next](./14_production_performance.md)
+[Book](../README.md) | [Previous](./11_transfers_streams_and_graphs.md) | [Next](./15_triton_programming_model.md)

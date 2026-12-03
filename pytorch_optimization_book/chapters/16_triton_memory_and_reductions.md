@@ -7,15 +7,19 @@ tags: [triton, memory, strides, reductions]
 
 [Contents](../README.md) | [Previous](./15_triton_programming_model.md) | [Next](./17_triton_fusion_and_normalization.md)
 
+Last chapter, one program added several pairs of numbers and wrote several results. Here one program reads several numbers and writes **one** result: the sum of a row. Start by finding the numbers in memory, then decide what the extra positions in a padded tile contribute. Those two decisions tell you what to check in the runnable row-sum script before worrying about GPU speed.
+
 ## From logical coordinates to pointer tensors
 
-A tensor is not just a rectangular allocation with a familiar shape. Its logical element `(r, c)` is addressed by:
+A two-dimensional tensor lets us name elements by row and column, but storage is a sequence. Its **stride** in a dimension tells us how many storage elements to step to move one position in that dimension. With `X` the pointer to the tensor's first logical element, the address of `(r, c)` is:
 
 $$
 \mathrm{address}(r,c)=X+r s_0+c s_1,
 $$
 
 where strides are measured in elements. For a slice selecting every second column, `s_1` can be 2. For a transpose, the original row/column roles exchange.
+
+For example, store `[[0, 1, 2, 3], [4, 5, 6, 7]]` contiguously, then take every second column. You see `[[0, 2], [4, 6]]`, with strides `(4, 2)`. Element `(1, 1)` is at offset $1\cdot4+1\cdot2=6$, not offset 3 as it would be in a contiguous two-by-two tensor. The shape tells you which coordinates exist; the strides tell you where to look for them.
 
 Triton expressions can construct an entire tensor of pointers. A row-index vector shaped `(BM, 1)` and a column-index vector shaped `(1, BN)` broadcast to a `(BM, BN)` address tile.
 
@@ -25,7 +29,7 @@ For a 2D boundary tile, a common validity expression is the conjunction of a row
 
 ## Layout correctness and layout performance are separate
 
-A stride-aware kernel can correctly process a transpose while using memory inefficiently. Nearby logical columns may be far apart physically. The compiler cannot always turn an unfavorable access pattern into coalesced transactions without additional work.
+A stride-aware kernel can correctly process a transpose while using memory inefficiently. Nearby logical columns may be far apart physically. **Coalescing** means combining nearby workers' memory accesses into fewer hardware transactions. Reading offsets `0, 1, 2, 3` and reading `0, 32, 64, 96` both fetch four values, but the second set is spread out and can require more transactions. The compiler cannot always fix an unfavorable access pattern without additional work.
 
 You have three broad choices:
 
@@ -39,7 +43,7 @@ For a tensor reused many times, preprocessing can pay off. For a one-time reduct
 
 ## Reductions need algebraic identities
 
-A reduction combines many values into fewer values. The mathematical identity determines how invalid lanes must be filled:
+A **reduction** combines many values into fewer values. An **identity** is a value that does not change the result when included, such as adding zero to a sum. Use the reduction's identity to fill invalid lanes:
 
 | Reduction | Identity for padded lanes |
 | --- | --- |
@@ -49,6 +53,15 @@ A reduction combines many values into fewer values. The mathematical identity de
 | Minimum of finite values | Positive infinity |
 
 Padding a row to a power of two does not increase its true number of elements. Sum first, then divide by the real width for a mean.
+
+**Predict.** A row `[-5, -2, -8]` occupies a four-lane tile. If the skipped load gives back zero, what sum, mean, and maximum will you get?
+
+<details markdown="1">
+<summary>Check whether zero is neutral</summary>
+
+The sum stays $-15$, and the mean is $-5$ if you divide by three. But a maximum over the padded tile gives $0$ instead of $-2$. For maximum, fill the last lane with negative infinity. The mask tells the kernel which memory not to touch; the fill value tells the arithmetic what to do with that position.
+
+</details>
 
 The reduction axis belongs to the **logical loaded tile**, not the original PyTorch tensor. A program that loads one row as a 1D tile reduces axis 0, even though a framework row reduction would use `dim=1`.
 
@@ -137,7 +150,7 @@ The host deliberately avoids a per-call finite-value scan; finite inputs are a s
 
 ## Why reduction order matters
 
-Floating-point addition is not associative. A sequential CPU sum, a tree reduction across workers, and a multi-stage GPU reduction may group terms differently.
+Floating-point addition is not associative: changing the parentheses can change the answer. In FP32, `(1e8 + 1) - 1e8` rounds to zero, while `(1e8 - 1e8) + 1` is one. A sequential CPU sum, a tree reduction across workers, and a multi-stage GPU reduction may group terms differently.
 
 FP32 accumulation helps but does not restore exact real arithmetic. Cancellation can make relative error especially misleading near zero, which is why absolute tolerance matters. Validate difficult value distributions, not only positive random inputs.
 
@@ -145,7 +158,7 @@ If strict reproducibility is required, the algorithm and allowed operation order
 
 ## Reducing beyond one convenient tile
 
-One program per entire row works well only within resource limits. A very wide row can create too many live values and poor occupancy. A common alternative is hierarchical reduction:
+One program per entire row works well only within resource limits. With a wide row, each program may need so many registers to hold values that fewer groups of threads can be active at once (lower **occupancy**). A **hierarchical reduction** splits the row into chunks: for `[2, 5, 1, 4]`, two programs write `7` and `5`, and the next stage reads only those partial sums to produce `12`.
 
 ```text
 Stage 1:

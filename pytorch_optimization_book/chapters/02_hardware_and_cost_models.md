@@ -39,9 +39,16 @@ Unit mistakes can produce a "performance improvement" larger than any implementa
 
 ## A simplified memory hierarchy
 
-Data can reside in registers, shared/on-chip memory, caches, accelerator memory, host RAM, or storage. The hierarchy is not one uniform pool. Each level has different capacity, access behavior, and sharing rules.
+Follow one classifier weight. It might start in a file, move into CPU memory when you load the model, and get copied into GPU memory when you move the model to the device. When a GPU thread actually uses it, a load can hit in **cache** (a nearby copy managed by the hardware), and the thread can hold a value it is using in a **register** (small, fast storage for its working values).
 
-Registers are close to executing workers, but excessive live values can reduce residency or spill to a slower level. Shared memory can enable cooperation and reuse within a workgroup, but occupies a limited per-compute-unit resource. Caches exploit locality without making arbitrary access patterns free.
+```text
+model file -> CPU memory -> GPU memory -> a GPU worker's working values
+            load model    move model    load a value, possibly through cache
+```
+
+These are different places to keep data, not separate steps that every operation repeats. Leaving the model on the GPU between requests avoids moving its weights from the CPU each time. It does not mean every weight stays in a register or cache between requests. A kernel can also deliberately use **shared memory**, a small on-chip workspace available to threads in the same block.
+
+The closer storage is to the arithmetic, the less of it is available. If a kernel keeps too many values at once, extra values may **spill** from registers into slower storage, or fewer groups of threads may fit on the hardware together. We'll unpack that trade-off in the occupancy example below.
 
 A CPU-to-GPU transfer crosses another boundary, often much slower than device-local bandwidth. Repeatedly copying the same embedding table can dominate computation that would be cheap if the table remained resident.
 
@@ -84,6 +91,15 @@ The peak must also match the arithmetic path actually used. Vendor specification
 For `out = a + b` in FP32, each output nominally requires two four-byte reads and one four-byte write. There is one addition, so intensity is approximately `1/12` FLOP/byte.
 
 For `N = 2^20`, useful traffic is 12,582,912 bytes. On a **hypothetical** device sustaining 1 TB/s for this traffic, the bandwidth-only time is about 12.58 microseconds. This ignores launch cost, cache effects, transaction inefficiency, and competing work; it is not a measured runtime or an attainable guarantee.
+
+**Pause and predict:** On that same hypothetical device, which change lowers this particular 12.58-microsecond estimate: doubling the compute rate or doubling memory bandwidth?
+
+<details markdown="1">
+<summary>Check which resource the estimate counts</summary>
+
+Doubling bandwidth halves the estimate to about 6.29 microseconds; doubling compute rate leaves it unchanged. The estimate is `bytes ÷ bytes per second`. This doesn't predict a twofold measured speedup: launch time, computation, and the difference between estimated and actual traffic can still matter.
+
+</details>
 
 Making the addition instruction twice as fast will hardly matter if data movement dominates.
 

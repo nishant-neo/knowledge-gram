@@ -5,11 +5,13 @@ tags: [inference, serving, kv-cache, llm]
 
 # 25. LLM serving systems
 
-[Contents](../README.md) | [Previous](./24_tensor_and_pipeline_parallelism.md) | [Next](./26_retrieval_case_study.md)
+[Contents](../README.md) | [Previous: Inference basics](./12_inference_attention_and_quantization.md) | [Next: Production performance](./14_production_performance.md)
+
+If this is your first serving chapter, start by [following one prompt and two generated tokens](./34_inference_optimization_path.md#2-follow-one-prompt-and-two-generated-tokens).
 
 [Chapter 12](./12_inference_attention_and_quantization.md) optimized a model invocation. Now imagine two people sending prompts to the same GPU. One has already received a token and is waiting for the next. The other just arrived with a long prompt. If we finish the long prompt first, we might generate a lot of tokens per second while leaving the first person staring at a stalled response.
 
-The **scheduler** decides which requests get GPU work next. It also has to fit their **key/value (KV) caches** in memory: these hold information about earlier tokens so the model needn't recompute it on every new token. We'll follow a request first, then see why cache allocation and batching affect what the user experiences. The measure we care about is **goodput**: the rate of completed requests that meet the latency targets, normalized by hardware when comparing deployments.
+The **scheduler** decides which requests get GPU work next. It also has to fit their **key/value (KV) caches** in memory: these hold information about earlier tokens so the model needn't recompute it on every new token. First read a request's timeline to see where delays appear. Then budget cache memory, use that budget to decide which requests can run together, and test the schedule under load. **Goodput** ties the useful rate of serving requests to latency targets, not simply the number of tokens the GPU can emit. Below we use DistServe's per-GPU definition.
 
 This chapter derives the mechanisms modern engines share and gives each a small reference implementation that checks its correctness contract. The references are test oracles, not production engines.
 
@@ -38,7 +40,7 @@ For a request arriving at time $a$ whose $n$ output tokens are emitted at times 
 - **Throughput** is completed output tokens or requests per second at a *stated* offered load and length distribution.
 - **Goodput**: DistServe defines per-GPU goodput as the maximum request rate served while meeting an SLO-attainment goal (for example, 90% of requests within both TTFT and TPOT objectives), per GPU provisioned.
 
-TPOT hides stalls: one 400 ms pause in an otherwise fast stream barely moves the mean, so also report ITL percentiles and the maximum gap. [Chapter 14](./14_production_performance.md) still applies: count rejections and timeouts, condition on lengths, and use open-loop arrivals.
+Put a request on a clock: it arrives at 0 ms and emits at 30, 40, 90, and 100 ms. **Predict:** Is a mean gap below 25 ms enough to rule out a pause over 40 ms? **Check:** TTFT is 30 ms, the gaps are 10, 50, and 10 ms, and TPOT is about 23.3 ms. It meets that mean objective despite the 50 ms stall. Also report ITL percentiles and the maximum gap. A latency **service-level objective** (SLO) states the threshold and how often it must be met. [Chapter 14](./14_production_performance.md) still applies: count rejections and timeouts, condition on lengths, and use open-loop arrivals (send at the planned times rather than waiting for earlier requests to finish).
 
 ### Why prefill and decode stress different resources
 
@@ -127,13 +129,15 @@ MHA, GQA-8, and MQA need 800, 160, and 20 KiB per token, so 7, 38, and 307 full-
 
 ## Paged KV cache
 
-Reserving one contiguous, maximum-length region per request wastes memory three ways, as the PagedAttention paper notes: slots reserved for future tokens, internal fragmentation, and external fragmentation between differently sized regions. vLLM borrows virtual memory from operating systems:
+Picture three requests keeping their caches in one memory pool. If each reserves its maximum length, much of that memory may be held for tokens that never arrive. A region can have space inside it that nobody else can use (**internal fragmentation**). And free space may be scattered into holes even when its total size would fit a new reservation (**external fragmentation**). PagedAttention avoids requiring one contiguous region per request; vLLM borrows virtual memory's idea of mapping logical positions to fixed-size physical blocks:
 
 - A **physical pool** of fixed-size blocks, each holding `block_size` tokens of K and V.
 - A per-sequence **block table** maps logical block `i` to a physical block; position `p` lives in `table[p // block_size]`, slot `p % block_size`.
 - **On-demand allocation** from a **free list** when a sequence's last block fills. Only that last block can be partly empty, so waste is under `block_size` slots per sequence, and equal-sized blocks eliminate external fragmentation.
 - **Reference counts** let several tables map one physical block (parallel samples, beam candidates, cached prefixes); a block returns to the free list at count zero.
 - **Copy-on-write (COW)**: before writing a shared block, allocate a private one, copy the filled slots, and release the shared reference. Only last blocks are ever written, so full blocks stay shared.
+
+Try a block size of four and a sequence of five cached tokens with block table `[4, 1]`: positions 0–3 use physical block 4, position 4 uses the first slot of physical block 1. **Predict:** After two requests share that sequence, can both write their different next cached token at position 5 into physical block 1, slot 1? **Check:** No. A writer must first copy the shared tail block into a private block and update its own table. The other table still refers to block 1, and the full block 4 need not be copied.
 
 Larger blocks waste more tail slots and share less; smaller blocks lengthen tables and fragment kernel reads. The paper measured this trade-off and chose 16 tokens as vLLM's default at the time.
 
@@ -338,6 +342,8 @@ Typical failure modes are **leaks** (a missed release on cancellation or preempt
 
 Orca introduced **iteration-level scheduling**: the engine runs one iteration at a time, admitting and retiring requests between iterations. Because requests sit at different positions, Orca's **selective batching** batches token-wise operations such as linear layers over the flattened tokens and handles attention per request; current engines use variable-length, paged attention kernels for the ragged part. vLLM calls this continuous batching; TensorRT-LLM calls it in-flight batching.
 
+Suppose request A finishes in this iteration but B still has five tokens to generate. A queued request C cannot enter a fixed batch with B. At an iteration boundary, a continuous batch can switch from `{A, B}` to `{B, C}` instead—but only if C fits the token and memory budgets. The simulator isolates the scheduling effect before we add that memory constraint.
+
 **Standalone standard-library example - discrete-event simulation, hypothetical step costs.** An iteration costs 8 ms fixed (weight streaming and launches) plus 0.05 ms per prefill token, 0.1 ms per decoding sequence, and 0.06 ms per thousand cached tokens read. Poisson arrivals carry 64-512-token prompts (80%) or 1,024-4,096-token prompts (20%) and 16-256 output tokens. Objectives: TTFT at most 2 s and TPOT at most 50 ms. KV capacity, networking, and preemption are omitted.
 
 <!-- book-test: stdlib -->
@@ -508,6 +514,8 @@ Every iteration, the scheduler decides which requests run, how many tokens each 
 - **Queue and deadlines**: shed work whose predicted wait already exceeds the TTFT objective ([chapter 14](./14_production_performance.md#142-why-utilization-amplifies-tails) explains why queues explode near saturation).
 
 *Conservative* admission reserves blocks for the maximum output and never preempts, but strands memory when outputs end early. *Optimistic* admission allocates on demand and relies on preemption when the pool fills.
+
+The fact that a prompt fits now does not mean all admitted requests can grow together. In the four-token example, appending to a private, full tail needs a new block; appending to a shared, partially full tail can also need a block. Count those next writes when choosing headroom, not just how many request slots look empty.
 
 **Preemption** happens when a running sequence needs a block and none is free. The PagedAttention paper serves FCFS and preempts the most recently arrived requests first, evicting all-or-nothing (a partly evicted sequence holds memory it cannot use) and gang-scheduling sequences that may share blocks, such as beam candidates. Recovery takes one of two forms:
 

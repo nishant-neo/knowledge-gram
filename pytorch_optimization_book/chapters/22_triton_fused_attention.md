@@ -9,7 +9,9 @@ tags: [triton, attention, flashattention, softmax, autograd]
 
 ## From online softmax to a fused attention kernel
 
-[Chapter 17](./17_triton_fusion_and_normalization.md#online-softmax-and-attention-a-route-beyond-whole-row-tiles) ended with an identity: the softmax statistics of two blocks can be merged once both are expressed relative to a common maximum. This chapter turns that identity into a complete attention kernel. It covers the forward pass, a backward pass that recomputes instead of storing, autograd integration, the common variants, and a measurement plan.
+A single query in attention produces one score for each key. **Softmax** exponentiates those scores and divides by their sum, giving weights that add to one; the output is a weighted average of the corresponding values. The straightforward implementation writes out all the scores and weights so that later operations can read them. **Fused attention** keeps that work inside the kernel: it computes scores in small blocks and accumulates the average without writing either full matrix to device memory.
+
+The hard part is that the denominator depends on *all* the keys. [Chapter 17](./17_triton_fusion_and_normalization.md#online-softmax-and-attention-a-route-beyond-whole-row-tiles) gave us the missing tool: combine blocks after putting their sums on the same numerical scale. We'll follow one query row by hand, check the algorithm in PyTorch, and carry the same state into Triton. Then we'll see which pieces the backward pass can reconstruct and what a fair comparison with a built-in kernel looks like.
 
 The order of recommendations does not change because this kernel is famous. For standard softmax attention, use `torch.nn.functional.scaled_dot_product_attention` (SDPA, see [chapter 12](./12_inference_attention_and_quantization.md#124-sdpa-preserve-the-mathematics-and-mask-semantics)) first. For score modifications and structured masks, try FlexAttention next ([see below](#prefer-sdpa-and-flexattention-before-a-custom-kernel)). Write your own kernel to learn the algorithm, or when a measured requirement falls outside what those paths support.
 
@@ -27,7 +29,9 @@ where `M` is 0 at allowed positions and `-inf` at masked ones. Dropout is out of
 
 ## The cost model: what materialization costs
 
-A direct implementation forms `S` and `P` as `(N_q, N_k)` matrices for every (batch, head), so storage is quadratic in sequence length per head. Eager PyTorch also moves them through device memory several times: the score matmul writes `S`, scaling, masking, and softmax read and write it, and the value matmul reads `P`. In training, autograd also keeps `P`, or an equivalent, alive until that layer's backward pass runs.
+A direct implementation **materializes** `S` and `P`: it stores all their entries in `(N_q, N_k)` matrices for every (batch, head), so storage is quadratic when query and key lengths grow together. Doubling both lengths quadruples the number of score entries, even though the number of output rows only doubles. Eager PyTorch also moves these matrices through device memory several times: the score matmul writes `S`, scaling, masking, and softmax read and write it, and the value matmul reads `P`. In training, autograd also keeps `P`, or an equivalent, alive until that layer's backward pass runs.
+
+The tiled algorithm instead saves **log-sum-exp (LSE)**, one number per query row: the log of the sum of unshifted exponential scores. You'll see below how that number lets backward reconstruct a weight without keeping the weight matrix.
 
 Arithmetic is the same for both approaches. `QK^T` costs `2*N_q*N_k*d` FLOPs and `PV` the same, so a non-causal forward pass costs `4*B*H*N_q*N_k*d` FLOPs. With a causal mask and `N_q = N_k = N`, only `N(N+1)/2` pairs are valid, and the usual convention halves the count. The FlashAttention-2 paper uses this convention and counts backward as 2.5 times forward: five matrix products instead of two, including recomputing `S`.
 
@@ -62,7 +66,11 @@ Per K/V tile, a program performs `4*BLOCK_M*BLOCK_N*d` FLOPs after loading `2*BL
 
 ## Deriving the FlashAttention-2 forward recurrence
 
-Fix one query row and write $s_j$ for its scaled, masked scores. Process the keys in blocks $J_1, J_2, \ldots$. After $t$ blocks, maintain three quantities:
+Try two one-key blocks for a single query with scalar values. The first score is `0`, with value `3`; the second is `ln(2)`, with value `9`. If each block measures its exponential relative to *its own* maximum, both weights look like `1`. **Predict:** Is the result their simple average, `6`?
+
+**Check:** The unshifted weights are `1` and `2`, so the result is `(3 + 2·9) / 3 = 7`. Shift both scores by the new maximum, `ln(2)`, and the same calculation is `(0.5·3 + 9) / (0.5 + 1) = 7`. The first block's accumulated numerator **and** denominator must both shrink by `0.5`.
+
+The **recurrence** is the rule for updating those running totals. Fix one query row and write $s_j$ for its scaled, masked scores. Let $J_{\le t}$ be all keys seen in the first $t$ blocks. After each block, keep the maximum $m$, the shifted weight sum $\ell$ (denominator), and the shifted weighted value sum $\tilde o$ (numerator):
 
 $$
 m^{(t)}=\max_{j\in J_{\le t}} s_j,\qquad
@@ -108,7 +116,7 @@ On NVIDIA GPUs, for example, fast exponentials are built from a base-2 hardware 
 
 ### Negative infinity and fully masked rows
 
-Masked scores are `-inf`, and $e^{-\infty}=0$ removes them from both sums, provided the running maximum is finite. The hazard is a row whose keys have all been masked so far: its maximum is still `-inf`, so the exponent is `-inf - (-inf) = NaN`, which poisons `l` and `o~` permanently. Two defenses are common:
+Masked scores are `-inf`, and $e^{-\infty}=0$ removes them from both sums, provided the running maximum is finite. Imagine masking the first block in our two-key example. **Predict:** What should the second block return? **Check:** Only its value `9` should remain. But a row whose keys have all been masked *so far* still has maximum `-inf`; naively subtracting it gives `-inf - (-inf) = NaN`, which poisons `l` and `o~` permanently. Two defenses are common:
 
 - **A safe maximum.** Subtract 0 instead of `m` while `m == -inf`. Masked scores then give $e^{-\infty-0}=0$, `alpha` is 0, and `l` and `o~` stay exactly 0. This chapter's code uses this defense.
 - **A large finite fill** such as `-1.0e6`, which the official tutorial uses on its causal diagonal block. It avoids NaN, but a row with no valid key then averages the masked values uniformly. That is acceptable there only because every causal row sees its own position.
@@ -246,7 +254,7 @@ The reference already contains the kernel's control decisions: the `n_end` bound
 
 Program `(pid_m, pid_bh)` owns output rows `[pid_m*BLOCK_M, (pid_m+1)*BLOCK_M)` of one (batch, head) pair. It is the only writer of those rows and their LSE values, so no atomics are required. The grid is `(cdiv(N_q, BLOCK_M), B*H)`. On CUDA, the second grid axis is limited to 65,535 programs, so the wrapper rejects larger `B*H` rather than failing at launch.
 
-Causal masking uses the same upper-left alignment as SDPA's `is_causal=True`: query `i` may attend key `j` only when `j <= i`. For a query tile starting at `lo = pid_m*BLOCK_M`, keys fall into three ranges:
+Causal masking uses the same upper-left alignment as SDPA's `is_causal=True`: query `i` may attend key `j` only when `j <= i`. For a tile containing queries 2 and 3, both may see keys 0 and 1, but only query 3 may see key 3. Both must ignore keys 4 onward. A whole block can therefore be skipped in the last region, while the middle region still needs per-element decisions. For a query tile starting at `lo = pid_m*BLOCK_M`, the three ranges are:
 
 | Key range | Relationship to every row in the tile | Work |
 | --- | --- | --- |
@@ -499,6 +507,8 @@ The checks cover a single token, a length of 37 (not a multiple of any block), `
 Under `TRITON_INTERPRET=1`, the script checks FP32 and FP16. In the tested Triton 3.9.0 interpreter, BF16 loads, stores, and casts behaved correctly, but `tl.dot` on BF16 operands returned wrong values. BF16 is therefore checked only on a GPU, and its tolerances are untested starting points. The interpreter validates indexing, masks, phase boundaries, the recurrence, and dtype handling with NumPy semantics. It does **not** validate GPU code generation, register or shared-memory limits, tensor-core rounding, scheduling, or performance. The causal phases are most worth checking this way, because a mistake there can still produce plausible numbers.
 
 ## Backward: recomputation instead of storage
+
+A forward pass can finish without ever storing the matrix of probabilities, but several gradient formulas still need those probabilities. Given saved LSE and a freshly computed score, `exp(score - LSE)` reconstructs its forward probability for a valid key. For the two-key example, `LSE = ln(3)`, and the second probability is `exp(ln(2) - ln(3)) = 2/3`. The alternative is to keep every probability until backward. This is the memory-for-compute trade the gradients below exploit.
 
 ### Deriving the gradients
 
@@ -984,7 +994,7 @@ The varlen check also shows the waste that varlen kernels avoid: the padded batc
 
 ## Benchmark methodology
 
-A timing comparison is meaningful only when:
+Decide what you are comparing before starting the timer. If one implementation includes the cost of making a noncontiguous input contiguous and the other receives a previously copied tensor, a single timing cannot tell you whether the attention algorithm got faster. Measure the same caller-visible work, or report separate kernel-only and end-to-end comparisons. A timing comparison is meaningful only when:
 
 - **The work matches.** Use the same dtype, mask semantics, scale, zero dropout, and layout, including any `.contiguous()` copies your wrapper makes. `is_causal=True` and an equivalent explicit Boolean mask can route SDPA to different backends.
 - **Correctness is checked at the benchmark shape** before timing, for the output and all three gradients, not only on small test shapes.

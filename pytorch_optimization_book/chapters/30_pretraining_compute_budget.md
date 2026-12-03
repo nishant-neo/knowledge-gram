@@ -7,23 +7,27 @@ tags: [llm, pretraining, scaling]
 
 [Contents](../README.md) | [Previous](./29_pretraining_data.md) | [Next](./31_multinode_training_and_recovery.md)
 
-Start with a time, GPU-hour, or cost ceiling and a target quality measure. Compare candidate model sizes and token budgets before locking the architecture. A performance estimate is not a promise that a model will reach a particular loss.
+Your tiny decoder ran for 60 updates. On a cluster, “60 updates” says little unless you also know how much text each update covers, how long the job spends training, and whether it fits in memory. Start with a time, GPU-hour, or cost ceiling and a quality target on held-out data. Work backward: turn the token goal into updates, use a pilot to estimate hours, and check the worst memory peak before committing to the run. A budget tells you what you can try, not what loss you will reach.
 
 ## From a token budget to an update budget
 
-For a fixed-length, fully scored workload:
+An **optimizer update** is one change to the model weights. A **microstep** computes gradients for a small batch; with accumulation, several microsteps contribute to the same update. First count positions on one replica, then multiply by the number of independent data replicas. For a fixed-length, fully scored workload:
 
 $$
 B_{\text{tokens}} = D_{\text{data}} \times A_{\text{accum}} \times M_{\text{sequences}} \times S_{\text{context}}.
 $$
 
-For example, eight data replicas, four accumulation microsteps, two sequences per replica per microstep, and context length 2,048 give 131,072 tokens per update. A 2.62B-token budget is roughly 20,000 such updates. TP, CP, and PP ranks collaborating on the same sequence do not multiply the effective batch. With variable lengths or masked targets, sum actual scored tokens across the update and choose a tail policy. Record both input positions and scored targets: hardware processes some positions that do not contribute to loss.
+**Predict:** Two GPUs process two sequences of four positions each per update. How many scored targets are there if the GPUs hold two data replicas? What if they instead work together on the same two sequences? **Check:** 16 with separate data, eight with shared data. Tensor, context, and pipeline parallelism (TP, CP, and PP) split different parts of the same model computation; they do not multiply the effective batch.
 
-Hold global batch, model, and data order fixed in a strong-scaling comparison. In a separate recipe experiment, change global batch deliberately and measure both throughput and tokens to target loss. Training faster per token can still increase time to quality if the new batch needs more tokens.
+Now scale up: eight data replicas, four accumulation microsteps, two sequences per replica per microstep, and a context of 2,048 positions give 131,072 scored tokens per update. A 2.62B-token budget is roughly 20,000 such updates. With variable lengths or masked targets, sum actual scored tokens and choose what to do with the final partial batch. Record both input positions and scored targets: hardware processes some positions that do not contribute to loss.
+
+To find out whether more GPUs complete the *same* work faster (**strong scaling**), hold global batch, model, and data order fixed. In a separate recipe experiment, change global batch deliberately and measure both throughput and tokens to target loss. Training faster per token can still increase time to quality if the new batch needs more tokens.
 
 ## Estimate FLOPs, then measure goodput
 
-For a dense decoder, $6ND$ is a first-pass estimate of forward and backward **model FLOPs**, using an approximate count $N$ of parameters used in dense matmuls per token and $D$ positions processed. It comes from roughly two FLOPs per multiply-add in forward and two comparable backward products. It is not a profiler: account separately for sequence-length-dependent attention, recomputation, optimizer work, padding, and how embeddings and the vocabulary head are counted. The approximation is especially weak at very long context or for sparse models. Activation recompute costs wall time even when it is excluded from model FLOPs.
+**FLOPs** count floating-point operations. For a dense decoder, $6ND$ is a first-pass estimate of forward and backward **model FLOPs**, using an approximate count $N$ of parameters used in dense matrix multiplications per token and $D$ positions processed. Think of one dense layer: the forward product costs roughly two operations per weight and position (multiply and add), and the backward pass has similar products to find input and weight gradients. It is not a profiler: account separately for sequence-length-dependent attention, recomputation, optimizer work, padding, and how embeddings and the vocabulary head are counted. The approximation is especially weak at very long context or for sparse models. Activation recompute costs wall time even when it is excluded from model FLOPs.
+
+Use the compute estimate to make candidate runs comparable; use a real pilot to estimate the bill. **Goodput** here is useful training progress per second of allocated time, including time lost to overhead. For example, a 100-second window at 1,000 scored tokens/s for 70 seconds yields 70,000 tokens, or 700 tokens/s across the whole window. GPU-hours multiply allocated hours by the number of GPUs, including periods when they are waiting.
 
 **Worked scenario (not measured):** For $N=10^9$ and $D=2.62 \times 10^9$, the first-pass estimate is $1.572 \times 10^{19}$ FLOPs. If an eight-GPU pilot measures 40,000 scored tokens/s during steady-state training and 85% of allocated wall time is productive at that rate, the delivered goodput is 34,000 scored tokens/s. At the same workload mix, expect about 21.4 wall hours, or 171 GPU-hours. At a hypothetical \$3 per GPU-hour that is about \$514 before storage, idle reservations, extra pilots, and contingency. If the measured throughput already includes evaluation, checkpoints, and recovery, **do not** discount it again.
 
@@ -31,7 +35,9 @@ To compare efficiency, model FLOPs utilization (MFU) divides model FLOPs/s by th
 
 ## Check peak memory on the worst rank
 
-Build a per-rank ledger for persistent weights, gradients, optimizer moments, optional FP32 master weights, activations, transient gathers and optimizer temporaries, allocator slack, and communication buffers. For one billion parameters, two FP32 AdamW moment arrays alone total 8 GB decimal **before** sharding; the rest depends on the actual dtype, implementation, and layout. FSDP reduces persistent copies but materializes parameters for compute; activations can still dominate and nonuniform allocations can make the worst rank more important than the mean. Measure peak allocated and reserved memory over representative shapes, including the first optimizer update and any save or evaluation phase. See [chapters 09](./09_memory_and_checkpointing.md), [13](./13_distributed_training.md), and [24](./24_tensor_and_pipeline_parallelism.md).
+Start a ledger for each worker process (rank). Separate state that stays resident, such as weights, gradients while needed, optimizer moments (running statistics), and optional FP32 master weights, from what overlaps at a particular phase: activations for backward, temporary gathers, optimizer workspaces, and communication buffers. Include allocator slack. For one billion parameters, two FP32 AdamW moment arrays alone total 8 GB decimal **before** sharding; the rest depends on dtype, implementation, and layout. Fully Sharded Data Parallel (FSDP) reduces persistent copies but temporarily gathers parameters for compute.
+
+**Predict:** Two 16 GB devices peak at 12 GB and 17 GB. Does the job fit because the mean is under 16 GB? **Check:** No; one worker would exceed its device's capacity. Measure peak allocated and reserved memory over representative shapes, including the first optimizer update and any save or evaluation phase. Activations can dominate even when weights are sharded. See [chapters 09](./09_memory_and_checkpointing.md), [13](./13_distributed_training.md), and [24](./24_tensor_and_pipeline_parallelism.md).
 
 ## Use scaling laws as a prior, not a command
 

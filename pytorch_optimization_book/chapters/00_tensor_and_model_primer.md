@@ -91,6 +91,22 @@ Trace the first trip through the loop:
 4. `loss.backward()` computes how that loss changes as the parameters change. It accumulates those derivatives in the parameters' gradient buffers; the parameters themselves have not moved.
 5. **`optimizer.step()`** is where the weights change. In this example SGD subtracts the learning rate times the gradient. The next iteration asks the same question with the new weights.
 
+```text
+features + current weights -> class scores
+class scores + labels      -> one loss
+loss.backward()            -> a gradient for each trainable weight
+optimizer.step()           -> updated weights for the next forward pass
+```
+
+**Pause and predict:** Suppose one weight starts at `0.50`, its gradient is `2`, and the learning rate is `0.05`. What is the weight immediately after backward? What is it after `step()`?
+
+<details markdown="1">
+<summary>Check the weight at both points</summary>
+
+It is still `0.50` after backward; only the gradient has changed. After the SGD step it is `0.50 - 0.05 × 2 = 0.40`. The gradient isn't the new weight. It tells the optimizer which direction to move and, together with the learning rate, how much.
+
+</details>
+
 > **Why doesn't PyTorch clear gradients automatically?** Each `backward()` adds to the gradients already stored, and `optimizer.step()` doesn't clear them. In this loop, skipping `zero_grad()` would make the second update use both the first and second gradients. But when a batch is too large to fit in memory, you can clear once, call `backward()` for each smaller chunk, and then call `optimizer.step()` once. That's why the rule is **clear once at the start of each update cycle**, not before every `backward()`. Here, `set_to_none=True` clears the stored gradients by setting them to `None`; it leaves the weights alone. See [chapter 06](./06_autograd_and_training_loops.md) for how to scale the loss across chunks.
 
 Optimizers with momentum also carry their own state, so resetting only the weights need not recreate the start of a run.

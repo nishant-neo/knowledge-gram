@@ -9,7 +9,9 @@ tags: [triton, atomics, split-k, persistent-kernels, tensor-descriptors, quantiz
 
 ## Each pattern relaxes a simple rule
 
-Chapters 15-18 followed three simplifying rules: every output element has exactly one writer, each program owns one independent tile, and a kernel's result depends only on its inputs. Each pattern in this chapter relaxes one of those rules and takes on an obligation in exchange:
+In [chapters 15–18](./15_triton_programming_model.md), one Triton program could usually finish one tile (a small block of elements) and store it without talking to anyone else. Suppose instead we're counting colors: two input tiles can both contain blue, but there is only one output counter for blue. The one-writer rule no longer fits the problem.
+
+Work outward from that example. First change *who can write* to a result, then *how much work* a program handles. The remaining patterns change how a tile is described, how randomness is addressed, how numbers are represented, or how the configuration is chosen. For each one, ask what previous guarantee you are giving up and what check replaces it:
 
 | Pattern | Rule it relaxes | New obligation |
 | --- | --- | --- |
@@ -28,6 +30,8 @@ All standalone scripts run on a supported GPU or on the CPU with `TRITON_INTERPR
 ## Atomics: shared ownership at a price
 
 An atomic read-modify-write (RMW) loads, combines, and stores one memory location as an indivisible step. It lets many programs update one output without a separate reduction stage. [Chapter 16](./16_triton_memory_and_reductions.md#reducing-beyond-one-convenient-tile) listed the obligations. Here they become concrete.
+
+With the blue counter at `0`, tile A wants to add `2` and tile B wants to add `3`. **Predict:** Can plain load/add/store give `3` instead of `5`? **Check:** Both programs could load `0`, then A stores `2` and B overwrites it with `3`. An atomic add prevents that lost update. It does not initialize the destination or make competing updates free: updates to the same location still have to serialize. That competition is **contention**.
 
 ### The atomic API in Triton 3.9
 
@@ -258,6 +262,8 @@ Integer results are compared exactly, and that comparison stays valid on a GPU. 
 
 ### When splitting the reduction helps
 
+In `C = A @ B`, `K` is the shared dimension summed over, not a row or column of `C`. For an output that is just one number, take `[1, 2, 3, 4]` dotted with `[4, 3, 2, 1]`. **Predict:** Do two programs splitting `K` return two outputs? **Check:** Their partials are `10` and `10`, but the only final output is `20`. The scheduler now has two pieces of work at the cost of having to combine them.
+
 The chapter 18 kernel's parallelism is the number of output tiles, `ceil(M/BM) * ceil(N/BN)`. When that is small relative to the SM count and K is long, most SMs idle while a few programs walk long K loops. Split-K partitions K into `S` ranges $\mathcal{K}_s$, lets program `(tile, s)` compute a partial product, and sums the partials:
 
 $$
@@ -447,7 +453,7 @@ The checks cover tiny and ragged shapes, more splits than K blocks, a transposed
 
 ## Persistent kernels
 
-An ordinary launch creates one program per tile and lets the hardware assign programs to SMs. A **persistent** kernel launches about one program per SM, and each program loops over tiles with a stride:
+An ordinary launch creates one program per tile and lets the hardware assign programs to streaming multiprocessors (SMs, the GPU's groups of execution units). A **persistent** kernel launches about one program per SM, and each program loops over tiles with a stride:
 
 ```text
 NUM_SMS = torch.cuda.get_device_properties(device).multi_processor_count
@@ -457,7 +463,9 @@ program p:  for tile_id in p, p + NUM_SMS, p + 2*NUM_SMS, ... < num_tiles:
                 compute and store that tile
 ```
 
-Division with remainder makes `tile_id -> (tile_id mod NUM_SMS, tile_id div NUM_SMS)` a bijection, so each tile is processed once. With fewer tiles than SMs, the grid shrinks while the stride stays `NUM_SMS`, so the compiled kernel does not depend on problem size. [Grouped ordering](../labs/03_triton_matmul_and_benchmarking.md#grouped-ordering-why-it-helps-l2) from Lab 3 is a second bijection. Both can be checked exhaustively on small cases:
+For seven tiles and three SMs, program 0 visits `0, 3, 6`; program 1 visits `1, 4`; program 2 visits `2, 5`. Every tile ID uniquely identifies its program (the remainder on division by 3) and its turn within that program (the quotient). That one-to-one mapping, or **bijection**, proves coverage, but not equal work: program 0 has one more tile.
+
+With fewer tiles than SMs, the grid shrinks while the stride stays `NUM_SMS`, so the compiled kernel does not depend on problem size. [Grouped ordering](../labs/03_triton_matmul_and_benchmarking.md#grouped-ordering-why-it-helps-l2) from Lab 3 is a second bijection. Both can be checked exhaustively on small cases:
 
 <!-- book-test: stdlib -->
 ```python
@@ -653,7 +661,9 @@ For a transposed operand, describe memory as it is laid out and transpose the lo
 
 ### Tensor descriptors
 
-A tensor descriptor bundles base, shape, strides, and block shape so the compiler can move whole tiles. On NVIDIA Hopper (compute capability 9.0) and Blackwell (10.x+), descriptor accesses can use **TMA** (Tensor Memory Accelerator), a copy engine that moves boxes between global and shared memory asynchronously with bounds checks. On older NVIDIA GPUs, the 3.9 backend rewrites descriptor operations into ordinary loads and stores. Other backends have their own lowerings.
+A tensor descriptor bundles base address, shape, strides, and block shape so the compiler can move whole tiles. Instead of supplying one pointer for each element of a rectangle, describe how the matrix is laid out and give the coordinates of the rectangle's corner. Do not confuse logical row width with row stride: a 23-element slice from each row of a 24-column allocation still advances 24 elements to reach the next row.
+
+On NVIDIA Hopper (compute capability 9.0) and Blackwell (10.x+), descriptor accesses can use **TMA** (Tensor Memory Accelerator), a copy engine that moves boxes between global and shared memory asynchronously with bounds checks. On older NVIDIA GPUs, the 3.9 backend rewrites descriptor operations into ordinary loads and stores. Other backends have their own lowerings (translations into instructions for the target).
 
 | | Host-side `TensorDescriptor` | Device-side `tl.make_tensor_descriptor` |
 | --- | --- | --- |
@@ -810,6 +820,8 @@ The **reproducibility contract** is that the same seed and offset give the same 
 - **Use `int64` offsets in general code.** With `int32` offsets only 32 counter bits are used. Below 2^32 both widths give identical values (checked under the interpreter).
 - **Use logical indices, not addresses.** Then a transposed input gets the same mask as its contiguous copy.
 - **Expect different bits from PyTorch.** `torch.nn.functional.dropout` has its own generator state and element mapping. Compare statistics and semantics, never masks.
+
+For logical element 5, a four-lane tile puts it in program 1, lane 1; an eight-lane tile puts it in program 0, lane 5. Dropping out the same elements after that launch change is possible only if both lanes request the random value at logical offset 5, not their different lane numbers.
 
 ### Complete example: seeded dropout that regenerates its mask
 
@@ -1051,7 +1063,9 @@ if __name__ == "__main__":
 
 ### Error analysis
 
-The script separates two errors. **Kernel error** compares with an FP64 product of the *dequantized* weights `q * s`, leaving only accumulation order, precision, and output rounding (tolerance `1e-5` for FP32, `2e-3` for FP16 output). **Quantization error** compares with the *original* weights. Round-to-nearest with `s_n = max_k |w_kn| / 127` gives `|w_kn - s_n q_kn| <= s_n / 2`, so
+If a weight of `0.31` is stored as integer `3` with scale `0.1`, the reconstructed weight is `0.3`. For an input of `2`, `0.60` is the right product for the stored weight even though `0.62` is right for the original. A test against `0.62` alone cannot tell whether the kernel used the wrong scale or the representation rounded the weight.
+
+The script separates two errors. **Kernel error** compares with an FP64 product of the *dequantized* weights `q * s`, leaving only accumulation order, precision, and output rounding (tolerance `1e-5` for FP32, `2e-3` for FP16 output). To isolate **quantization error**, compare that reference product with the product of the *original* weights. Round-to-nearest with `s_n = max_k |w_kn| / 127` gives `|w_kn - s_n q_kn| <= s_n / 2`, so
 
 $$
 \left|y_{mn} - \hat{y}_{mn}\right| \le \frac{s_n}{2} \sum_k \left|x_{mk}\right| = \frac{\max_k |w_{kn}|}{254}\, \lVert x_{m,:} \rVert_1 .
@@ -1251,6 +1265,8 @@ In a separate VM experiment, a custom `pre_hook` disabled `reset_to_zero`: the o
 `tl.static_range` instead unrolls at compile time over compile-time bounds, as in the split-K reduction kernel.
 
 ## Choosing a pattern
+
+Start from the symptom, not the most advanced kernel you know. For example, if a matmul already has thousands of output tiles, Split-K is unlikely to fix a shortage of independent programs; first check that such a shortage exists. Use the table to choose both an intervention and a test that would catch the new kind of mistake it permits.
 
 | Pattern | Use when | Correctness obligation | How to test |
 | --- | --- | --- | --- |

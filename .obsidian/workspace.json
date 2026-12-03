@@ -219,13 +219,16 @@
     "site/labs/03_triton_matmul_and_benchmarking/index.html",
     "site/labs/03_triton_matmul_and_benchmarking",
     "site/labs/02_triton_reductions_and_layernorm/index.html",
-    "site/labs/02_triton_reductions_and_layernorm",
     "site/labs/01_triton_vector_add_softmax/index.html",
+    "site/labs/02_triton_reductions_and_layernorm",
     "site/labs/01_triton_vector_add_softmax",
     "site/labs",
-    "site/chapters/33_pretraining_capstone/index.html",
-    "site/chapters/33_pretraining_capstone",
+    "site/chapters/36_vllm_serving/index.html",
+    "site/chapters/36_vllm_serving",
     "site/assets/images/favicon.png",
+    "pytorch_optimization_book/chapters/36_vllm_serving.md",
+    "pytorch_optimization_book/chapters/35_nvidia_triton_inference_server.md",
+    "pytorch_optimization_book/chapters/34_inference_optimization_path.md",
     "pytorch_optimization_book/chapters/33_pretraining_capstone.md",
     "pytorch_optimization_book/chapters/32_pretraining_stability_and_eval.md",
     "pytorch_optimization_book/chapters/31_multinode_training_and_recovery.md",
@@ -247,9 +250,6 @@
     "pytorch_optimization_book/chapters/04_profiling_and_diagnosis.md",
     "pytorch_optimization_book/chapters/03_measurement_and_experiments.md",
     "pytorch_optimization_book/chapters/02_hardware_and_cost_models.md",
-    "pytorch_optimization_book/chapters/01_execution_and_autograd_runtime.md",
-    "pytorch_optimization_book/chapters/00_tensor_and_model_primer.md",
-    "Core ML/Relevance/Losses/Ranking Losses, Cross-Encoder vs Bi-Encoder.md",
-    "Core ML/Relevance/Bi-Encoder Distillation from a Teacher Model.md"
+    "pytorch_optimization_book/chapters/01_execution_and_autograd_runtime.md"
   ]
 }

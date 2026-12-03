@@ -5,7 +5,7 @@ tags: [retrieval, case-study, inference, methodology]
 
 # 26. An end-to-end retrieval optimization case study
 
-[Contents](../README.md) | [Previous](./25_llm_serving_systems.md) | [Next](./27_capstones_and_mastery.md)
+[Contents](../README.md) | [Previous: vLLM](./36_vllm_serving.md) | [Capstones](./27_capstones_and_mastery.md)
 
 ## Scope and evidence
 
@@ -17,7 +17,15 @@ It does **not** claim that a particular repository function has been profiled, t
 
 ## Start with the result contract
 
-Suppose the application must score a fixed set of request-candidate rows and write results for evaluation.
+Suppose the application must score a fixed set of request-candidate rows and write results for evaluation. Put three rows on paper before choosing tensor shapes:
+
+| Input row | Request | Candidate |
+| --- | --- | --- |
+| 0 | north | cedar |
+| 1 | north | birch |
+| 2 | south | cedar |
+
+**Predict:** If results are keyed only by candidate, can the writer recover both cedar scores? **Check:** No. Cedar occurs on rows 0 and 2, and the requests can give it different scores. Carry the input row ID through batching and back into the final write.
 
 Before optimization, define:
 
@@ -63,13 +71,13 @@ Then annotate each arrow with volume and each stage with a timing boundary. A "G
 
 A 4x improvement to scoring saves 3.75 ms, giving approximately 1.039x total speedup. Halving model time saves 17.5 ms. Removing repeated transfer of immutable data could be another opportunity.
 
-These are prioritization calculations, not a reason to ignore scoring forever. After one stage improves, remeasure: the critical path and useful next intervention can change.
+These are prioritization calculations, not a reason to ignore scoring forever. They assume the stages run serially. If transfers and model work overlap, some time can disappear from the transfer region without making the batch finish sooner. Use a trace to identify the **critical path**, the chain of work and waits that determines the finish time. After one stage improves, remeasure: the critical path and useful next intervention can change.
 
 ## Distinguish paired, per-request, and all-pairs scoring
 
-For paired matrices `u` and `v`, both `(R, D)`, a row-wise cosine gives `(R,)`.
+**Cosine similarity** compares the directions of two vectors by taking their dot product after normalizing them. For paired matrices `u` and `v`, both `(R, D)`, a row-wise cosine gives `(R,)`: one score for each of the `R` requested rows, each with `D` features.
 
-For queries `(Q, D)` and a catalog `(C, D)`, all-pairs dot products produce `(Q, C)`. This is a different computation and can be much larger. It is a matrix multiplication with a short reduction dimension `K = D`, so [chapter 18](./18_triton_matmul_and_tuning.md) and [Lab 3](../labs/03_triton_matmul_and_benchmarking.md) apply rather than a row-reduction kernel.
+For queries `(Q, D)` and a catalog `(C, D)`, all-pairs dot products produce `(Q, C)`. **Predict:** How many entries does all-pairs produce for our two requests and two candidates? **Check:** Four, including `south`–`birch`, which nobody asked to score. It is a different computation and can be much larger. It is a matrix multiplication with reduction dimension `K = D`, which is often short in this workload, so [chapter 18](./18_triton_matmul_and_tuning.md) and [Lab 3](../labs/03_triton_matmul_and_benchmarking.md) apply rather than a row-reduction kernel.
 
 For variable per-request candidate sets, a flattened representation can contain one row per actual request-candidate pair, plus offsets or request IDs. This avoids computing irrelevant cross-request pairs, but requires careful mapping and batching. It is the same packed-rows-plus-cumulative-offsets layout that variable-length attention kernels use ([chapter 22](./22_triton_fused_attention.md#variants-and-their-index-changes)), with the same obligation to prove that no row is read across a boundary.
 
@@ -80,6 +88,8 @@ Never "optimize" one problem by silently replacing it with another.
 This standalone CPU example scores paired rows in chunks. It supports same-shaped FP32 matrices on one device, including zero rows; it is inference-only and preserves row order.
 
 The full inputs remain resident. Chunking bounds the temporary scoring work, **not input-table memory or downstream join/write memory**.
+
+With the three rows above and a chunk size of two, score rows 0–1 together and row 2 alone. Both chunks write back to the same offsets as their input slices; the second does not start writing again at 0. If you also need to bound input-table memory, load and encode rows in chunks upstream instead of slicing already-resident embeddings.
 
 ```python
 import torch
@@ -128,7 +138,7 @@ This is a correctness reference and a memory-control mechanism, not a claim that
 
 ## Cache only what is invariant
 
-Precomputing candidate embeddings can help if the embedding depends only on the candidate and a fixed model revision. It is unsafe if it depends on request context, changing weights, stochastic preprocessing, or mutable item features that are not included in the cache key.
+An **invariant** is something that stays the same across the calls you want to share. For north and south, you might compute cedar's embedding once but still score it twice. That reuse works if cedar's embedding depends only on the candidate and a fixed model revision. It is unsafe if it depends on request context, changing weights, stochastic preprocessing, or mutable item features that are not included in the cache key.
 
 A robust cache key may include model revision, feature/schema revision, normalization convention, dtype, and item identity. Cache invalidation is part of correctness.
 
@@ -162,6 +172,8 @@ Chunked catalog scoring can reduce peak score memory. If only top-k is required,
 Top-k ties and nearly equal scores deserve a policy. Small numerical changes can alter ranking when score margins are tiny. Report relevant retrieval metrics and boundary-item agreement, not only mean score error.
 
 ## A disciplined optimization ladder
+
+Work on one rung at a time. If removing duplicate embedding work changes a row count, fix that before timing the next rung. If scoring still accounts for just 5 ms in a 100 ms serial path after a fresh profile, a faster kernel needs a stronger justification than if scoring grew into the dominant stage.
 
 1. **Fix redundant work:** Repeated checkpoint loading, duplicate preprocessing, unnecessary all-pairs comparisons.
 2. **Batch useful work:** Group compatible histories/candidate lengths, preserving masks and offsets.

@@ -21,6 +21,15 @@ Where we start and stop is the **measurement boundary**. For a separate GPU expe
 
 That is a legitimate operator/model experiment. It is not end-to-end request latency. For a service, the boundary might instead begin when a request enters a queue and end after serialization. Both are useful; confusing them produces misleading claims.
 
+**Pause and predict:** A request waits 8 ms in a queue, then spends 2 ms in the model. Ignoring all other work, what would the model timer report? What would the caller's timer report?
+
+<details markdown="1">
+<summary>Check the two clocks</summary>
+
+The model timer reports `2 ms`; the caller waits `8 + 2 = 10 ms`. Both clocks can be right. If the model time drops to 1 ms but queueing stays unchanged, the caller now waits 9 ms, not 5 ms.
+
+</details>
+
 Record the unit of useful work too. Samples/s is ambiguous when sequence lengths vary. Tokens/s, candidate-scores/s, or milliseconds per batch at a specified shape can be more informative.
 
 ## Correctness is a gate, not a final footnote
