@@ -31,7 +31,7 @@ python -m pip install -r requirements-docs.txt
 python -m mkdocs serve --dev-addr 127.0.0.1:8000
 ```
 
-Open [the local book](http://127.0.0.1:8000/knowledge-gram/), or the URL printed by MkDocs. Changes to the book reload automatically. Press `Ctrl+C` to stop the server. On later visits, activate the environment and run the final command again.
+Open [the local book](http://127.0.0.1:8000/knowledge-gram/pytorch-optimization/), or the URL printed by MkDocs. Changes to the book reload automatically. Press `Ctrl+C` to stop the server. On later visits, activate the environment and run the final command again.
 
 The site includes chapter navigation, search, syntax-highlighted code, collapsible answers, equations, and Mermaid diagrams. MathJax and Mermaid load from CDNs, so browser equation and diagram rendering require internet access; the Markdown notes remain usable offline in Obsidian.
 
@@ -43,16 +43,26 @@ python -m mkdocs build --strict
 
 The generated site is written to `site/`. Both `site/` and `.venv-docs/` are ignored by Git.
 
+### Read both books from one home page
+
+This book shares a website with the [Interviews Guide](../interviews/). A library home page links to both, and the logo at the top of every book page returns to it. To build and browse the whole library locally:
+
+```bash
+scripts/build_library.sh --serve
+```
+
+Then open `http://127.0.0.1:8000/knowledge-gram/`. Without `--serve`, the script builds the library into `site/` with strict validation, which is what CI runs.
+
 ## Publish on GitHub Pages
 
 GitHub Pages hosts a separate website; it is not needed for the localhost preview.
 
 1. Commit and push the book sources, `mkdocs.yml`, `requirements-docs.txt`, `.gitignore`, and `.github/workflows/pages.yml` to the repository's `main` branch.
 2. On GitHub, open **Settings > Pages > Build and deployment** and set **Source** to **GitHub Actions**.
-3. In **Actions**, run **Deploy book to GitHub Pages** on `main`, or push a change to the book or its site configuration.
-4. After the deployment succeeds, open [the hosted book](https://nishant-neo.github.io/knowledge-gram/).
+3. In **Actions**, run **Deploy books to GitHub Pages** on `main`, or push a change to either book or its site configuration.
+4. After the deployment succeeds, open [the library](https://nishant-neo.github.io/knowledge-gram/) and choose this book, or go straight to [the hosted book](https://nishant-neo.github.io/knowledge-gram/pytorch-optimization/).
 
-Pull requests validate the build but do not deploy. The workflow publishes only the generated book site, not other vault folders. Review the book for private material before publishing: a Pages website can be public even when its source repository is private. If the repository owner or name changes, update `site_url` and `repo_url` in `mkdocs.yml`.
+Pull requests validate the build but do not deploy. The workflow publishes only the library home page and the two generated book sites, not other vault folders. Review the book for private material before publishing: a Pages website can be public even when its source repository is private. If the repository owner or name changes, update `site_url` and `repo_url` in `mkdocs.yml`.
 
 ## Open this in Obsidian
 

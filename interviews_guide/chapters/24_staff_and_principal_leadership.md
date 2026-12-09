@@ -190,7 +190,7 @@ Leadership questions are evaluated on evidence, not eloquence. Every model answe
 ### Foundations
 
 #### Q24.1 — The most ambiguous problem you owned
-`Level: Staff` · `Type: Strategy` · `Time: ~15 min`
+`Level: Foundations` · `Type: Strategy` · `Time: ~15 min`
 
 **Ask:** "Tell me about the most ambiguous technical problem you have owned in the last three years — one where, at the start, it was not even clear what the right question was."
 
@@ -236,7 +236,7 @@ Why it is strong: the candidate created the problem definition, chose measuremen
 - Outcome is "the team was happy" with no numbers.
 
 #### Q24.2 — Operating one level up
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** "Describe the scope of your current role. Then tell me concretely what you would be doing differently if you were operating one level above where you are now."
 
@@ -271,7 +271,7 @@ Why it is strong: the candidate created the problem definition, chose measuremen
 - Inflated scope that collapses under one probing question.
 
 #### Q24.3 — Changing your mind
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** "Tell me about a time you held a strong technical position and changed your mind. What changed it?"
 
@@ -402,7 +402,7 @@ This question tests metric integrity under social pressure, which is the most co
 ### Depth
 
 #### Q24.6 — Disagreement with a peer on architecture
-`Level: Staff` · `Type: Strategy` · `Time: ~15 min`
+`Level: Senior` · `Type: Strategy` · `Time: ~15 min`
 
 **Ask:** "Tell me about a significant technical disagreement with a peer at your level or above, where you could not simply overrule them. How was it resolved, and would you resolve it the same way today?"
 
@@ -442,7 +442,7 @@ This question tests metric integrity under social pressure, which is the most co
 - No evidence of committing after losing.
 
 #### Q24.7 — Saying no to a powerful stakeholder
-`Level: Staff` · `Type: Strategy` · `Time: ~15 min`
+`Level: Senior` · `Type: Strategy` · `Time: ~15 min`
 
 **Ask:** "A VP asks your team to 'put an LLM into search results by next quarter' because a competitor has. You believe it is the wrong priority. Walk me through what you actually do — and then tell me about a real time you said no to someone senior."
 
@@ -476,7 +476,7 @@ This question tests metric integrity under social pressure, which is the most co
 - Treats the VP as an adversary.
 
 #### Q24.8 — Leading a revenue-impacting incident
-`Level: Staff` · `Type: Debugging` · `Time: ~15 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~15 min`
 
 **Ask:** "Tell me about the most serious production incident you led in an ML system. Walk me through the first hour, minute by minute if you can, and then the postmortem."
 
@@ -516,7 +516,7 @@ This question tests metric integrity under social pressure, which is the most co
 - Action items are "be more careful" or "add more tests" without specificity.
 
 #### Q24.9 — Research to production
-`Level: Staff` · `Type: Strategy` · `Time: ~15 min`
+`Level: Senior` · `Type: Strategy` · `Time: ~15 min`
 
 **Ask:** "Tell me about an idea you took from a paper or internal research all the way to a production launch. Where did it nearly die, and what did you change from the paper?"
 
@@ -552,7 +552,7 @@ This question tests metric integrity under social pressure, which is the most co
 - No baseline tuning; no online-offline discussion.
 
 #### Q24.10 — Growing someone else
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** "Tell me about someone whose career you materially changed. What specifically did you do, and how do you know it was you?"
 

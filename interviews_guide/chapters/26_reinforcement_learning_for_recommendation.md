@@ -306,7 +306,7 @@ The bank moves from formulation to off-policy mechanics, then to rewards, constr
 ### Foundations
 
 #### Q26.1 — Formulate recommendation as an MDP
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Formulate a short-video feed recommender as a Markov decision process. Define the state, action, reward, transition, horizon and discount, and tell me which of these choices you are least sure about.
 
@@ -346,7 +346,7 @@ The bank moves from formulation to off-policy mechanics, then to rewards, constr
 - No delayed component in the reward, or no awareness that $\gamma$ sets a horizon.
 
 #### Q26.2 — Why myopic CTR optimisation fails
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Our ranker maximises predicted CTR and it has been winning A/B tests for two years. Why might it still be hurting the product, and which of those problems does RL actually solve?
 
@@ -381,7 +381,7 @@ What RL solves: (1) if you can estimate state effects; partially (2) via its exp
 - "Just use RL" without noticing that the reward is the hard part.
 
 #### Q26.3 — Bandits or full RL
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** For each of these, would you use a contextual bandit or a full RL formulation, and why: thumbnail selection, cold-start exploration for new items, notification sending, ad budget pacing, homepage ranking.
 
@@ -414,7 +414,7 @@ The criterion is whether the action changes the next state's distribution enough
 - RL for everything, or bandits for notifications without mentioning fatigue or disables.
 
 #### Q26.4 — Derive the policy gradient
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Derive REINFORCE. Then show that subtracting a state-dependent baseline leaves the gradient unbiased, and explain what REINFORCE looks like for a softmax policy over items.
 
@@ -584,7 +584,7 @@ With softmax over the top 100 and a temperature tuned so the top item still gets
 ### Depth
 
 #### Q26.7 — Derive the top-K off-policy correction
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** We train a softmax policy from logs of a different behaviour policy, and at serving time we show the top $K$ items. Derive the off-policy gradient, then derive the top-K correction factor and explain intuitively what it does.
 
@@ -636,7 +636,7 @@ $$
 - Thinks $\beta$ is always logged.
 
 #### Q26.8 — Variance of importance weights
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Your off-policy policy-gradient training is unstable: loss spikes, occasional NaNs, and the trained policy recommends a few obscure items heavily. Diagnose it with the maths and give me three fixes with their bias-variance trade-offs.
 
@@ -674,7 +674,7 @@ A numerical sanity check: if 0.1% of examples have $w = 1000$ and the rest $w \a
 - Lowers the learning rate and calls it fixed.
 
 #### Q26.9 — Implement off-policy top-K REINFORCE
-`Level: Staff` · `Type: Coding` · `Time: ~15 min`
+`Level: Senior` · `Type: Coding` · `Time: ~15 min`
 
 **Ask:** In PyTorch, write the training loss for a softmax recommendation policy learned from logs, with a learned behaviour head, top-K correction, weight clipping and a baseline. Assume the catalogue fits in a full softmax for this exercise.
 
@@ -750,7 +750,7 @@ Notes. The coefficient is computed under `no_grad`, so the gradient is exactly $
 - Behaviour head trained on the policy's own samples rather than on logs.
 
 #### Q26.10 — SlateQ decomposition
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Explain how SlateQ makes Q-learning tractable for slates. State the assumptions, derive the decomposition, and tell me when it breaks in a real feed.
 
@@ -784,7 +784,7 @@ Notes. The coefficient is computed under `no_grad`, so the gradient is exactly $
 - Tries to learn $Q(s,A)$ directly over slates.
 
 #### Q26.11 — Extrapolation error in offline RL
-`Level: Staff` · `Type: Debugging` · `Time: ~12 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~12 min`
 
 **Ask:** A team trained a DQN on six months of feed logs. Offline, its Q-values predict a 40% engagement lift. Online, engagement drops 3%. What happened, and how would CQL or BCQ have changed the outcome?
 
@@ -818,7 +818,7 @@ Notes. The coefficient is computed under `no_grad`, so the gradient is exactly $
 - Fix is "more data" without addressing support.
 
 #### Q26.12 — Off-policy evaluation for slates
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** We log slates of 5 items chosen from about 100 candidates per slot, with logged propensities. Estimate the value of a new slate policy offline. Why does plain IPS fail, what does the pseudoinverse estimator assume, and when would you not trust it?
 

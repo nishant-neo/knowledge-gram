@@ -213,7 +213,7 @@ Seventeen questions, ordered from mechanism to strategy. Interviewers should pic
 ### Foundations
 
 #### Q14.1 — Derive implicit ALS
-`Level: Senior` · `Type: Math` · `Time: ~12 min`
+`Level: Foundations` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** You have implicit feedback counts only, no explicit ratings. Write down the implicit ALS objective, derive the user update, and explain why it scales to billions of interactions despite summing over all user-item pairs.
 
@@ -257,7 +257,7 @@ Practical notes: $\alpha$ around 10-40 for counts, or log scaling for heavy-tail
 - Cannot explain why the per-user cost is not $O(n)$
 
 #### Q14.2 — Why item-item still ships
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Item-item collaborative filtering is over twenty years old. Why is it still a candidate source in most modern recommenders, and how would you build a good one?
 
@@ -288,7 +288,7 @@ Building a good one: compute co-occurrence within a session or a time window (e.
 - Claiming deep models have made it obsolete without evidence
 
 #### Q14.3 — Sampled softmax and logQ correction
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Your two-tower candidate generator uses in-batch negatives. Explain what bias this introduces, derive the correction, and tell me whether you would always apply it.
 
@@ -321,7 +321,7 @@ Should you always apply it? Apply it if you want retrieval to approximate the fu
 - Not realizing in-batch sampling is non-uniform
 
 #### Q14.4 — Exploration basics
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Why does a recommender need explicit exploration, and when would you prefer epsilon-greedy over Thompson sampling despite Thompson's better regret?
 
@@ -489,7 +489,7 @@ Notes on the code:
 ### Depth
 
 #### Q14.7 — MMR versus DPP
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Compare MMR and DPP-based diversification. Show mathematically what each penalizes, and tell me which you would ship for a 20-item feed slate and why.
 
@@ -522,7 +522,7 @@ Trade-off knob: replace $q_i$ by $q_i^{\theta}$ or equivalently weight $\log\det
 - No position-window reasoning
 
 #### Q14.8 — Calibrated recommendations
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** A user watches 70% documentaries and 30% comedies, yet their feed is 95% documentaries. Nothing is "broken". Explain why this happens even without a feedback loop, and how you would fix it.
 
@@ -555,7 +555,7 @@ In production: compute $p$ over the dimensions that matter (topic, format, creat
 - Proposing random injection without targeted proportions
 
 #### Q14.9 — LinUCB from first principles
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Derive the LinUCB selection rule. Where does the confidence bonus come from, and what would you change to make it work with a deep ranker?
 
@@ -592,7 +592,7 @@ For a deep ranker: treat the penultimate embedding $\phi(x,a)$ as the context an
 - Ignoring that deterministic policies break off-policy evaluation
 
 #### Q14.10 — Top-K off-policy correction
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Walk me through how you would train a REINFORCE recommender policy from logged data produced by other systems that show K items at a time. Derive the top-K correction.
 
@@ -640,7 +640,7 @@ Rewards: discounted sum of future engagement within the trajectory (e.g. watch t
 - Not knowing $\beta$ must be estimated
 
 #### Q14.11 — Counterfactual evaluation in practice
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Product wants offline evidence that a new feed policy beats production before launching an A/B test. What estimators would you use, what assumptions do they need, and when would you refuse to trust them?
 
@@ -675,7 +675,7 @@ Practical recipe: maintain a uniformly randomized exploration slice to have clea
 - Treating OPE as a substitute for A/B tests
 
 #### Q14.12 — Cold-starting a new item type
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Your platform launches a new content format (say, short audio clips) with zero interaction history. Design how these items get recommended in the first two weeks.
 

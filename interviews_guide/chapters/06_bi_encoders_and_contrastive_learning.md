@@ -261,7 +261,7 @@ The questions escalate from the loss to negatives to systems economics; the stro
 ### Foundations
 
 #### Q06.1 — Why the two-tower factorisation
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Why do retrieval systems use bi-encoders rather than cross-encoders for the first stage, and what does the factorisation cost in quality?
 
@@ -292,7 +292,7 @@ Compensation: use bi-encoders for recall at depth (hundreds to thousands), reran
 - Cannot explain why item embeddings can be precomputed.
 
 #### Q06.2 — In-batch negatives
-`Level: Senior` · `Type: Coding` · `Time: ~10 min`
+`Level: Foundations` · `Type: Coding` · `Time: ~10 min`
 
 **Ask:** Implement an in-batch softmax loss for a two-tower model in PyTorch. Then tell me two bugs that commonly appear in production versions.
 
@@ -341,7 +341,7 @@ Common bugs:
 - Builds the negatives with a Python loop, or labels on the wrong axis.
 
 #### Q06.3 — Temperature
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** What does the temperature in InfoNCE do, and how would you choose it?
 
@@ -490,7 +490,7 @@ A 4096-d LLM embedder in fp16 is 8 KB per vector, about 8 TB before any index ov
 ### Depth
 
 #### Q06.6 — Derive the logQ correction
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Derive why in-batch sampled softmax is biased and how the logQ correction fixes it. Then tell me what the uncorrected model learns, and whether you would always correct.
 
@@ -534,7 +534,7 @@ Should you always correct? The corrected model estimates the true conditional, w
 - Cannot connect to importance sampling.
 
 #### Q06.7 — Hard negatives and false negatives
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Your bi-encoder for QA retrieval plateaus. You add hard negatives mined from your own model's top-10 and quality drops. Explain why and fix it.
 
@@ -574,7 +574,7 @@ Validate by manually labelling a sample of mined negatives to estimate the false
 - "Use harder negatives" without addressing false negatives.
 
 #### Q06.8 — Mixed negative sampling for recommendation retrieval
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Your two-tower candidate generator trained with in-batch negatives retrieves strange long-tail items for some users in production, though offline recall looks fine. Why, and how do you fix the training?
 
@@ -609,7 +609,7 @@ Fixes:
 - Only adds a popularity filter at serving.
 
 #### Q06.9 — Scaling the number of negatives
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** You want 65,000 negatives per query for a text bi-encoder, but you can fit a batch of 512 per GPU on 8 GPUs. Give me three ways to get there and their trade-offs.
 
@@ -642,7 +642,7 @@ Trade-offs: more random negatives yield diminishing returns once the batch conta
 - Proposes gradient accumulation as equivalent.
 
 #### Q06.10 — Distillation from a cross-encoder
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Design a distillation pipeline from a cross-encoder teacher to a bi-encoder student. Which loss, what data, and what can go wrong?
 
@@ -684,7 +684,7 @@ What can go wrong:
 - Pointwise MSE on raw teacher scores without considering scale.
 
 #### Q06.11 — Diagnosing embedding collapse
-`Level: Staff` · `Type: Debugging` · `Time: ~10 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~10 min`
 
 **Ask:** After a training change, recall drops sharply, and you notice that the average cosine between random item embeddings rose from 0.05 to 0.7. What happened and how do you diagnose and fix it?
 

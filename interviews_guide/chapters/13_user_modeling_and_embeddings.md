@@ -152,7 +152,7 @@ Ask the candidate early who consumes the user representation; good answers chang
 ### Foundations
 
 #### Q13.1 — Representing a user
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Compare a learned user-ID embedding with a representation computed from the user's interaction history. When does each win, and what do production systems usually do?
 
@@ -184,7 +184,7 @@ In practice: retrieval user towers are mostly history- and context-based (YouTub
 - Believes user-ID embeddings are required for personalisation.
 
 #### Q13.2 — Training a retrieval user tower with sampled softmax
-`Level: Senior` · `Type: Math` · `Time: ~15 min`
+`Level: Foundations` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** You train a user tower to predict the next watched video among 10 million using in-batch negatives. Write the loss, explain why it is biased, and fix it.
 
@@ -223,7 +223,7 @@ Practical additions: mix in uniformly sampled negatives to cover the tail (whose
 - Unaware of popularity bias in in-batch negatives.
 
 #### Q13.3 — SASRec versus BERT4Rec
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Explain the difference between SASRec and BERT4Rec, and what we learned when people tried to reproduce BERT4Rec's advantage.
 
@@ -255,7 +255,7 @@ My choice in production: a causal model with a strong sampled-softmax loss and l
 - Asserts bidirectional is strictly better because "BERT beat GPT".
 
 #### Q13.4 — Cold-start users
-`Level: Senior` · `Type: Design` · `Time: ~10 min`
+`Level: Foundations` · `Type: Design` · `Time: ~10 min`
 
 **Ask:** A third of daily sessions come from users with fewer than five actions. How do you build user representations and models that serve them well?
 
@@ -393,7 +393,7 @@ Practical note: target attention needs the history item embeddings to share a sp
 ### Depth
 
 #### Q13.7 — Multi-interest retrieval
-`Level: Staff` · `Type: Concept | Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Concept | Design` · `Time: ~15 min`
 
 **Ask:** Explain why a single user vector is a problem for retrieval, describe how MIND or ComiRec produce multiple interests and how they are trained, and design how you would serve them.
 
@@ -428,7 +428,7 @@ Serving: each of $K$ vectors issues an ANN query for top $M$ (e.g. $K=4$, $M=200
 - Merges by raw score without considering norms.
 
 #### Q13.8 — Short-term and long-term interests
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** Design a user representation for a short-video feed that captures both what the user is into right now and their stable tastes, under a 15 ms user-side latency budget.
 
@@ -466,7 +466,7 @@ Latency: KV fetch 2 ms, streaming fetch 2 ms (in parallel), encoder 1 to 3 ms, f
 - Using the current day's long-term embedding in training (leakage).
 
 #### Q13.9 — PinnerFormer's dense all-action loss
-`Level: Staff` · `Type: Concept | Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Concept | Math` · `Time: ~15 min`
 
 **Ask:** Why would a user embedding computed once a day be trained to predict all actions over the next several weeks rather than the next action? Write the loss.
 
@@ -503,7 +503,7 @@ with negatives $\mathcal{N}$ from in-batch and random samples. The causal Transf
 - Cannot connect the objective to the refresh cadence.
 
 #### Q13.10 — LightGCN and graph-based user embeddings
-`Level: Staff` · `Type: Math | Concept` · `Time: ~15 min`
+`Level: Senior` · `Type: Math | Concept` · `Time: ~15 min`
 
 **Ask:** Write LightGCN's propagation in matrix form. Why did removing non-linearities and transforms help? What are the production obstacles to graph-based user embeddings?
 
@@ -541,7 +541,7 @@ Production obstacles: (1) the graph changes constantly; full propagation is a ba
 - Cannot write the normalised adjacency.
 
 #### Q13.11 — Evaluating a user embedding
-`Level: Staff` · `Type: Concept` · `Time: ~15 min`
+`Level: Senior` · `Type: Concept` · `Time: ~15 min`
 
 **Ask:** You have trained a new general-purpose user embedding. Five teams might consume it. How do you evaluate it before asking them to adopt it?
 

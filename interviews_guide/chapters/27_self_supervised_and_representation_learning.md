@@ -229,7 +229,7 @@ Seventeen questions, from mechanism through to platform strategy. Interviewers s
 ### Foundations
 
 #### Q27.1 — What makes a representation good
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** You are handed two 128-dimensional item embeddings from different teams. Without running an A/B test, how would you decide which is the better representation, and what does "better" even mean?
 
@@ -268,7 +268,7 @@ Finally, slice everything: head versus tail items, new items, each locale. A rep
 - Never asks who the consumers are.
 
 #### Q27.2 — SimCLR, MoCo and why negatives matter
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Explain how SimCLR and MoCo each obtain negatives, why contrastive methods need negatives at all, and what the projection head is for.
 
@@ -304,7 +304,7 @@ Contrastive objectives pull two views of the same instance together and push oth
 - Cannot say what a negative contributes mechanically.
 
 #### Q27.3 — Derive alignment and uniformity
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Foundations` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Show that, with normalised embeddings and many negatives, InfoNCE decomposes into an alignment term and a uniformity term. Then tell me how you would use the two terms as diagnostics.
 
@@ -360,7 +360,7 @@ Lower is better for both. Collapse shows as alignment near 0 with uniformity nea
 - Cannot connect dot products to distances on the sphere.
 
 #### Q27.4 — Masked modelling: why 15 percent for text and 75 percent for images
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** BERT masks 15 percent of tokens; MAE masks 75 percent of patches. Explain the difference, and what mask ratio you would start with for a user's item-interaction sequence.
 
@@ -397,7 +397,7 @@ For interaction sequences: they are noisier than text (accidental clicks) yet re
 - No awareness of the probe versus fine-tune gap.
 
 #### Q27.5 — Evaluating an embedding without a product launch
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** You have three candidate item encoders and no time for an online test. Walk me through how you would compare them offline: linear probe, kNN, and anything else. What would make you distrust the numbers?
 
@@ -551,7 +551,7 @@ The thing nobody tells you is that $\tau$ interacts with batch size and with any
 ### Depth
 
 #### Q27.8 — Why non-contrastive methods do not collapse
-`Level: Staff` · `Type: Concept` · `Time: ~15 min`
+`Level: Senior` · `Type: Concept` · `Time: ~15 min`
 
 **Ask:** BYOL, SimSiam, Barlow Twins and VICReg use no negatives, yet the constant function minimises "two views agree". For each, tell me precisely what stops collapse, and which you would pick for a user-tower versus item-tower setup.
 
@@ -596,7 +596,7 @@ Practical notes: Barlow and VICReg benefit from wide projectors (2048-8192); the
 - Claims Barlow Twins uses negatives.
 
 #### Q27.9 — Clustering and self-distillation: SwAV and DINO
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** SwAV and DINO both turn representation learning into predicting a distribution over $K$ prototypes. Explain how each avoids the trivial solution, and tell me whether you would use either for item embeddings in a catalogue of 50 million products.
 
@@ -644,7 +644,7 @@ My recommendation: start from a pretrained DINOv2 visual backbone, continue self
 - Cannot name any anti-collapse mechanism in DINO.
 
 #### Q27.10 — JEPA: predicting in latent space
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** I-JEPA predicts the embeddings of masked regions instead of the pixels. Why might that be better than MAE, what are the risks, and what is the analogue for user modelling?
 
@@ -685,7 +685,7 @@ My recommendation: start from a pretrained DINOv2 visual backbone, continue self
 - Asserts JEPA is proven superior across domains.
 
 #### Q27.11 — Diagnose dimensional collapse from singular values
-`Level: Staff` · `Type: Coding` · `Time: ~15 min`
+`Level: Senior` · `Type: Coding` · `Time: ~15 min`
 
 **Ask:** Our 256-dimensional item embedding has stable training loss, but tail retrieval recall has been sliding release over release. Write code that diagnoses dimensional collapse, tell me what plot you would look at, and what you would change if it is confirmed.
 
@@ -762,7 +762,7 @@ Add effective rank and tail-sliced kNN recall as release gates so the slide cann
 - Looks only at loss curves.
 
 #### Q27.12 — Augmentations for IDs, sequences and tabular features
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Crops and colour jitter make sense for images. Design the views for an SSL objective over (a) user behaviour sequences and (b) a 60-field tabular ad feature vector. For each augmentation, tell me what invariance you are buying and what it might cost.
 

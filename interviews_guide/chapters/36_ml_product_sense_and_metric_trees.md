@@ -314,7 +314,7 @@ Seventeen questions, ordered from mechanics of metric decomposition to org-level
 ### Foundations
 
 #### Q36.1 — From business goal to ML objective
-`Level: Senior` · `Type: Strategy` · `Time: ~12 min`
+`Level: Foundations` · `Type: Strategy` · `Time: ~12 min`
 
 **Ask:** The CEO says the company goal this year is to grow marketplace GMV by 10%. You lead ML for discovery. Walk me from that sentence to a concrete model, label and online metric.
 
@@ -355,7 +355,7 @@ Finally, size it: if long-tail is 30% of searches, an oracle would lift tail pur
 - Uses CTR as the online success metric for a GMV goal.
 
 #### Q36.2 — Build and use a revenue driver tree
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Week over week, ads revenue fell from 10.0 million to 9.5 million dollars. Impressions fell 2%, CTR rose 1%, and CPC fell 4%. Attribute the drop to drivers, and tell me what you'd investigate.
 
@@ -391,7 +391,7 @@ The CTR rise plus CPC fall plus impression fall is a pattern worth a specific hy
 - Treats CPC as a quantity the ranking model sets directly.
 
 #### Q36.3 — North star, input metrics and guardrails for a feed
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** You're defining the metric system for a short-video feed. Propose a north star, three input metrics, and guardrails. Then tell me how you'd know your input metrics are any good.
 
@@ -429,7 +429,7 @@ Validating input metrics: assemble all past experiments with both short-term inp
 - Validates surrogates with user-level correlations.
 
 #### Q36.4 — When not to use ML
-`Level: Senior` · `Type: Strategy` · `Time: ~8 min`
+`Level: Foundations` · `Type: Strategy` · `Time: ~8 min`
 
 **Ask:** A PM asks for an ML model to decide which of five shipping options to show first at checkout. What do you do?
 
@@ -584,7 +584,7 @@ With 20-40 experiments this is a rough check, not proof. That is normal; the goa
 ### Depth
 
 #### Q36.7 — Sizing ranking headroom with a perfect-ranker oracle
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Your team wants two quarters to build a new feed ranker. Before approving, estimate the maximum possible click gain from better ranking using only logged data. Show the computation and its biases.
 
@@ -622,7 +622,7 @@ From bound to plan: a realistic model captures a third to a half of a de-noised 
 - Ignores that the oracle uses realised rather than expected relevance.
 
 #### Q36.8 — Funnel loss analysis for search
-`Level: Staff` · `Type: Debugging` · `Time: ~12 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~12 min`
 
 **Ask:** Here's a search funnel per 100 searches: 12 zero-result, 18 results with no click, 70 with a click, 20 add-to-cart, 8 purchases. Where would you invest, and what further cuts of the data do you need before deciding?
 
@@ -659,7 +659,7 @@ Sizing: the value per recovered search differs by stage. Recovering a zero-resul
 - Proposes a single model to fix the whole funnel.
 
 #### Q36.9 — Choosing the label
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** You're building recommendations for a jobs marketplace. Candidates for the training label: click on job, apply, recruiter views application, interview, hire. Which do you use and why?
 
@@ -695,7 +695,7 @@ Online: primary is "applications receiving a positive recruiter response per act
 - Picks "hire" without addressing sparsity and delay.
 
 #### Q36.10 — Every segment up, aggregate down
-`Level: Staff` · `Type: Math` · `Time: ~10 min`
+`Level: Senior` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** After a launch, CTR is up in every country, yet global CTR fell 3%. The VP asks whether we should roll back. Explain and quantify.
 
@@ -735,7 +735,7 @@ Better aggregates: report a mix-adjusted CTR (fixed weights from a reference per
 - Cannot write the decomposition.
 
 #### Q36.11 — "Engagement dropped 3% on Tuesday — go"
-`Level: Staff` · `Type: Debugging` · `Time: ~15 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~15 min`
 
 **Ask:** Daily engagement on the main feed dropped 3% on Tuesday versus the previous Tuesday. Nothing obvious launched. You're on point. Go.
 

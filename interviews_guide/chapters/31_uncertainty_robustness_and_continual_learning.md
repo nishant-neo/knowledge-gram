@@ -293,7 +293,7 @@ Eighteen questions, ordered from foundations to principal-level strategy. Interv
 ### Foundations
 
 #### Q31.1 — Aleatoric versus epistemic
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Our CTR model predicts 2% for an ad from a brand-new advertiser and 2% for an ad from an advertiser with years of history. Are these the same prediction? How would you separate the two kinds of uncertainty, and why should the ad system care?
 
@@ -327,7 +327,7 @@ Why the system cares: (1) **Exploration**: the new advertiser's upside is uncert
 - Says more data reduces aleatoric uncertainty.
 
 #### Q31.2 — Proper scoring rules and ECE
-`Level: Senior` · `Type: Math` · `Time: ~12 min`
+`Level: Foundations` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Show that the Brier score is a proper scoring rule. Then tell me what is wrong with selecting our CTR calibration layer by expected calibration error.
 
@@ -372,7 +372,7 @@ What to do instead: select by held-out log loss (proper; rewards both calibratio
 - Cannot produce the two-line Brier derivation.
 
 #### Q31.3 — Temperature scaling
-`Level: Senior` · `Type: Coding` · `Time: ~10 min`
+`Level: Foundations` · `Type: Coding` · `Time: ~10 min`
 
 **Ask:** Implement temperature scaling for a multiclass classifier on a validation set. Explain what it can and cannot fix, and whether it changes accuracy or nDCG.
 
@@ -427,7 +427,7 @@ What it cannot fix: miscalibration that differs by class or region (overconfiden
 - Fits $T$ by grid search on accuracy.
 
 #### Q31.4 — Shift taxonomy and detection
-`Level: Senior` · `Type: Concept` · `Time: ~12 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** Name the kinds of distribution shift, give a search or ads example of each, and tell me how you would detect each one in production before labels arrive.
 
@@ -566,7 +566,7 @@ Either gives a prevalence estimate within days of the wave starting; confirm wit
 ### Depth
 
 #### Q31.7 — Derive the split conformal guarantee
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Derive the coverage guarantee of split conformal prediction. Then tell me exactly what it promises a single user who receives a prediction set, and what it does not.
 
@@ -607,7 +607,7 @@ What it does not promise: coverage for *this* user's $x$. A model can cover 99% 
 - Says conformal guarantees 90% coverage for every input.
 
 #### Q31.8 — Choosing a Bayesian approximation
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** You need epistemic uncertainty from a deep ranking model serving 200k queries per second at a 20 ms p99 budget. Compare MC dropout, deep ensembles, a Laplace approximation and a last-layer Bayesian head. Which would you ship and why?
 
@@ -641,7 +641,7 @@ What I would ship: last-layer Bayesian (or an epinet-style small head) in servin
 - Believes MC dropout gives a calibrated posterior.
 
 #### Q31.9 — Importance weighting and effective sample size
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** We are launching search in a new market and only have training data from the existing market. A domain classifier separates the two with AUC 0.85. How would you use importance weighting, what is the variance cost, and when would you not bother?
 
@@ -683,7 +683,7 @@ When not to bother: if the model is high capacity and well specified, the minimi
 - Never mentions variance or support mismatch.
 
 #### Q31.10 — OOD scores for a query classifier
-`Level: Staff` · `Type: Coding` · `Time: ~15 min`
+`Level: Senior` · `Type: Coding` · `Time: ~15 min`
 
 **Ask:** Our query-intent classifier routes queries to verticals. Write the max-softmax, energy and Mahalanobis OOD scores, and tell me which you would deploy to send unfamiliar queries to a generic fallback.
 
@@ -747,7 +747,7 @@ What I would deploy for query routing: Mahalanobis (or kNN distance) on the quer
 - Evaluates OOD detection only on a toy far-OOD dataset unrelated to the product.
 
 #### Q31.11 — Thompson sampling with a neural ranker
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** We want a principled exploration policy for new items in a deep recommendation ranker. Design Thompson sampling with neural uncertainty: where the posterior comes from, how it is sampled at serving time, and how you would know it works.
 

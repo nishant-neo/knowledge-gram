@@ -182,7 +182,7 @@ Seventeen questions. In ads loops, insist on numbers: a candidate who cannot com
 ### Foundations
 
 #### Q15.1 — Prove second-price truthfulness
-`Level: Senior` · `Type: Math` · `Time: ~8 min`
+`Level: Foundations` · `Type: Math` · `Time: ~8 min`
 
 **Ask:** Prove that truthful bidding is a dominant strategy in a sealed-bid second-price auction. Then tell me two reasons a real advertiser in a "second-price" ad auction might still not bid their value.
 
@@ -212,7 +212,7 @@ Why real advertisers deviate: (1) **Budget constraints** — with a binding budg
 - Unaware that budgets break per-auction truthfulness
 
 #### Q15.2 — Why calibration is a money-moving property
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** In organic feed ranking we mostly care about AUC. Why do ads teams obsess over calibration, and what specifically breaks if pCTR is 20% too high for one large advertiser?
 
@@ -245,7 +245,7 @@ Hence: calibration monitored per advertiser, campaign type, placement, and devic
 - Only global calibration ratio checked
 
 #### Q15.3 — GSP versus VCG by hand
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Two ad slots with click-through factors 1.0 and 0.4. Three advertisers with per-click values 10, 8 and 2 (equal quality). Compute GSP prices under truthful bidding, show that GSP is not truthful, and compute VCG payments.
 
@@ -280,7 +280,7 @@ General formula: slot $k$ pays $\sum_{j>k} (\alpha_{j-1} - \alpha_j) v_j$. Equil
 - Believing GSP equals VCG under truthful bidding
 
 #### Q15.4 — Reserve prices from first principles
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Derive the optimal reserve price for a second-price auction with i.i.d. bidder values uniform on [0, 1]. Does it depend on the number of bidders? How would you set reserves in a real ad exchange?
 
@@ -406,7 +406,7 @@ A subtle point candidates often miss: under CPC with second-price, the charged p
 ### Depth
 
 #### Q15.7 — Optimal bidding under a budget
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** An advertiser has a daily budget and wants to maximize total conversion value across second-price auctions. Derive the optimal bidding strategy and explain how you would implement it online.
 
@@ -439,7 +439,7 @@ Remarks: (1) the result needs truthful (second-price-like) auctions; under first
 - No online estimation story
 
 #### Q15.8 — Target CPA autobidding
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** An advertiser says "target CPA 20 dollars". A junior engineer sets bid = 20 times pCVR. Is that optimal? Derive the optimal bid and explain the intuition.
 
@@ -472,7 +472,7 @@ Implementation: a controller adjusts the multiplier $m = T + 1/\mu$ on $p_i$ to 
 - No handling of conversion delay
 
 #### Q15.9 — Pacing controller design
-`Level: Staff` · `Type: Coding` · `Time: ~15 min`
+`Level: Senior` · `Type: Coding` · `Time: ~15 min`
 
 **Ask:** Sketch a pacing controller in code that adjusts a campaign's bid multiplier every minute to spend its daily budget smoothly along a forecast traffic curve. What are the failure modes?
 
@@ -539,7 +539,7 @@ Failure modes: (1) **forecast error** — a holiday traffic pattern makes the co
 - No clamping or anti-windup
 
 #### Q15.10 — Bid shading under first price
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Your DSP must move from second-price to first-price exchanges. Derive the optimal shaded bid, explain how you would estimate what you need from data, and what errors cost.
 
@@ -572,7 +572,7 @@ Error costs: over-shading reduces win rate (lost volume, may show as under-deliv
 - Treating losses as uninformative
 
 #### Q15.11 — Conversion modeling after ATT
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** After a mobile OS privacy change, 70% of your iOS conversions can no longer be joined to ad clicks at the user level; you receive delayed, aggregated, coarse postbacks instead. Your pCVR model's training data has collapsed. What do you do?
 
@@ -615,7 +615,7 @@ Compliance: anything that re-identifies users across apps against the policy is 
 - Training only on consented users without bias correction
 
 #### Q15.12 — Measuring incremental lift
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** A large advertiser says your platform's attributed conversions are inflated and wants proof of incrementality. Design the experiment. Compare ITT holdouts, PSA, ghost ads, and geo experiments.
 

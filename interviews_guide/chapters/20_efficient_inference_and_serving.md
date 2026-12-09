@@ -271,7 +271,7 @@ Eighteen questions. Interviewers: insist on numbers; most of the signal in this 
 ### Foundations
 
 #### Q20.1 — Where did the p99 go?
-`Level: Senior` · `Type: Debugging` · `Time: ~12 min`
+`Level: Foundations` · `Type: Debugging` · `Time: ~12 min`
 
 **Ask:** Your recommendation ranking service has a p99 of 180 ms against a 120 ms SLO. The model team says inference takes 20 ms. Walk me through how you find and fix the rest.
 
@@ -310,7 +310,7 @@ Fixes are then prioritised by contribution to p99 on the critical path. I would 
 - Uses averages instead of percentiles.
 
 #### Q20.2 — Dynamic batching
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** A query encoder runs on a GPU. At batch 1 it takes 4 ms; at batch 32 it takes 6 ms; at batch 128 it takes 14 ms. Traffic is 3,000 QPS and the p99 budget for this stage is 20 ms. How would you configure dynamic batching, and how many GPUs do you need?
 
@@ -351,7 +351,7 @@ So: $B_{\max} = 64$, $T_{\max} \approx 8$-10 ms, at least 2 GPUs for redundancy 
 - Sizes to 100% utilisation.
 
 #### Q20.3 — Quantisation fundamentals
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Explain symmetric versus asymmetric quantisation and per-tensor versus per-channel scales. Why does INT8 post-training quantisation usually "just work" for a ranking MLP but break for activations in a large LLM?
 
@@ -386,7 +386,7 @@ Large LLMs: beyond a few billion parameters, a handful of hidden dimensions carr
 - No mention of outliers.
 
 #### Q20.4 — CPU or GPU for a ranker
-`Level: Senior` · `Type: Design` · `Time: ~10 min`
+`Level: Foundations` · `Type: Design` · `Time: ~10 min`
 
 **Ask:** Your team is deciding whether to serve a new ranking model on CPUs or GPUs. The model has 200 GB of embedding tables, a 50M-parameter dense part including a small transformer over the last 100 user actions, and scores 800 candidates per request at 20K QPS. What do you consider and what would you guess?
 
@@ -525,7 +525,7 @@ A classic bug is injecting a timestamp, a request ID or a randomly shuffled few-
 ### Depth
 
 #### Q20.7 — Roofline for decode
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Using roofline reasoning, show me why LLM decode at batch size 1 is memory-bound on an H100, estimate the best-case tokens per second for a 70B model in BF16 on 8 GPUs with tensor parallelism, and tell me what batch size makes the linear layers compute-bound.
 
@@ -568,7 +568,7 @@ Note the communication term: at batch 1, all-reduce latency is a significant fra
 - Ignores KV cache in the memory traffic.
 
 #### Q20.8 — KV cache, paging and continuous batching
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** For a 13B-class model with 40 layers, 40 heads of dimension 128, full multi-head attention, served in FP16 on a single 80 GB GPU: how much KV cache per token, how many concurrent 2K-token sequences can you hold, and how do PagedAttention and continuous batching change the achievable throughput?
 
@@ -609,7 +609,7 @@ Together these typically improve throughput by several times over naive serving 
 - Thinks paging speeds up the attention math itself.
 
 #### Q20.9 — Speculative decoding: acceptance math
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Derive the expected number of tokens generated per target-model forward pass in speculative decoding, given a per-token acceptance rate $\alpha$ and draft length $\gamma$. Then tell me the speed-up for $\alpha = 0.7$, $\gamma = 5$, draft cost 10% of target, and when speculation stops paying off.
 
@@ -661,7 +661,7 @@ With $\alpha = 0.7$, $\gamma = 5$: $\alpha^6 = 0.1176$, so $\mathbb{E}[N] = 0.88
 - Forgets the bonus token or the draft cost.
 
 #### Q20.10 — Implement the speculative sampling verification step
-`Level: Staff` · `Type: Coding` · `Time: ~20 min`
+`Level: Senior` · `Type: Coding` · `Time: ~20 min`
 
 **Ask:** Write a PyTorch function that, given target probabilities at $\gamma+1$ positions, draft probabilities at $\gamma$ positions, and the $\gamma$ drafted tokens, returns the tokens to emit. Then show how you would test that it samples from the target distribution.
 
@@ -742,7 +742,7 @@ Notes:
 - Resamples from $p$ instead of the residual.
 
 #### Q20.11 — GPTQ, AWQ and SmoothQuant
-`Level: Staff` · `Type: Concept` · `Time: ~15 min`
+`Level: Senior` · `Type: Concept` · `Time: ~15 min`
 
 **Ask:** You need to serve a 70B model on fewer GPUs. Compare GPTQ, AWQ and SmoothQuant: what problem each solves, what it optimises, and which you would pick for (a) low-latency single-stream chat and (b) high-throughput batch scoring.
 
@@ -782,7 +782,7 @@ In both cases, also quantise the KV cache to 8 bits for long contexts, and run a
 - Picks INT4 weight-only for compute-bound batch throughput without discussing dequantisation cost.
 
 #### Q20.12 — Serving billion-row embedding tables
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** Your ranking model has 2 billion embedding rows of dimension 64 across all sparse features, and serves 50K QPS with about 1,000 lookups per request. Design the embedding serving layer: memory, quantisation, caching, sharding, and how you keep it consistent with model updates.
 
@@ -824,7 +824,7 @@ In both cases, also quantise the KV cache to 8 bits for long contexts, and run a
 - One RPC per lookup.
 
 #### Q20.13 — Distilling and pruning a ranker
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Your new ranking model improves NDCG by 1.5% but triples inference cost. Leadership will fund at most a 20% cost increase. How do you capture as much of the gain as possible?
 

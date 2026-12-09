@@ -198,7 +198,7 @@ The questions build from geometry to index internals to platform strategy; alway
 ### Foundations
 
 #### Q07.1 — Memory for a billion vectors
-`Level: Senior` · `Type: Math` · `Time: ~8 min`
+`Level: Foundations` · `Type: Math` · `Time: ~8 min`
 
 **Ask:** You have 1 billion 256-dimensional float32 embeddings. How much memory do the raw vectors take, how much does an HNSW graph with $M = 32$ add, and what are your options to fit on a machine with 512 GB of RAM?
 
@@ -235,7 +235,7 @@ Choice depends on latency target and QPS: HNSW with int8 for the lowest latency 
 - Arithmetic off by 1,000x.
 
 #### Q07.2 — MIPS vs cosine vs L2
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Your two-tower model uses unnormalised dot products. Can you use an index built for L2 distance? Show the reduction and its pitfalls.
 
@@ -268,7 +268,7 @@ For cosine: just normalise and use inner product or L2.
 - Claims cosine and dot product are interchangeable for unnormalised vectors.
 
 #### Q07.3 — IVF parameters
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Explain an IVF index and how you would choose nlist and nprobe for 100M vectors.
 
@@ -402,7 +402,7 @@ The production lesson: the curse of dimensionality is not a reason to avoid ANN,
 ### Depth
 
 #### Q07.6 — HNSW internals and parameters
-`Level: Staff` · `Type: Concept` · `Time: ~15 min`
+`Level: Senior` · `Type: Concept` · `Time: ~15 min`
 
 **Ask:** Walk me through HNSW construction and search. What do M, efConstruction and efSearch do, and how would you tune them for 200M vectors at 98% recall@10 with p99 under 5 ms?
 
@@ -442,7 +442,7 @@ Tuning for 200M at 98% recall@10, p99 < 5 ms: memory first: 200M x 128-d x 4 byt
 - Cannot estimate graph memory.
 
 #### Q07.7 — Product quantisation mechanics
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Explain PQ encoding and asymmetric distance computation, compute the size of the lookup table and the cost per distance, and explain why anisotropic quantisation helps MIPS.
 
@@ -476,7 +476,7 @@ Anisotropic: for MIPS, the score error is $q^\top r$ with $r = x - \hat x$. For 
 - Thinks PQ decompresses vectors before computing distances.
 
 #### Q07.8 — Filtered vector search
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** A marketplace's semantic search must apply filters: country (50 values), category (5,000 values), price range, and in-stock. Selectivity ranges from 60% to 0.001%. Design filtered ANN search.
 
@@ -517,7 +517,7 @@ Evaluate recall per selectivity bucket and per filter type against exact filtere
 - "Post-filter with a bigger k" as the only answer.
 
 #### Q07.9 — DiskANN design
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** Explain how DiskANN serves a billion vectors from SSD at a few milliseconds. What design choices make it work, and when would you choose it over in-memory HNSW?
 
@@ -554,7 +554,7 @@ Choose DiskANN when RAM cost dominates (1B+ vectors, moderate QPS per machine), 
 - Thinks DiskANN reads full vectors for every distance computation.
 
 #### Q07.10 — Benchmarking honestly
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** A vendor claims their vector database does 50,000 QPS at 99% recall on 100M vectors. What questions do you ask, and how would you run your own benchmark?
 
@@ -593,7 +593,7 @@ Decide on the frontier at our operating point, not on a headline number.
 - Accepts the headline number; compares QPS without recall.
 
 #### Q07.11 — Re-indexing on model change
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** The embedding model is retrained monthly. The index holds 800M vectors and takes 10 hours to build. Design the re-index and cutover process, including validation and rollback.
 

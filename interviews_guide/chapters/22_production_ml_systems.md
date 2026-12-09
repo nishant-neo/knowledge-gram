@@ -243,7 +243,7 @@ These questions emphasise mechanism and debugging. Give symptoms, withhold cause
 ### Foundations
 
 #### Q22.1 — Point-in-time correctness
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** What does point-in-time correctness mean for a feature store, and give me a concrete example where violating it inflates offline metrics but hurts online performance.
 
@@ -275,7 +275,7 @@ Two routes to correctness: log the served features and train on them (exact but 
 - "Just use a temporal train/test split" as if that fixes feature-level leakage
 
 #### Q22.2 — Causes of training-serving skew
-`Level: Senior` · `Type: Debugging` · `Time: ~10 min`
+`Level: Foundations` · `Type: Debugging` · `Time: ~10 min`
 
 **Ask:** List the causes of training-serving skew you have seen, and describe the single most valuable job you would build to catch them.
 
@@ -304,7 +304,7 @@ The most valuable job is the **parity check**: sample 1% of online requests and 
 - Only lists "data drift"; confuses skew with drift
 
 #### Q22.3 — Leakage taxonomy
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Give me five distinct kinds of leakage in a recommendation training pipeline and the structural defence for each.
 
@@ -334,7 +334,7 @@ The most valuable job is the **parity check**: sample 1% of online requests and 
 - Only mentions train/test contamination
 
 #### Q22.4 — Choosing drift statistics
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Define PSI, compute it for a feature whose reference bins are 50%/30%/20% and current bins are 40%/30%/30%, and tell me why a KS test p-value is a poor alerting signal at our scale.
 
@@ -471,7 +471,7 @@ The principle: an automated pipeline is only safe if it can refuse to ship. If n
 ### Depth
 
 #### Q22.7 — Label join windows and delayed conversions
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** You train a CVR model daily. 70% of conversions arrive within 1 day of the click, 90% within 7 days, the rest up to 30 days. Design the example generation and explain the bias each option introduces.
 
@@ -507,7 +507,7 @@ The principle: an automated pipeline is only safe if it can refuse to ship. If n
 - Picks a window without quantifying bias
 
 #### Q22.8 — Continuous training pitfalls
-`Level: Staff` · `Type: Debugging` · `Time: ~15 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~15 min`
 
 **Ask:** Your CTR model is warm-started daily from yesterday's checkpoint. Over three months, offline NE on the daily eval set slowly degrades and a fresh from-scratch retrain beats it by 0.6%. Why?
 
@@ -543,7 +543,7 @@ Mitigations: periodic full retrain from scratch (monthly) on a long window; rese
 - "Data drift" with no mechanism
 
 #### Q22.9 — Embedding version compatibility
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** You have a two-tower retrieval system with a 1B-item HNSW index. You want to retrain both towers weekly. Walk me through the release choreography, and how you would avoid needing a full re-index every week.
 
@@ -589,7 +589,7 @@ Mitigations: periodic full retrain from scratch (monthly) on a long window; rese
 - Swaps user tower without addressing the index
 
 #### Q22.10 — Sizing and sharding embedding tables
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** You have three ID features: user (800M IDs), item (150M), and advertiser (2M), all dim 128, trained with Adagrad in FP32. You have nodes of 8 GPUs with 80 GB each. Size the memory, propose a sharding plan, and identify the communication bottleneck.
 
@@ -624,7 +624,7 @@ Mitigations: periodic full retrain from scratch (monthly) on a long window; rese
 - Forgets optimiser state; no notion of communication
 
 #### Q22.11 — Calibration drift monitoring
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Design calibration monitoring for an ads CTR/CVR stack where conversions are delayed by up to 7 days. What do you measure, when, and what happens automatically when it breaks?
 

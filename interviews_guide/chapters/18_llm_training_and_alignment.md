@@ -236,7 +236,7 @@ Seventeen questions. Foundations questions are warm-ups any Staff candidate shou
 ### Foundations
 
 #### Q18.1 — Memory math for training
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Where does "16 bytes per parameter" come from for mixed-precision Adam? How much memory per GPU does a 70B model need under ZeRO stages 1, 2 and 3 on 64 GPUs, and what have you forgotten?
 
@@ -276,7 +276,7 @@ Communication: ZeRO-3 all-gathers parameters in forward and again in backward, a
 - Thinks ZeRO reduces activation memory.
 
 #### Q18.2 — LoRA from first principles
-`Level: Senior` · `Type: Math` · `Time: ~12 min`
+`Level: Foundations` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Derive LoRA's parametrisation, explain the initialisation and the $\alpha/r$ factor, count trainable parameters for rank 16 on all linear layers of a 70B Llama-style model, and tell me how QLoRA changes the memory picture.
 
@@ -322,7 +322,7 @@ When LoRA is the wrong tool: injecting large volumes of new knowledge (continued
 - Thinks LoRA reduces activation memory substantially.
 
 #### Q18.3 — Bradley-Terry reward models
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Write the reward-model loss for pairwise preferences, explain what Bradley-Terry assumes, and tell me how you would know your reward model is good enough to optimise against.
 
@@ -368,7 +368,7 @@ Good enough to optimise against?
 - No mention of distribution shift during RL.
 
 #### Q18.4 — What SFT actually teaches
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** What does supervised fine-tuning teach a pretrained model, and what does it not? Give me the practical details that make SFT runs succeed or fail.
 
@@ -515,7 +515,7 @@ The fix is a block-diagonal causal mask plus position ids that reset per documen
 ### Depth
 
 #### Q18.7 — Derive DPO
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Starting from the KL-regularised reward maximisation objective, derive the DPO loss. Then tell me what $\beta$ does and two ways DPO misbehaves in practice.
 
@@ -582,7 +582,7 @@ Misbehaviour:
 - Cannot explain the cancellation of $Z(x)$.
 
 #### Q18.8 — PPO in RLHF
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** Walk me through one PPO iteration in RLHF: what runs, what each model does, how the KL penalty is applied and why. What makes it fragile?
 
@@ -622,7 +622,7 @@ Fragility: four large models (policy, value, reward, reference), often each 7B t
 - No idea why the reference model exists.
 
 #### Q18.9 — Choose a parallelism layout
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** You have 256 H100s (32 nodes of 8, NVLink within node, 400 Gb/s per GPU across nodes) to continue-pretrain a 70B dense model at 8K context. Choose a parallelism layout and justify it with memory and communication arguments. What is the pipeline bubble?
 
@@ -665,7 +665,7 @@ I would pick B if the framework's FSDP plus TP is mature, A if we need the last 
 - Ignores activations or bubble.
 
 #### Q18.10 — Debugging a loss spike
-`Level: Staff` · `Type: Debugging` · `Time: ~12 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~12 min`
 
 **Ask:** Three weeks into a pretraining run, loss spikes from 2.1 to 4.5 and slowly recovers to 2.3; two days later it spikes again and diverges. Walk me through diagnosis and what you change. Where do z-loss, $\mu$P and the LR schedule enter?
 
@@ -709,7 +709,7 @@ Next run: adopt $\mu$P (or empirically fitted LR scaling) so the peak LR is tune
 - No checkpoint and rewind strategy.
 
 #### Q18.11 — Beyond DPO: IPO, KTO, ORPO, SimPO
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Our product generates thumbs-up and thumbs-down feedback on LLM-generated product summaries, not pairwise preferences. Which preference-optimisation method fits, and how do IPO, KTO, ORPO and SimPO differ from DPO?
 
@@ -744,7 +744,7 @@ For thumbs feedback, KTO is the natural fit, or you can construct pairs by match
 - Treats all variants as interchangeable "DPO with tweaks" without knowing the data each needs.
 
 #### Q18.12 — Design a pretraining data pipeline
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** Design the data pipeline for a 3T-token pretraining mix for a model that will specialise in commerce: web, product catalogue, reviews, code, multilingual. Cover dedup, quality, mixture and how you validate choices.
 

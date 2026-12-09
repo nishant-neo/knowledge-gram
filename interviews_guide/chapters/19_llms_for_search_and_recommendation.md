@@ -272,7 +272,7 @@ Seventeen questions, from mechanism to strategy. Interviewers should pick two or
 ### Foundations
 
 #### Q19.1 — Anatomy of a RAG failure
-`Level: Senior` · `Type: Debugging` · `Time: ~10 min`
+`Level: Foundations` · `Type: Debugging` · `Time: ~10 min`
 
 **Ask:** Your internal RAG assistant answers a policy question confidently and wrongly, and it cites a document. Walk me through how you would determine where in the pipeline the failure occurred.
 
@@ -315,7 +315,7 @@ Finally, add the query, the expected source chunk and the expected answer to the
 - No mention of logging intermediate artefacts.
 
 #### Q19.2 — Chunking strategy
-`Level: Senior` · `Type: Design` · `Time: ~10 min`
+`Level: Foundations` · `Type: Design` · `Time: ~10 min`
 
 **Ask:** You are building retrieval over a mix of product manuals, FAQ pages and spec tables. How do you chunk them, and how do you decide whether your chunking is good?
 
@@ -356,7 +356,7 @@ Operational details: chunk IDs must be stable across re-ingestion (hash of docum
 - Embedding tables as flattened text and expecting numeric questions to work.
 
 #### Q19.3 — Query rewriting and HyDE
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Explain HyDE. Why does it work, when does it fail, and how does it compare to simply having an LLM rewrite the query?
 
@@ -396,7 +396,7 @@ Query rewriting instead asks the LLM to produce a better *query*: resolve corefe
 - Ignores latency entirely.
 
 #### Q19.4 — LLM embeddings versus a specialised encoder
-`Level: Senior` · `Type: Design` · `Time: ~10 min`
+`Level: Foundations` · `Type: Design` · `Time: ~10 min`
 
 **Ask:** A 7B LLM-based embedding model tops the public leaderboard. Your production bi-encoder is a 110M model fine-tuned on your click logs. Should you switch?
 
@@ -562,7 +562,7 @@ For $n = 100, w = 20, s = 10$: $1 + 8 = 9$ calls, made *sequentially*, since eac
 ### Depth
 
 #### Q19.7 — Cost per query of an LLM reranker
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Product wants to rerank the top 100 search results with a 7B LLM. Estimate the GPU cost per query and per 1,000 queries for pointwise and for sliding-window listwise reranking, and tell me what you would actually ship.
 
@@ -612,7 +612,7 @@ Cost: about \$0.00058 per query, about \$0.58 per 1K queries. With prefix cachin
 - Ignores the sequential decode latency of listwise reranking.
 
 #### Q19.8 — Evaluating a RAG system
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** Design the evaluation framework for a customer-facing RAG answer feature on a large marketplace. What do you measure offline, what online, and how do you trust your LLM judges?
 
@@ -662,7 +662,7 @@ Finally, turn every escalated incident into a golden-set item with its failure s
 - No human calibration of judges.
 
 #### Q19.9 — LLM labels and distillation into small models
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** You want to use an LLM to generate relevance labels to train your production cross-encoder and bi-encoder. Design the pipeline and tell me how it can go wrong.
 
@@ -714,7 +714,7 @@ The cost argument: labeling 10 million pairs at about 400 tokens each is $4\time
 - Samples only top-ranked documents for labeling.
 
 #### Q19.10 — Generative recommendation with semantic IDs
-`Level: Staff` · `Type: Concept` · `Time: ~15 min`
+`Level: Senior` · `Type: Concept` · `Time: ~15 min`
 
 **Ask:** Explain how a generative recommender with semantic IDs works, from item tokenisation to serving. How do you guarantee it never recommends an item that does not exist or is unavailable?
 
@@ -764,7 +764,7 @@ Compared with two-tower retrieval plus ANN, generative retrieval replaces the in
 - No awareness that availability must be enforced at decode time.
 
 #### Q19.11 — ID versus text: aligning collaborative and semantic signals
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** An LLM-based recommender that represents items by title text beats your ID-based sequential model on cold items but loses on head items. Explain why, and design a model that gets the best of both.
 
@@ -804,7 +804,7 @@ Evaluation: always report metrics bucketed by item interaction frequency (and by
 - Reports only aggregate metrics.
 
 #### Q19.12 — LLM-written user profiles
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Someone proposes generating a natural-language profile for each of 300 million users from their history, and using it in ranking. Is this a good idea? Design it and cost it.
 

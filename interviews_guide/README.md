@@ -137,16 +137,26 @@ flowchart LR
 
 ## Read in a browser
 
-**Hosted:** [nishant-neo.github.io/knowledge-gram/interviews](https://nishant-neo.github.io/knowledge-gram/interviews/). GitHub Actions rebuilds it on every push to `main` that touches `interviews_guide/` or `mkdocs-interviews.yml`, alongside the PyTorch book at the site root.
+This guide is one of two books in a small library. A home page links to it and to the [PyTorch Optimization](../pytorch-optimization/) book, and the logo at the top of every page returns there. When GitHub Pages is enabled for the repository, the library is published at [nishant-neo.github.io/knowledge-gram](https://nishant-neo.github.io/knowledge-gram/).
 
-**Locally:** the guide is a self-contained MkDocs Material site configured by `mkdocs-interviews.yml` at the repository root:
+**Locally, both books:** from the repository root, install the documentation tools once, then build and serve the library:
 
 ```bash
 python3 -m venv .venv-docs
 source .venv-docs/bin/activate
 python -m pip install -r requirements-docs.txt
+scripts/build_library.sh --serve
+```
+
+Open `http://127.0.0.1:8000/knowledge-gram/` and choose a book.
+
+**Locally, this guide only, with live reload while editing:**
+
+```bash
 python -m mkdocs serve -f mkdocs-interviews.yml --dev-addr 127.0.0.1:8001
 ```
+
+Open `http://127.0.0.1:8001/knowledge-gram/interviews/`. In this mode the logo's link to the library home page has nothing to open.
 
 It also opens directly as an Obsidian vault: choose **Open folder as vault** and select this `interviews_guide` folder. Use Reading view for equations, tables and collapsible answers.
 

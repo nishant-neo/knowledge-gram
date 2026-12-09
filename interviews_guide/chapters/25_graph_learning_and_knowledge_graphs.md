@@ -339,7 +339,7 @@ Eighteen questions, from mechanics an interviewer can check in five minutes to s
 ### Foundations
 
 #### Q25.1 — What DeepWalk and node2vec actually learn
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Explain how DeepWalk and node2vec produce node embeddings, what the $p$ and $q$ parameters do, and what matrix these methods are implicitly factorising. Would you use them for item-to-item recommendations today?
 
@@ -377,7 +377,7 @@ Would I use them? As a baseline and as features, yes: on an item co-engagement g
 - Cannot relate walk co-occurrence to any matrix or to word2vec.
 
 #### Q25.2 — Derive the GCN propagation rule
-`Level: Senior` · `Type: Math` · `Time: ~12 min`
+`Level: Foundations` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Starting from spectral graph convolution, derive the Kipf and Welling GCN layer. Explain the renormalisation trick and what the normalisation $\tilde D^{-1/2} \tilde A \tilde D^{-1/2}$ does to high-degree nodes.
 
@@ -419,7 +419,7 @@ Per node, edge $(i, j)$ carries weight $1/\sqrt{\tilde d_i \tilde d_j}$. A hub n
 - Claims GCN layers learn per-edge weights.
 
 #### Q25.3 — Heuristics for People You May Know
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Before any learning, how would you score candidate connections for People You May Know? Define common neighbours, Jaccard and Adamic-Adar, tell me which you would pick and why, and estimate the cost of computing friends-of-friends for 500 million users.
 
@@ -455,7 +455,7 @@ In production these scores become features (CN, AA, mutual groups, mutual contac
 - Ignores privacy and blocking entirely.
 
 #### Q25.4 — Transductive versus inductive, and why GraphSAGE mattered
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** What does it mean for a graph embedding method to be inductive, why is GCN as originally formulated considered transductive, and why does this property matter so much for a product catalogue where 5% of items are new every day?
 
@@ -645,7 +645,7 @@ def build_item_graph(user_ids, item_ids, n_users, n_items,
 ### Depth
 
 #### Q25.7 — Real-time recommendations with random walks
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** Design a Pixie-style recommender: given a user's last 20 engaged items, return 500 related items in under 60 ms p99 from a bipartite item-collection graph with 3 billion items and 20 billion edges. Explain how walks produce scores, how you combine multiple query items, how you hit the latency budget, and how new engagement shows up.
 
@@ -685,7 +685,7 @@ def build_item_graph(user_ids, item_ids, n_users, n_items,
 - No mechanism for freshness or for cold items.
 
 #### Q25.8 — Why LightGCN beats NGCF
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** LightGCN removed feature transformations and nonlinearities from NGCF and got better recall. Explain why, write down the model, and tell me whether you would expect it to beat a well-tuned matrix factorisation in production.
 
@@ -721,7 +721,7 @@ def build_item_graph(user_ids, item_ids, n_users, n_items,
 - Cannot write the normalisation or the loss.
 
 #### Q25.9 — Over-smoothing versus over-squashing
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** A colleague increased a GraphSAGE model from 2 to 6 layers to "capture longer-range signal" and recall dropped. Explain over-smoothing and over-squashing mathematically, how to tell which one bit you, and what you would do instead.
 
@@ -757,7 +757,7 @@ def build_item_graph(user_ids, item_ids, n_users, n_items,
 - Answers "add more data" or "add dropout" without a mechanism.
 
 #### Q25.10 — Sizing GNN training and inference
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** We want a 2-layer GraphSAGE on an item graph with 2 billion nodes, average degree 50, 256-dimensional fp16 features. Estimate the cost of a training step with fan-outs (25, 10) and batch size 1,024, tell me where the bottleneck is, and design inference for all nodes nightly.
 
@@ -793,7 +793,7 @@ def build_item_graph(user_ids, item_ids, n_users, n_items,
 - Proposes per-node online inference for 2 billion nodes.
 
 #### Q25.11 — Relation patterns in KG embeddings
-`Level: Staff` · `Type: Math` · `Time: ~10 min`
+`Level: Senior` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Prove that TransE cannot model a symmetric relation like "married_to" without collapsing entities, show how RotatE handles symmetry, inversion and composition, and tell me how you would evaluate a KG embedding model without fooling yourself.
 
@@ -827,7 +827,7 @@ def build_item_graph(user_ids, item_ids, n_users, n_items,
 - Believes KG completion accuracy directly predicts recommendation lift.
 
 #### Q25.12 — Implement LightGCN propagation
-`Level: Staff` · `Type: Coding` · `Time: ~15 min`
+`Level: Senior` · `Type: Coding` · `Time: ~15 min`
 
 **Ask:** In PyTorch, implement the LightGCN forward pass for a bipartite graph given as a list of (user, item) interaction pairs, plus the BPR loss for a batch of (user, positive, negative) triples. Use sparse operations and make it correct for users or items with zero degree.
 
@@ -907,7 +907,7 @@ Notes worth saying aloud: zero-degree nodes get `inf` from `pow(-0.5)`, which mu
 - Applies a nonlinearity or weight matrix per layer.
 
 #### Q25.13 — The link-prediction model that was too good
-`Level: Staff` · `Type: Debugging` · `Time: ~12 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~12 min`
 
 **Ask:** A team reports a GNN for follow recommendations with offline AUC 0.98 and Recall@50 three times the production model. The A/B test is flat. Walk me through how you would find out what happened.
 

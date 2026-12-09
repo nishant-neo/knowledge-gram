@@ -210,7 +210,7 @@ The questions progress from mechanics to cross-stage reasoning to organisational
 ### Foundations
 
 #### Q04.1 — Why a multi-stage funnel
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Why do large-scale search and recommendation systems use a multi-stage funnel rather than one model, and what is each stage optimising for?
 
@@ -244,7 +244,7 @@ Losses compound: end-to-end recall is approximately the product of stage-conditi
 - No numbers at all.
 
 #### Q04.2 — Fan-out tail latency
-`Level: Senior` · `Type: Math` · `Time: ~8 min`
+`Level: Foundations` · `Type: Math` · `Time: ~8 min`
 
 **Ask:** A retrieval service scatters each query to 200 shards and waits for all of them. Each shard has p99 latency of 20 ms. What is the approximate p99 of the request, and what would you do about it?
 
@@ -282,7 +282,7 @@ What to do, in order:
 - Only solution is "add more machines".
 
 #### Q04.3 — Reciprocal Rank Fusion
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** You have a BM25 retriever and a dense retriever. Explain Reciprocal Rank Fusion, why it works without calibration, and when you would prefer something else.
 
@@ -320,7 +320,7 @@ Missing documents: treat as rank infinity (contribution zero) or as rank list-le
 - Believes RRF is always optimal.
 
 #### Q04.4 — Per-shard depth
-`Level: Staff` · `Type: Math` · `Time: ~8 min`
+`Level: Foundations` · `Type: Math` · `Time: ~8 min`
 
 **Ask:** You need the global top 1,000 from a corpus randomly split across 50 shards. How many results should each shard return, and why not 1,000?
 
@@ -452,7 +452,7 @@ See [ANN search and vector indexing](./07_ann_search_and_vector_indexing.md) for
 ### Depth
 
 #### Q04.7 — Measuring retrieval recall correctly
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Your team reports that a new two-tower retriever improves recall@500 on held-out clicks by 6%, but the A/B test is flat. Explain how that can happen, and design the offline metric you would trust instead.
 
@@ -492,7 +492,7 @@ Validate the metric: it should correlate across past launches with A/B outcomes.
 - Does not mention other sources.
 
 #### Q04.8 — Hybrid retrieval design for product search
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** Design the retrieval layer for an e-commerce search engine with 200M products. Queries include brand names, part numbers, long natural-language descriptions and misspellings. How do you combine sources, and how do you decide candidate quotas?
 
@@ -536,7 +536,7 @@ Freshness: price and stock change in seconds; keep them out of the index as filt
 - Applies hard filters after top-$K$ retrieval without discussing starvation.
 
 #### Q04.9 — Pre-ranker design and distillation
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Your ranker can afford 400 candidates, but retrieval returns 8,000. Design the pre-ranking stage: architecture, training data, objective and evaluation.
 
@@ -574,7 +574,7 @@ Production caveat: the pre-ranker must be retrained whenever the ranker changes 
 - Ignores feature-fetch cost.
 
 #### Q04.10 — Real-time indexing for fresh content
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Newly uploaded videos must be retrievable by the embedding retriever within 60 seconds. The base ANN index over 2 billion items is rebuilt daily. Design the freshness path.
 
@@ -613,7 +613,7 @@ Details:
 - Forgets the query tower must match.
 
 #### Q04.11 — Selection bias across stages
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** Explain how training data for the ranker and the retriever is shaped by the funnel itself, what failure modes this causes, and what you would change in logging and training.
 
@@ -654,7 +654,7 @@ Changes:
 - Thinks the problem is solved by "more data".
 
 #### Q04.12 — Caching personalised retrieval
-`Level: Staff` · `Type: Design` · `Time: ~10 min`
+`Level: Senior` · `Type: Design` · `Time: ~10 min`
 
 **Ask:** Retrieval for a personalised home feed is 40% of your serving cost. Someone proposes caching each user's retrieval candidates for 30 minutes. Evaluate the proposal.
 

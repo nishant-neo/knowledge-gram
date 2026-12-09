@@ -299,7 +299,7 @@ The bank moves from encoders and losses to generative mechanics, then to catalog
 ### Foundations
 
 #### Q28.1 — CNN versus ViT and the cost of patches
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Explain how a Vision Transformer turns an image into tokens. For ViT-L/14, how many tokens do you get at 224 and at 448 pixels, and roughly how does inference cost change? When would you still choose a CNN?
 
@@ -333,7 +333,7 @@ CNNs bake in locality and translation equivariance, so they learn faster from le
 - Cannot relate patches to convolution.
 
 #### Q28.2 — Implement the CLIP loss and zero-shot classification
-`Level: Senior` · `Type: Coding` · `Time: ~12 min`
+`Level: Foundations` · `Type: Coding` · `Time: ~12 min`
 
 **Ask:** Write the CLIP training loss in PyTorch for a single device, then show how you would use the trained model for zero-shot classification. What changes in multi-GPU training?
 
@@ -399,7 +399,7 @@ Multi-GPU: each device all-gathers image and text embeddings from all devices to
 - Forgets normalisation, so the temperature is meaningless.
 
 #### Q28.3 — Sigmoid versus softmax for image-text pretraining
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** SigLIP replaces CLIP's softmax with a sigmoid loss. Write the loss, explain why it scales better, and tell me when you would not expect it to help.
 
@@ -439,7 +439,7 @@ $$
 - Cannot explain where the all-gather requirement comes from.
 
 #### Q28.4 — Derive the ELBO
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Foundations` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Derive the evidence lower bound for a VAE, explain each term, and tell me why VAE samples are blurry and why we still use VAEs everywhere in image generation.
 
@@ -569,7 +569,7 @@ The fix is structural, not a patch. Ship preprocessing as versioned code inside 
 ### Depth
 
 #### Q28.7 — DDPM objective as denoising score matching
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Describe the forward and reverse diffusion processes, derive the closed-form marginal $q(x_t \mid x_0)$, and show why training a network to predict the added noise is equivalent to learning the score. Then write the training step.
 
@@ -631,7 +631,7 @@ def ddpm_train_step(model, x0, alphas_bar, optimizer, cond=None, p_uncond=0.1):
 - Claims diffusion training requires simulating the whole chain.
 
 #### Q28.8 — Classifier-free guidance and latent diffusion in production
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Derive classifier-free guidance, explain what the guidance scale does to outputs, and explain why nearly every production text-to-image model is a latent diffusion model. What are the serving costs?
 
@@ -665,7 +665,7 @@ Serving: cost per image is roughly steps x 2 (for CFG) x denoiser forward, plus 
 - Proposes per-request generation for every ad impression without cost math.
 
 #### Q28.9 — Fusion choices for a vision-language model
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Compare late fusion, cross-attention fusion and early fusion. Then compare BLIP-2's Q-Former with LLaVA's projection approach. For a catalogue attribute-extraction model that must read small text on packaging, which would you pick?
 
@@ -699,7 +699,7 @@ For packaging text, I would choose projection-style with high-resolution tiling 
 - No sense of tokens-per-image cost.
 
 #### Q28.10 — The modality gap in a mixed index
-`Level: Staff` · `Type: Debugging` · `Time: ~10 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~10 min`
 
 **Ask:** Your team built a single ANN index containing both product images and help-centre articles, all embedded with the same CLIP model. Text queries return almost only articles, even for "red sneakers". What is happening and how do you fix it?
 
@@ -737,7 +737,7 @@ Evaluate with recall on labelled queries per modality and a merged-list nDCG; wa
 - Proposes one global cosine threshold across modalities.
 
 #### Q28.11 — What FID, CLIPScore and human evaluation actually measure
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Your generative creative team reports that their new model improved FID from 12 to 9 and CLIPScore from 0.31 to 0.33. Should we ship it to advertisers? What would you want instead or in addition?
 
@@ -776,7 +776,7 @@ Ship decision: FID and CLIPScore improvements are necessary-ish signals of model
 - No mention of product fidelity for ads.
 
 #### Q28.12 — Autoregressive image tokens versus diffusion
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Some teams generate images autoregressively over discrete tokens; others use diffusion. Explain how image tokenisation works and argue which you would bet on for a product that must both understand and generate images inside one assistant.
 

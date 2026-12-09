@@ -324,7 +324,7 @@ The bank moves from definitions and derivations (Foundations, Depth) to producti
 ### Foundations
 
 #### Q10.1 — NDCG, MRR and MAP
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Define NDCG@k, MRR and MAP. Compute NDCG@4 for the ranked labels 3, 2, 0, 1. Then tell me which metric you would use for (a) web search, (b) navigational queries, (c) a candidate retrieval stage.
 
@@ -358,7 +358,7 @@ Queries with no relevant items: IDCG is zero, so NDCG is undefined; choose a con
 - Using MRR for graded multi-answer tasks without comment.
 
 #### Q10.2 — Pointwise vs pairwise vs listwise
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Compare pointwise, pairwise and listwise approaches. Give a concrete situation where each is the right choice.
 
@@ -391,7 +391,7 @@ In practice, combine: listwise for ordering plus a pointwise term for calibratio
 - "Listwise is always better."
 
 #### Q10.3 — Derive RankNet
-`Level: Senior` · `Type: Math` · `Time: ~12 min`
+`Level: Foundations` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Derive the RankNet loss and its gradient with respect to the scores. Then show how the per-pair gradients factorise into a per-item quantity.
 
@@ -524,7 +524,7 @@ Back-of-envelope throughput: a GBDT with 500 features on $2 \times 10^8$ rows hi
 ### Depth
 
 #### Q10.6 — LambdaRank and LambdaMART
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Derive the LambdaRank gradient from RankNet, including the expression for $|\Delta\text{NDCG}_{ij}|$. Explain why it optimises NDCG despite NDCG being non-differentiable, and how LambdaMART turns the lambdas into tree leaf values.
 
@@ -562,7 +562,7 @@ LambdaMART: at boosting iteration $m$, compute $\lambda_i$ and second derivative
 - Claims LambdaRank defines an explicit, smooth loss that equals NDCG.
 
 #### Q10.7 — Softmax CE, ListMLE, ApproxNDCG
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Compare softmax cross-entropy, ListMLE and ApproxNDCG as listwise losses for a neural ranker. Which would you start with and why?
 
@@ -595,7 +595,7 @@ Start with softmax CE: robust, cheap, strong, and well understood. Try LambdaLos
 - Not knowing that softmax CE is listwise.
 
 #### Q10.8 — IPS for position bias
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Under the position-based click model, derive the IPS-corrected training objective, prove it is unbiased, state its assumptions, and describe two ways to estimate the propensities.
 
@@ -638,7 +638,7 @@ Note: with a deterministic, unchanging logging policy, no estimator can separate
 - No awareness of identifiability or positivity.
 
 #### Q10.9 — PAL versus shallow tower
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Compare PAL-style multiplicative factorisation and the additive shallow-tower approach for removing position bias inside a neural ranker. How do you serve each, and how can each fail silently?
 
@@ -674,7 +674,7 @@ Silent failures:
 - Includes position as a normal feature and serves with the actual (unknown) position.
 
 #### Q10.10 — Implement LambdaRank and ApproxNDCG losses
-`Level: Staff` · `Type: Coding` · `Time: ~20 min`
+`Level: Senior` · `Type: Coding` · `Time: ~20 min`
 
 **Ask:** In PyTorch, implement a vectorised LambdaRank-style loss for a batch of lists with padding masks, whose gradient with respect to scores equals the LambdaRank lambdas. Then implement ApproxNDCG.
 

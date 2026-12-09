@@ -287,7 +287,7 @@ Eighteen questions, from the mechanics of noisy labels to the strategy of owning
 ### Foundations
 
 #### Q32.1 — Data versus models
-`Level: Senior` · `Type: Strategy` · `Time: ~10 min`
+`Level: Foundations` · `Type: Strategy` · `Time: ~10 min`
 
 **Ask:** Your team has one quarter. Half the team wants to try a new ranking architecture; half wants to invest in the training data. How do you decide, and what evidence would you gather in the first two weeks?
 
@@ -323,7 +323,7 @@ I would not decide on priors; both sides can produce cheap evidence in two weeks
 - No experiment, only slogans.
 
 #### Q32.2 — Label sources and their biases
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** You are training a search ranker. Compare clicks, purchases, explicit ratings, human relevance judgments and LLM judgments as label sources. For each, name the dominant bias and one mitigation.
 
@@ -359,7 +359,7 @@ The principled position: no source is ground truth. Use behavioural signals for 
 - Believes human labels are unbiased.
 
 #### Q32.3 — Agreement and the kappa paradox
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Two annotators label 100 query-document pairs as relevant or not. Case A: both say relevant on 40, both say not on 40, and they disagree on 20, split evenly. Case B: both say relevant on 85, both not on 5, and they disagree on 10, split evenly. Compute raw agreement and Cohen's kappa for each, and explain what you would conclude.
 
@@ -394,7 +394,7 @@ Conclusions: report per-class agreement alongside kappa; for graded scales use K
 - Reports only raw agreement.
 
 #### Q32.4 — MinHash and LSH for near-duplicate detection
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** You need to deduplicate 2 billion web documents before training. Explain MinHash and LSH banding, derive the candidate probability, and pick bands and rows for a Jaccard threshold around 0.8.
 
@@ -538,7 +538,7 @@ The quick diagnostic: re-run the comparison on a group-and-time split. If the 6 
 ### Depth
 
 #### Q32.7 — Noise transition matrices and loss correction
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Labels in a three-class intent classifier are noisy with a known class-conditional transition matrix $T$. Derive forward and backward loss correction, prove that backward correction is unbiased, and tell me which you would use and how you would get $T$.
 
@@ -582,7 +582,7 @@ So the corrected noisy risk equals the clean risk in expectation, for any loss. 
 - Claims backward correction is always preferable because it is unbiased.
 
 #### Q32.8 — Robust losses and co-teaching
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** Why is cross-entropy sensitive to label noise and MAE robust? If MAE is robust, why does nobody train with it? Then explain co-teaching and when it would hurt you in a recommendation or search context.
 
@@ -620,7 +620,7 @@ So the corrected noisy risk equals the clean risk in expectation, for any loss. 
 - Treats sample selection as free of side effects.
 
 #### Q32.9 — Implement confident learning
-`Level: Staff` · `Type: Coding` · `Time: ~15 min`
+`Level: Senior` · `Type: Coding` · `Time: ~15 min`
 
 **Ask:** Given noisy labels and out-of-sample predicted probabilities for $n$ examples over $K$ classes, write code to compute the confident joint, estimate the noise joint distribution, and return the indices most likely to be mislabelled.
 
@@ -698,7 +698,7 @@ Notes. The probabilities must be out-of-sample (K-fold cross-validated); in-samp
 - Deletes all flagged examples without review, including from the test set.
 
 #### Q32.10 — Annotator quality with Dawid-Skene
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** You have three labels per item from a crowd pool of 200 annotators with very different reliability, plus 2% gold items. Majority vote is your current aggregation. Derive the Dawid-Skene model, sketch EM, and tell me when it beats majority vote and when it fails.
 
@@ -755,7 +755,7 @@ def dawid_skene(counts: np.ndarray, n_iter: int = 50, eps: float = 1e-6):
 - No plan for degenerate EM solutions.
 
 #### Q32.11 — Weak supervision with labelling functions
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** You need a classifier that detects "query intends a local business" across 40 markets, and you have no labels. Design a weak-supervision approach. How does the label model estimate labelling-function accuracies without ground truth, and what goes wrong?
 
@@ -793,7 +793,7 @@ def dawid_skene(counts: np.ndarray, n_iter: int = 50, eps: float = 1e-6):
 - No ground-truth evaluation set.
 
 #### Q32.12 — Active learning and its traps
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** You have budget for 20,000 human labels per month to improve a harmful-content classifier for a recommendation feed with 0.3% prevalence. Design the sampling strategy. Then: your active learning looks great offline but the launch disappoints. What happened?
 

@@ -209,7 +209,7 @@ The bank starts with mechanisms every strong ML engineer should derive, then mov
 ### Foundations
 
 #### Q03.1 — Derive He initialisation
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** "Derive the variance of weights that keeps activation variance constant through a deep ReLU MLP. Then tell me how you'd initialise the output bias of a CTR model and why."
 
@@ -252,7 +252,7 @@ Output bias for CTR: set $b = \log(\bar p/(1-\bar p))$, e.g., $\log(0.02/0.98) \
 - Thinks bias init is cosmetic
 
 #### Q03.2 — Vanishing gradients and why residuals work
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** "Why do deep plain networks train poorly even with good initialisation, and what exactly do residual connections change, mathematically?"
 
@@ -285,7 +285,7 @@ Two useful intuitions: (1) a residual network behaves like an ensemble of many s
 - Cannot write the residual Jacobian
 
 #### Q03.3 — BatchNorm, LayerNorm and RMSNorm
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** "Compare BatchNorm, LayerNorm and RMSNorm. Why do transformers use LayerNorm or RMSNorm, and where would you still use BatchNorm in a ranking model?"
 
@@ -325,7 +325,7 @@ BN in ranking models: CTR training uses very large batches of roughly i.i.d. exa
 - Proposes BN inside an autoregressive decoder
 
 #### Q03.4 — Dropout, regularisation and one-epoch overfitting
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** "Explain inverted dropout and why we scale. Then: our CTR model's validation loss improves through epoch one and jumps at the start of epoch two. Dropout and weight decay don't help. What's happening?"
 
@@ -495,7 +495,7 @@ Subtracting the max is exact because $\log \sum_j e^{z_j} = m + \log \sum_j e^{z
 ### Depth
 
 #### Q03.7 — Attention from scratch
-`Level: Staff` · `Type: Coding` · `Time: ~15 min`
+`Level: Senior` · `Type: Coding` · `Time: ~15 min`
 
 **Ask:** "Implement multi-head scaled dot-product attention with a padding mask in PyTorch. Explain the $\sqrt{d_k}$ factor and the time and memory complexity, and say how this changes for target attention over a user's behaviour sequence in a ranker."
 
@@ -565,7 +565,7 @@ if __name__ == "__main__":
 - Claims FlashAttention reduces FLOPs to linear
 
 #### Q03.8 — Embedding tables at scale
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** "We have 5 billion user IDs, 1 billion item IDs and hundreds of categorical features. Design the embedding layer: sizing, hashing, gradients and optimizer, and the failure modes you'd monitor."
 
@@ -607,7 +607,7 @@ if __name__ == "__main__":
 - Uses dense gradients for embedding tables
 
 #### Q03.9 — Mixed precision failure modes
-`Level: Staff` · `Type: Debugging` · `Time: ~12 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~12 min`
 
 **Ask:** "We moved our ranker from fp32 to bf16 training. Throughput doubled, overall log-loss is the same, but metrics on long-tail items regressed and embedding updates look 'stuck'. Explain, and contrast with what would have gone wrong in fp16."
 
@@ -648,7 +648,7 @@ Rules regardless of format: accumulate matmuls in fp32; keep optimiser state in 
 - Uses loss scaling as the fix for bf16 precision
 
 #### Q03.10 — Mixture of experts: sparse and multi-task
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** "Explain how a sparse MoE layer works and why it needs load balancing. Then contrast it with MMoE as used in multi-task recommendation. When would you use each?"
 
@@ -689,7 +689,7 @@ Serving caveats for sparse MoE: memory holds all experts; latency variance from 
 - No awareness of load balancing
 
 #### Q03.11 — Finding the source of NaNs
-`Level: Staff` · `Type: Debugging` · `Time: ~12 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~12 min`
 
 **Ask:** "Training produces NaN loss after about 40,000 steps, reproducibly from the same checkpoint. Walk me through exactly how you'd find the cause, and list the usual culprits in ranking and retrieval models."
 
@@ -736,7 +736,7 @@ Fix the root cause, then add guards: input validation in the data loader, safe o
 - Adds `nan_to_num` on the loss and moves on
 
 #### Q03.12 — Overparameterisation and generalisation in recommenders
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** "Explain double descent. Then reconcile it with the experience that making our ranking model's MLP four times wider did nothing, and doubling embedding dimension made it worse."
 

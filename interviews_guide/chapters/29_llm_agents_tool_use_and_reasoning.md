@@ -263,7 +263,7 @@ Eighteen questions, from mechanics to organisational strategy. Interviewers shou
 ### Foundations
 
 #### Q29.1 — Agent or workflow
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Define an LLM agent precisely. Then tell me when you would refuse to build one and build a fixed workflow instead.
 
@@ -303,7 +303,7 @@ The practical design is hybrid: deterministic scaffolding (authentication, permi
 - Cannot name a concrete cost of autonomy.
 
 #### Q29.2 — ReAct and its variants
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Explain ReAct. Why does interleaving reasoning with actions beat both pure chain-of-thought and pure acting? Compare it with plan-and-execute and with reflection.
 
@@ -341,7 +341,7 @@ Practical note: native function-calling APIs replaced the text "Action:" protoco
 - Cannot say why reasoning tokens help.
 
 #### Q29.3 — Function calling and constrained decoding
-`Level: Senior` · `Type: Concept` · `Time: ~12 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** How does an LLM produce a valid JSON tool call? Explain constrained decoding mechanically, and tell me what it does not guarantee.
 
@@ -380,7 +380,7 @@ Practical design: put a free-text reasoning field before decision fields (genera
 - Thinks constraints are applied by post-hoc regex and retry only.
 
 #### Q29.4 — Reliability arithmetic
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Each step of your agent succeeds 95% of the time. The typical task takes 20 steps. What is task success, what per-step reliability do you need for 90%, and what are your levers?
 
@@ -580,7 +580,7 @@ What is missing and you would add next: per-tool timeouts, parallel execution of
 ### Depth
 
 #### Q29.7 — Designing tools for a search backend
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** We are exposing our product search and recommendation stack to an LLM agent. Design the tool surface: which tools, what granularity, what goes in descriptions, outputs and errors. How do you know it is good?
 
@@ -628,7 +628,7 @@ Evaluating the tool surface: a test set of tasks with reference states; measure 
 - Returns full documents and relies on the model to filter.
 
 #### Q29.8 — Context and memory management
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** A long-running agent degrades after about 25 steps even though it is well under the context limit. What is happening and how do you design its memory?
 
@@ -667,7 +667,7 @@ Measure: success versus step count curve before and after; constraint-violation 
 - Long-term memory with no deletion or provenance.
 
 #### Q29.9 — Self-consistency versus best-of-N with a verifier
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** You can afford 16 samples per query. Compare majority voting with best-of-16 under a learned reward model and under an exact verifier. Derive what you can, and tell me where each breaks.
 
@@ -706,7 +706,7 @@ Let $p$ be per-sample accuracy on a question.
 - Cannot write pass@N.
 
 #### Q29.10 — Process reward models and RL with verifiable rewards
-`Level: Staff` · `Type: Concept` · `Time: ~15 min`
+`Level: Senior` · `Type: Concept` · `Time: ~15 min`
 
 **Ask:** Explain ORMs versus PRMs, how PRM labels are obtained, and how RL with verifiable rewards produced long chain-of-thought reasoning models. What are the open problems?
 
@@ -743,7 +743,7 @@ Open problems: (1) domains without verifiers (writing, open-ended research, reco
 - Believes the long CoT was primarily learned by imitation of human traces.
 
 #### Q29.11 — Compute-optimal test-time scaling and overthinking
-`Level: Staff` · `Type: Strategy` · `Time: ~12 min`
+`Level: Senior` · `Type: Strategy` · `Time: ~12 min`
 
 **Ask:** You serve a reasoning model to millions of queries. Some are trivial, some hard. How do you allocate test-time compute, and how do you detect and fix overthinking?
 
@@ -783,7 +783,7 @@ Fixes: routing (most of the win), length-aware rewards in RL (penalise length be
 - Reports accuracy without token cost.
 
 #### Q29.12 — Deep research agent and stopping criteria
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** Design an agentic search system that answers multi-hop research questions with citations over our document corpus and the web. Focus on decomposition, iteration, citation and when to stop.
 
@@ -823,7 +823,7 @@ Evaluation: question sets with gold answers and gold supporting documents; metri
 - Citations attached after writing without verification.
 
 #### Q29.13 — Evaluating agents
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** How do you evaluate an agent before launch and catch regressions after? Include what benchmarks like SWE-bench, WebArena and tau-bench get right, and the pitfalls of LLM-as-judge.
 

@@ -1,6 +1,6 @@
 site_name: PyTorch Optimization
 site_description: PyTorch performance, Triton kernels, and an end-to-end LLM pretraining path.
-site_url: https://nishant-neo.github.io/knowledge-gram/
+site_url: https://nishant-neo.github.io/knowledge-gram/pytorch-optimization/
 repo_url: https://github.com/nishant-neo/knowledge-gram
 edit_uri: edit/main/pytorch_optimization_book/
 docs_dir: pytorch_optimization_book
@@ -26,6 +26,10 @@ theme:
       toggle:
         icon: material/brightness-4
         name: Switch to light mode
+
+extra:
+  # The header logo links to the library home page one level above each book.
+  homepage: ../
 
 plugins:
   - search

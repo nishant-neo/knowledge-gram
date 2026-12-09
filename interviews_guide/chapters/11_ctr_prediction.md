@@ -229,7 +229,7 @@ Questions escalate from mechanism to system to strategy; interviewers should pic
 ### Foundations
 
 #### Q11.1 — Why log-loss, NE and calibration rather than AUC
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Your team reports offline AUC for every CTR model. Explain why that is insufficient for an ads ranker, what you would report instead, and why.
 
@@ -264,7 +264,7 @@ What I report: (1) NE, i.e. log-loss divided by the entropy of the base CTR, bec
 - Believes calibration can be ignored because "sorting is all that matters" in an auction.
 
 #### Q11.2 — Derive the factorization machine linear-time trick
-`Level: Senior` · `Type: Math | Coding` · `Time: ~15 min`
+`Level: Foundations` · `Type: Math | Coding` · `Time: ~15 min`
 
 **Ask:** Write the second-order factorization machine model, explain why it generalises to unseen feature pairs, derive an $O(kn)$ formula for the pairwise term, and implement it in PyTorch for a batch of field embeddings.
 
@@ -343,7 +343,7 @@ Numerically, square-of-sum minus sum-of-squares can lose precision in fp16 when 
 - Claims complexity is linear in vocabulary size.
 
 #### Q11.3 — The hashing trick and collisions
-`Level: Senior` · `Type: Concept | Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept | Math` · `Time: ~10 min`
 
 **Ask:** You hash 2 billion distinct ad and user IDs into a table of 200 million rows. Estimate the collision rate, explain who is hurt by collisions, and describe three ways to reduce the damage.
 
@@ -384,7 +384,7 @@ I would validate with NE sliced by ID frequency decile and by item age, comparin
 - No mention of cold-start or tail impact.
 
 #### Q11.4 — Negative downsampling and recalibration
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** We keep 5% of negatives and all positives. Derive the formula that maps the model's prediction back to the true CTR. Then tell me when that formula is wrong.
 
@@ -536,7 +536,7 @@ The thing nobody tells you is that a label change is a model launch. Changing th
 ### Depth
 
 #### Q11.7 — DCN-v2 cross layers versus DeepFM and AutoInt
-`Level: Staff` · `Type: Math | Concept` · `Time: ~15 min`
+`Level: Senior` · `Type: Math | Concept` · `Time: ~15 min`
 
 **Ask:** Write the DCN-v2 cross layer. What polynomial does a stack of $L$ layers represent? Compare its inductive bias and cost to DCN-v1, DeepFM and AutoInt, and tell me which you would ship as a default and why.
 
@@ -632,7 +632,7 @@ Serving: DIN costs $O(C\cdot L\cdot d)$ per request; with $C=500$, $L=200$ it is
 - No awareness of per-candidate serving cost.
 
 #### Q11.9 — Lifelong behaviour sequences: SIM, ETA, TWIN
-`Level: Staff` · `Type: Design` · `Time: ~20 min`
+`Level: Senior` · `Type: Design` · `Time: ~20 min`
 
 **Ask:** Users have up to 50,000 historical behaviours. You rank 1,000 candidates per request at 200k QPS. Design the user-sequence part of the CTR model and justify the two-stage choice and its failure modes.
 
@@ -674,7 +674,7 @@ Failure modes: GSU-ESU inconsistency (GSU retrieves events the ESU would down-we
 - Ignores where the history is stored and how it is fetched.
 
 #### Q11.10 — Calibration: Platt, isotonic, field-aware
-`Level: Staff` · `Type: Concept | Debugging` · `Time: ~15 min`
+`Level: Senior` · `Type: Concept | Debugging` · `Time: ~15 min`
 
 **Ask:** After a launch, the ads CTR model is globally calibrated (predicted over observed clicks equals 1.00) but small advertisers report overspend and the marketplace team sees pCTR 25% too high on a new placement. Explain how this happens and how you would fix it.
 
@@ -716,7 +716,7 @@ Long term: the main model should learn placement effects (shallow tower or posit
 - Proposes retraining the main model as the only fix.
 
 #### Q11.11 — Offline gain, no online gain
-`Level: Staff` · `Type: Debugging` · `Time: ~15 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~15 min`
 
 **Ask:** A new CTR model improves offline AUC by 0.8% and NE by 0.6% on next-day data, but the A/B test shows flat CTR and slightly lower revenue. Walk me through your investigation.
 
@@ -755,7 +755,7 @@ Typical outcome in my experience: either a leakage feature or a cross-user effec
 - Never mentions leakage or skew.
 
 #### Q11.12 — Position as a feature
-`Level: Staff` · `Type: Concept | Design` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept | Design` · `Time: ~10 min`
 
 **Ask:** Explain three ways to handle position bias in a CTR model trained on logged impressions, what value you feed at serving time, and how each can go wrong.
 

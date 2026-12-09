@@ -238,7 +238,7 @@ The questions escalate from metric mechanics to organisational metric strategy. 
 ### Foundations
 
 #### Q21.1 — Computing and interpreting NDCG
-`Level: Senior` · `Type: Math` · `Time: ~8 min`
+`Level: Foundations` · `Type: Math` · `Time: ~8 min`
 
 **Ask:** A query has judged items with grades A=3, B=2, C=0, D=1. Your model returns the order C, A, D, B. Compute NDCG@4 and tell me two ways this number could mislead you in production.
 
@@ -291,7 +291,7 @@ Ways it misleads:
 - Treats NDCG as comparable across query sets with different judgement depth
 
 #### Q21.2 — AUC, log loss and NE
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Your CTR model's AUC went up from 0.780 to 0.785, but log loss got worse. What could be happening, and which would you trust for an ads ranking system?
 
@@ -335,7 +335,7 @@ For a pure single-objective organic feed with no thresholding or blending, AUC o
 - Does not know about downsampling correction
 
 #### Q21.3 — Why GAUC
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Explain why many recommendation teams report GAUC rather than AUC. Construct a tiny example where global AUC improves but nothing changes for any user.
 
@@ -372,7 +372,7 @@ GAUC still ignores calibration and position, so it is a ranking diagnostic, not 
 - Thinks GAUC fixes position bias
 
 #### Q21.4 — Metrics per pipeline stage
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** You own a four-stage pipeline: retrieval, pre-rank, heavy rank, re-rank. What is the primary offline metric for each, and why does reporting NDCG@10 for the retriever mislead?
 
@@ -504,7 +504,7 @@ A useful sanity habit: run the same model twice with different seeds and measure
 ### Depth
 
 #### Q21.7 — Calibration in a multi-objective ranker
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Your feed ranks by $w_1 p_{click} + w_2 p_{like} + w_3 p_{share} - w_4 p_{hide}$. After a model update, $p_{share}$ is over-predicted by 30% on new users. What breaks, how do you detect it, and how do you fix it durably?
 
@@ -542,7 +542,7 @@ A useful sanity habit: run the same model twice with different seeds and measure
 - "Rankings are rank-invariant so calibration doesn't matter"
 
 #### Q21.8 — Off-policy evaluation with IPS and DR
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Derive why IPS is unbiased, explain why its variance explodes for a ranking policy, and describe how you would actually build a counterfactual evaluator for a feed ranker.
 
@@ -588,7 +588,7 @@ Limits: IPS evaluates the immediate reward of a policy on the logged context dis
 - Treats a deterministic production ranker's logs as usable for IPS without exploration
 
 #### Q21.9 — Position bias in offline evaluation
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Your offline NDCG computed on click labels says the new ranker is 4% better. How much of that could be position bias, and how would you measure and remove it?
 
@@ -634,7 +634,7 @@ Training-side: position as a feature during training set to a default at inferen
 - "Use human labels instead" without addressing cost and coverage
 
 #### Q21.10 — Sampled metrics
-`Level: Staff` · `Type: Math` · `Time: ~10 min`
+`Level: Senior` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** To save compute, your team evaluates recommenders by ranking each held-out positive against 100 random negatives and reporting HR@10. Is that fine?
 
@@ -671,7 +671,7 @@ What to do:
 - Defends sampled metrics as "standard in papers"
 
 #### Q21.11 — A suspiciously good model
-`Level: Staff` · `Type: Debugging` · `Time: ~12 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~12 min`
 
 **Ask:** A new CVR model shows offline AUC jumping from 0.74 to 0.86 after adding a batch of features. Online it is neutral. Walk me through finding the leak.
 

@@ -324,7 +324,7 @@ Eighteen questions, ordered from identification fundamentals to organisation-lev
 ### Foundations
 
 #### Q30.1 — Potential outcomes and SUTVA in a marketplace
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Define the average treatment effect in potential-outcomes notation. Then tell me which identifying assumption is most likely to fail if we randomise a 20% discount across buyers in a two-sided marketplace, and what you would do about it.
 
@@ -357,7 +357,7 @@ Remedies, in order of preference: randomise at a level where interference is mos
 - Cannot state the direction of the bias.
 
 #### Q30.2 — Confounders, colliders and mediators in recommendation
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Draw a causal graph for "does being recommended cause a user to click an item". Give me one confounder, one collider and one mediator from a real recommender, and say what goes wrong if you adjust for each.
 
@@ -392,7 +392,7 @@ A minimal graph: item popularity $P$ and user interest $U$ cause both recommenda
 - Confuses collider with confounder.
 
 #### Q30.3 — Backdoor adjustment by hand
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Editors manually boosted some items. Head items: boosted CTR 5.0% on 8,000 items, unboosted 4.5% on 2,000. Tail items: boosted 1.2% on 2,000, unboosted 1.0% on 8,000. What is the naive effect of boosting, what is the adjusted ATE and ATT, and what assumption makes the adjusted number causal?
 
@@ -431,7 +431,7 @@ Causal reading requires conditional ignorability: within a popularity tier, edit
 - Adjusts for post-treatment popularity.
 
 #### Q30.4 — Propensity scores, IPW and overlap
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Write the IPW estimator of the ATE and explain why it works. Your propensity model for "user received a retention offer" has AUC 0.97 and some propensities below 0.005. What do you do?
 
@@ -566,7 +566,7 @@ The same trap appears everywhere in search and ads: "we intervened on the advert
 ### Depth
 
 #### Q30.7 — Derive double robustness of AIPW
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Write the AIPW estimator for $\mathbb{E}[Y(1)]$. Prove it is consistent if either the outcome model or the propensity model is correct, and then tell me why "doubly robust" is a weaker selling point than people think.
 
@@ -617,7 +617,7 @@ Why the label is oversold: (1) in practice neither model is exactly correct, so 
 - Cannot write the correction term.
 
 #### Q30.8 — Double machine learning: why orthogonalise
-`Level: Staff` · `Type: Math | Coding` · `Time: ~15 min`
+`Level: Senior` · `Type: Math | Coding` · `Time: ~15 min`
 
 **Ask:** We want the effect of a continuous treatment (number of push notifications per week) on weekly sessions, controlling for 500 user features with gradient boosting. Explain why plugging a boosted-tree outcome model into a regression gives biased inference, derive the orthogonalised estimator, and sketch the code with cross-fitting.
 
@@ -688,7 +688,7 @@ Caveats: DML handles the statistics of high-dimensional adjustment, not identifi
 - Fits nuisances and evaluates residuals on the same data.
 
 #### Q30.9 — Meta-learners and causal forests
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** You have a randomised test of a free-shipping offer, 5% treated, 95% control, 4 million users, and want per-user effects. Compare S, T, X, R and DR learners and causal forests. Which would you use and how would you know it worked?
 
@@ -726,7 +726,7 @@ Validation: hold out 20% of the randomised data. Plot the Qini curve of each mod
 - Treats T-learner differences as reliable individual effects.
 
 #### Q30.10 — Uplift modelling for coupons
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** Marketing sends a 5-unit coupon to the top 10% of users ranked by a purchase-propensity model. Average order margin is 20 units. Explain why this may lose money, design an uplift-based alternative, and tell me how you would evaluate it before and after launch.
 
@@ -771,7 +771,7 @@ Production traps: coupon effects decay and users learn to wait for coupons (a lo
 - Computes profit using only incremental redemptions.
 
 #### Q30.11 — A/B test as an instrument
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** A ranking experiment promoting podcasts raised the share of users who listened to a podcast from 20% to 26%, and 90-day retention from 70.0% to 70.3%, with 1M users per arm. Leadership asks: "what is the retention value of getting a user to listen to podcasts?" Estimate it, give an interval, and tell me why the number might be wrong.
 
@@ -819,7 +819,7 @@ Present it as: "for users at the margin of listening, inducing a listen is assoc
 - Reports the IV number as the effect for all listeners.
 
 #### Q30.12 — Difference-in-differences with staggered rollout
-`Level: Staff` · `Type: Math | Debugging` · `Time: ~12 min`
+`Level: Senior` · `Type: Math | Debugging` · `Time: ~12 min`
 
 **Ask:** A new search ranker rolled out to 12 countries over 6 months for legal reasons, no holdout. The analyst ran a two-way fixed effects regression and got a negative effect on conversions, while each country's own before/after looks positive. What is going on and how would you redo the analysis?
 

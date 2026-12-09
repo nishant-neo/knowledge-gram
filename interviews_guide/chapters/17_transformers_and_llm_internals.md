@@ -278,7 +278,7 @@ Seventeen questions, escalating from mechanism to architecture strategy. Intervi
 ### Foundations
 
 #### Q17.1 — Why divide by the square root of d_k
-`Level: Senior` · `Type: Math` · `Time: ~8 min`
+`Level: Foundations` · `Type: Math` · `Time: ~8 min`
 
 **Ask:** In scaled dot-product attention we divide the logits by $\sqrt{d_k}$. Derive why, and tell me what goes wrong in a large trained model even with that scaling.
 
@@ -318,7 +318,7 @@ What goes wrong later: the argument says nothing about trained weights. In large
 - Cannot compute the variance of a dot product.
 
 #### Q17.2 — Pre-LN, post-LN and RMSNorm
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Every modern LLM uses pre-norm with RMSNorm. BERT used post-norm with LayerNorm. Explain what changed, why, and what pre-norm costs you.
 
@@ -353,7 +353,7 @@ RMSNorm removes mean subtraction and the bias: $x / \mathrm{RMS}(x) \odot g$. Zh
 - Says RMSNorm is "LayerNorm without a learnable scale."
 
 #### Q17.3 — Tokenisers and what they do to retrieval
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Compare BPE, unigram and byte-level BPE. Then tell me three concrete ways the tokeniser choice can hurt a product-search retrieval system.
 
@@ -391,7 +391,7 @@ Bonus effects: numbers ("128GB" versus "128 GB") tokenise differently, so attrib
 - Ignores that limits are in tokens.
 
 #### Q17.4 — FLOPs per token and a training budget
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Why is the forward pass about $2N$ FLOPs per token and training about $6N$? Estimate GPU-hours to train a 7B model on 2T tokens on H100s, and tell me when the $6N$ rule breaks.
 
@@ -550,7 +550,7 @@ The fix for an eval is to treat the judge as a stochastic instrument: fix the se
 ### Depth
 
 #### Q17.7 — Derive RoPE
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Derive rotary position embeddings from the requirement that the query-key inner product depend only on relative position. Then explain what the base frequency controls and why Llama 3 raised it to 500,000.
 
@@ -599,7 +599,7 @@ Base frequency: the slowest pair has wavelength about $2\pi b$. With $b = 10^4$ 
 - Applies rotation to values.
 
 #### Q17.8 — Extending context: PI, NTK, YaRN, ALiBi
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** We have a RoPE model trained at 8K and product wants 64K for long-document reranking. Walk me through the extension methods, what each one does to the frequency spectrum, and what you would actually ship.
 
@@ -641,7 +641,7 @@ Honest counterpoint: for reranking, chunking documents and aggregating chunk sco
 - Evaluates only perplexity.
 
 #### Q17.9 — KV cache math and MQA, GQA, MLA
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Derive the KV-cache bytes per token, compute it for a 70B GQA model, and tell me how many concurrent 8K-token sequences fit on an 8xH100 node in bf16. Then compare MQA, GQA and MLA.
 
@@ -689,7 +689,7 @@ Variants:
 - Divides total HBM by per-sequence cache without subtracting weights.
 
 #### Q17.10 — FlashAttention and online softmax
-`Level: Staff` · `Type: Coding` · `Time: ~15 min`
+`Level: Senior` · `Type: Coding` · `Time: ~15 min`
 
 **Ask:** FlashAttention does more FLOPs than standard attention yet runs several times faster. Explain why, derive the online softmax update, and write a blockwise attention function for a single head that is exact.
 
@@ -768,7 +768,7 @@ What it does not change: FLOPs remain $O(N^2 d)$. FlashAttention makes long cont
 - Rescales the accumulator but not the normaliser.
 
 #### Q17.11 — Mixture of Experts in practice
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** Explain top-k MoE routing, the load-balancing loss, capacity factor and expert parallelism. Then tell me whether you would use an MoE for a latency-critical query-understanding model.
 
@@ -812,7 +812,7 @@ For a latency-critical query-understanding model (say p99 under 20 ms, small bat
 - Cannot explain why balancing is needed.
 
 #### Q17.12 — Count the parameters
-`Level: Staff` · `Type: Math` · `Time: ~10 min`
+`Level: Senior` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Here is a config: $d = 8192$, 80 layers, 64 query heads, 8 KV heads, head dim 128, SwiGLU $d_{ff} = 28672$, vocabulary 128K, untied embeddings. Count the parameters and tell me where they live.
 

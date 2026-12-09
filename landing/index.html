@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Knowledge Gram: a library for ML engineers</title>
+  <meta name="description" content="Two books: PyTorch Optimization, and an interviews guide for Staff and Principal ML engineers in retrieval, ranking, recommendation and LLMs.">
+  <style>
+    :root {
+      --bg: #f7f7fb;
+      --card: #ffffff;
+      --fg: #1d1d27;
+      --muted: #5d5d70;
+      --line: rgba(20, 20, 40, 0.09);
+      --torch: #e2552b;
+      --torch-2: #f29a3d;
+      --guide: #5b4fd6;
+      --guide-2: #2f6fde;
+      --shadow: 0 1px 3px rgba(0, 0, 0, 0.05), 0 12px 32px rgba(30, 30, 60, 0.07);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #14141c;
+        --card: #1d1d28;
+        --fg: #ececf3;
+        --muted: #a3a3b8;
+        --line: rgba(255, 255, 255, 0.09);
+        --shadow: 0 1px 3px rgba(0, 0, 0, 0.4), 0 12px 32px rgba(0, 0, 0, 0.35);
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background:
+        radial-gradient(60rem 30rem at 15% -10%, color-mix(in srgb, var(--torch) 10%, transparent), transparent 70%),
+        radial-gradient(60rem 30rem at 90% 0%, color-mix(in srgb, var(--guide) 12%, transparent), transparent 70%),
+        var(--bg);
+      color: var(--fg);
+      font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+
+    main { max-width: 68rem; margin: 0 auto; padding: 4.5rem 1.5rem 3rem; }
+
+    header { margin-bottom: 2.8rem; }
+
+    .eyebrow {
+      margin: 0 0 0.6rem;
+      color: var(--muted);
+      font-size: 0.8rem;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: clamp(2.2rem, 5vw, 3.4rem);
+      line-height: 1.1;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+
+    h1 span {
+      background: linear-gradient(90deg, var(--torch), var(--guide));
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    .lede { max-width: 42rem; margin: 1rem 0 0; color: var(--muted); font-size: 1.12rem; }
+
+    .books {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+      gap: 1.5rem;
+    }
+
+    .book {
+      --a: var(--torch);
+      --b: var(--torch-2);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      background: var(--card);
+      box-shadow: var(--shadow);
+      color: inherit;
+      text-decoration: none;
+      transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+    }
+
+    .book.guide { --a: var(--guide); --b: var(--guide-2); }
+
+    .book:hover, .book:focus-visible {
+      transform: translateY(-4px);
+      border-color: color-mix(in srgb, var(--a) 45%, transparent);
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06), 0 22px 48px color-mix(in srgb, var(--a) 18%, transparent);
+      outline: none;
+    }
+
+    .cover {
+      position: relative;
+      height: 9.5rem;
+      padding: 1.4rem 1.6rem;
+      background: linear-gradient(135deg, var(--a), var(--b));
+      color: #fff;
+    }
+
+    .cover::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(14rem 7rem at 85% 20%, rgba(255, 255, 255, 0.22), transparent 70%),
+        repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.06) 0 2px, transparent 2px 14px);
+    }
+
+    .kicker, .cover h2 { position: relative; z-index: 1; }
+
+    .kicker {
+      font-size: 0.75rem;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      opacity: 0.9;
+    }
+
+    .cover h2 { margin: 0.35rem 0 0; font-size: 1.75rem; line-height: 1.15; font-weight: 800; }
+
+    .body { display: flex; flex: 1; flex-direction: column; padding: 1.3rem 1.6rem 1.5rem; }
+
+    .subtitle { margin: 0 0 0.8rem; font-weight: 600; }
+
+    .desc { margin: 0 0 1.1rem; color: var(--muted); font-size: 0.96rem; }
+
+    .stats { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0 0 1.1rem; padding: 0; list-style: none; }
+
+    .stats li {
+      padding: 0.25rem 0.7rem;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--a) 11%, transparent);
+      color: color-mix(in srgb, var(--a) 80%, var(--fg));
+      font-size: 0.8rem;
+      font-weight: 700;
+    }
+
+    .topics { margin: 0 0 1.4rem; padding: 0; list-style: none; font-size: 0.9rem; color: var(--muted); }
+
+    .topics li { position: relative; padding: 0.2rem 0 0.2rem 1.2rem; }
+
+    .topics li::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0.72em;
+      width: 0.45rem;
+      height: 0.45rem;
+      border-radius: 50%;
+      background: var(--a);
+    }
+
+    .cta {
+      margin-top: auto;
+      align-self: flex-start;
+      padding: 0.6rem 1.1rem;
+      border-radius: 999px;
+      background: linear-gradient(90deg, var(--a), var(--b));
+      color: #fff;
+      font-weight: 700;
+      font-size: 0.92rem;
+    }
+
+    .cta::after { content: " \2192"; }
+
+    footer {
+      margin-top: 3rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid var(--line);
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+
+    footer a { color: inherit; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Knowledge Gram</p>
+      <h1>A library for <span>ML engineers</span></h1>
+      <p class="lede">Two working books. One covers how to make PyTorch models fast. The other covers how to hire, or be hired as, a Staff or Principal engineer in retrieval, ranking, recommendation and LLMs.</p>
+    </header>
+
+    <section class="books" aria-label="Books">
+      <a class="book torch" href="pytorch-optimization/">
+        <div class="cover">
+          <div class="kicker">Book one</div>
+          <h2>PyTorch Optimization</h2>
+        </div>
+        <div class="body">
+          <p class="subtitle">From first principles to custom GPU kernels</p>
+          <p class="desc">How to reason about PyTorch programs: measure them honestly, find the limiting resource, change the right layer, and verify the result.</p>
+          <ul class="stats">
+            <li>37 chapters</li>
+            <li>3 Triton labs</li>
+            <li>4 appendices</li>
+          </ul>
+          <ul class="topics">
+            <li>Execution, hardware cost models and profiling</li>
+            <li>Precision, torch.compile, memory and data pipelines</li>
+            <li>Triton kernels, fused attention and distributed training</li>
+            <li>LLM pretraining, inference and serving</li>
+          </ul>
+          <span class="cta">Open the book</span>
+        </div>
+      </a>
+
+      <a class="book guide" href="interviews/">
+        <div class="cover">
+          <div class="kicker">Book two</div>
+          <h2>Interviews Guide</h2>
+        </div>
+        <div class="body">
+          <p class="subtitle">Retrieval, ranking, recommendation and LLMs at Staff and Principal level</p>
+          <p class="desc">A levelled question bank for interviewers and a curriculum for candidates. Every question has a model answer, signals to listen for, follow-ups and red flags.</p>
+          <ul class="stats">
+            <li>38 chapters</li>
+            <li>863 questions</li>
+            <li>Practice mode</li>
+          </ul>
+          <ul class="topics">
+            <li>Bi-encoders, cross-encoders, ANN and generative retrieval</li>
+            <li>CTR and CVR, learning to rank, user modelling, ads</li>
+            <li>Transformers, alignment, agents and serving</li>
+            <li>System design cases, interview formats and leadership</li>
+          </ul>
+          <span class="cta">Open the guide</span>
+        </div>
+      </a>
+    </section>
+
+    <footer>
+      Source on <a href="https://github.com/nishant-neo/knowledge-gram">GitHub</a>. Both books also open as Obsidian vaults.
+    </footer>
+  </main>
+</body>
+</html>

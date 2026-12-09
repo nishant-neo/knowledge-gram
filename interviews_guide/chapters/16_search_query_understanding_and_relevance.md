@@ -173,7 +173,7 @@ Seventeen questions. Interviewers: push every QU answer toward a decision policy
 ### Foundations
 
 #### Q16.1 — Noisy-channel spelling correction
-`Level: Senior` · `Type: Math` · `Time: ~12 min`
+`Level: Foundations` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Derive the noisy-channel model for query spelling correction. Where do the language model and error model come from in a search engine, and how do you decide between auto-correcting, suggesting, and doing nothing?
 
@@ -206,7 +206,7 @@ Decision: score margin $\Delta = \log P(q\mid \hat c)P(\hat c) - \log P(q\mid q)
 - Always auto-correcting the top candidate
 
 #### Q16.2 — Query tagging and entity linking
-`Level: Senior` · `Type: Design` · `Time: ~10 min`
+`Level: Foundations` · `Type: Design` · `Time: ~10 min`
 
 **Ask:** For an e-commerce engine, how would you build a query tagger that extracts brand, product type, color and size, and link brands to catalog entities? Where does training data come from?
 
@@ -241,7 +241,7 @@ Evaluation: span-level F1 per attribute type and per segment, but the real metri
 - Ignoring catalog attribute sparsity
 
 #### Q16.3 — Measuring rater agreement
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Two raters label 100 query-result pairs as relevant or irrelevant. Rater A says relevant on 60, rater B on 50, and they both say relevant on 40. Compute Cohen's kappa. Is it good? What would you do next, and when would you use Krippendorff's alpha instead?
 
@@ -278,7 +278,7 @@ Krippendorff's alpha: when there are more than two raters, items labeled by diff
 - Blaming raters before guidelines
 
 #### Q16.4 — Autocomplete under 50 ms
-`Level: Senior` · `Type: Coding` · `Time: ~15 min`
+`Level: Foundations` · `Type: Coding` · `Time: ~15 min`
 
 **Ask:** Implement the core data structure for query autocomplete that returns the top-k completions for a prefix in time proportional to the prefix length, and then tell me what a production system adds.
 
@@ -447,7 +447,7 @@ The golden rule is symmetry: whatever transformation is applied to queries must 
 ### Depth
 
 #### Q16.7 — E-commerce query categorization
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** Build the query-to-category classifier for a marketplace with a 5,000-leaf taxonomy. How do you get labels, model hierarchy and multi-label intent, and use the output without hurting relevance?
 
@@ -482,7 +482,7 @@ Evaluation: per-level precision/recall and calibration, but also an A/B with rel
 - Ignoring position bias in behavioral labels
 
 #### Q16.8 — Safe query expansion
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** Recall is poor on torso and tail queries because of vocabulary mismatch. Compare synonym mining, pseudo-relevance feedback, and LLM rewriting as fixes, and design a system that improves recall without hurting head-query precision.
 
@@ -517,7 +517,7 @@ Design: (1) keep the original query as the primary retrieval path; rewrites **ad
 - No segment differentiation
 
 #### Q16.9 — Trusting an LLM relevance judge
-`Level: Staff` · `Type: Concept` · `Time: ~15 min`
+`Level: Senior` · `Type: Concept` · `Time: ~15 min`
 
 **Ask:** The team wants to replace 80% of human relevance labeling with an LLM judge. What biases do you expect, how do you validate the judge, and what remains human?
 
@@ -550,7 +550,7 @@ Operating model: LLM labels for broad, frequent measurement and triage; humans f
 - Assuming the judge is unbiased because it is large
 
 #### Q16.10 — Relevance versus engagement
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** Your click-trained ranker improved CTR by 3% in an A/B test, but human-judged NDCG dropped. Product wants to ship. What do you think is happening and what do you recommend?
 
@@ -583,7 +583,7 @@ Recommendation: do not ship on CTR alone. If outcome metrics are flat or worse a
 - Dismissing human labels as "not real users"
 
 #### Q16.11 — Null and low results recovery
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** 8% of searches on your marketplace return zero results and another 6% return fewer than five. Design the recovery system and its evaluation.
 
@@ -624,7 +624,7 @@ Evaluation: null rate and low-results rate per segment; for recovered queries, h
 - No root-cause analysis
 
 #### Q16.12 — When to personalize search
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Should search results be personalized? Design a personalization approach for e-commerce search and explain how you would evaluate it given that human raters do not know the user.
 

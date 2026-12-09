@@ -206,7 +206,7 @@ Seventeen questions, from definitions an engineer should never fumble to the str
 ### Foundations
 
 #### Q33.1 — Three fairness criteria and when each fits
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Define demographic parity, equalised odds and calibration within groups. For each, give one product decision where it is the right criterion and one where it is the wrong one.
 
@@ -239,7 +239,7 @@ The practical framing I use: decide who bears the cost of each error type, decid
 - Proposes adding the protected attribute as a model feature as the fix, without discussion.
 
 #### Q33.2 — Popularity bias is a fairness problem
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Your recommender shows 80% of impressions to the top 2% of items. Is that a fairness problem, a quality problem, or just reality? How would you measure and change it?
 
@@ -281,7 +281,7 @@ It is all three, and the work is separating them. Some concentration is reality:
 - Fixes it by uniformly boosting tail items with no merit signal.
 
 #### Q33.3 — Direct versus indirect prompt injection
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** We are shipping an email assistant that can read the user's inbox, summarise threads and draft replies. Explain the difference between direct and indirect prompt injection in this product, and give me one concrete attack for each.
 
@@ -316,7 +316,7 @@ What I would do on day one: render no remote images from model output (or proxy 
 - Does not identify any exfiltration channel.
 
 #### Q33.4 — Memorisation, extraction and membership inference
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** We fine-tuned an LLM on 2 million customer support transcripts. Legal asks: "Can someone get customer data out of the model?" Explain memorisation, training-data extraction and membership inference, and what determines the risk here.
 
@@ -452,7 +452,7 @@ The principle: **the model is a confused deputy, so put the security boundary in
 ### Depth
 
 #### Q33.7 — Derive the impossibility result
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Prove that a binary classifier cannot have equal PPV, equal FNR and equal FPR across two groups with different base rates, unless it is perfect. Then put numbers on it.
 
@@ -500,7 +500,7 @@ Hold PPV and FNR equal across groups A and B. Then $\text{FPR}_A / \text{FPR}_B 
 - Concludes "fairness is impossible so we do nothing".
 
 #### Q33.8 — Exposure fairness as optimisation
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Two creators have estimated relevance 0.51 and 0.49 for a query, with position attention $v_1 = 1$, $v_2 = 0.63$. Show why deterministic ranking is unfair in exposure terms, compute a stochastic ranking that equalises exposure per unit of merit, and tell me how this scales to real systems.
 
@@ -544,7 +544,7 @@ Expected DCG-style utility $U = \sum_i u_i E_i$: deterministic $0.51 + 0.49 \tim
 - Proposes per-query randomisation without addressing user-experience consistency.
 
 #### Q33.9 — Implement FA*IR prefix constraints
-`Level: Staff` · `Type: Coding` · `Time: ~15 min`
+`Level: Senior` · `Type: Coding` · `Time: ~15 min`
 
 **Ask:** Implement the core of FA*IR: given relevance-sorted protected and non-protected candidate lists, a target proportion $p$ and significance $\alpha$, produce a top-$k$ list in which every prefix passes a binomial test. What is the minimum-protected table for $k=10$, $p=0.4$, $\alpha=0.1$?
 
@@ -614,7 +614,7 @@ For $k=10$, $p=0.4$, $\alpha=0.1$ the table is $[0,0,0,0,1,1,1,1,2,2]$. Check at
 
 
 #### Q33.10 — Ads delivery skew without targeting
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** Your ads platform has already removed age, gender and postcode targeting for housing, employment and credit ads. An external audit runs two job ads with identical targeting and budget and finds one delivered to an audience that is 80% men and the other 75% women. Explain the mechanism, and design what you would build to fix it.
 
@@ -671,7 +671,7 @@ flowchart LR
 - Targets 50/50 rather than parity with the eligible audience.
 
 #### Q33.11 — Measuring disparity with proxy demographics
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** You want to measure whether your loan-ads ranker under-delivers to Black users, but you only have BISG posteriors $\pi_u = P(\text{Black} \mid \text{surname}, \text{geography})$. Two analysts propose: (a) threshold $\pi_u > 0.5$ and compare groups; (b) a posterior-weighted estimator. Which is better, what bias remains, and what would you report?
 
@@ -720,7 +720,7 @@ This is consistent for $E[Y \mid G=1]$ if the posterior is calibrated *and* $Y \
 - Proposes adding the proxy as a model feature to "debias".
 
 #### Q33.12 — Poisoning the retrieval corpus
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** Your RAG-based shopping answer engine retrieves from product pages, seller descriptions and user reviews. How would an adversary poison it to control answers, how cheap is the attack, and what defences belong in the retriever and ranker rather than in the LLM?
 

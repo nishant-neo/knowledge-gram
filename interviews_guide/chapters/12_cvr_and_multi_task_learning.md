@@ -242,7 +242,7 @@ The bank moves from label semantics to estimators to system and org design. Inte
 ### Foundations
 
 #### Q12.1 — Why post-click CVR is hard
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** We train pCVR on clicked impressions with conversion as the label and use it to rank all candidate ads. What can go wrong? Distinguish the problems precisely.
 
@@ -279,7 +279,7 @@ Then the question: oCPM needs $\text{pCTR}\times\text{pCVR}$ on every impression
 - Unaware of label delay.
 
 #### Q12.2 — Derive and critique ESMM
-`Level: Senior` · `Type: Math` · `Time: ~15 min`
+`Level: Foundations` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Derive the ESMM objective. Explain how it addresses sample selection bias and sparsity, and then tell me why some people argue it is still biased.
 
@@ -320,7 +320,7 @@ Critique. Look at the gradient of the CTCVR loss for an unclicked impression wit
 - Evaluates pCVR only on clicked holdout and claims SSB fixed.
 
 #### Q12.3 — Attribution windows and label definitions
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Product asks you to "predict conversions". Before modelling, what decisions about the label do you need, and how does each affect the model?
 
@@ -356,7 +356,7 @@ Each choice changes the positive rate, the delay distribution and the meaning of
 - Treats "conversion" as a given column in a table.
 
 #### Q12.4 — Shared-bottom, MMoE, PLE
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Compare shared-bottom, MMoE and PLE. When would you choose each, and how would you know you chose wrong?
 
@@ -502,7 +502,7 @@ How to fix:
 ### Depth
 
 #### Q12.7 — Write the delayed-feedback likelihood
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Write the likelihood of Chapelle's delayed feedback model. Explain how an unconverted click contributes and what assumption is most likely wrong in practice.
 
@@ -539,7 +539,7 @@ Wrong assumptions: delay is not exponential. Real distributions are multi-modal 
 - Treats all unconverted clicks as negatives "with a smaller weight" without a principled form.
 
 #### Q12.8 — Fake negative weighting derivation
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** In streaming training, every click is ingested immediately as a negative, and re-ingested as a positive if it converts. Derive importance weights that make the training objective unbiased, and alternatively the post-hoc correction.
 
@@ -581,7 +581,7 @@ Practical caveats: the method assumes every positive eventually arrives within t
 - Unaware that the weights depend on the quantity being estimated.
 
 #### Q12.9 — Uncertainty weighting, GradNorm, PCGrad
-`Level: Staff` · `Type: Math | Concept` · `Time: ~15 min`
+`Level: Senior` · `Type: Math | Concept` · `Time: ~15 min`
 
 **Ask:** Derive what uncertainty weighting does to the effective task weights at optimum, contrast it with GradNorm and PCGrad, and tell me when you would use none of them.
 
@@ -617,7 +617,7 @@ When none: when the task weights are business decisions. If the value model is $
 - Confuses loss weights with value-model weights.
 
 #### Q12.10 — Diagnosing a seesaw
-`Level: Staff` · `Type: Debugging` · `Time: ~15 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~15 min`
 
 **Ask:** You add a "purchase" head to an MMoE model with click, add-to-cart and dwell-time heads. Purchase NE is good, but click NE drops 0.4% and dwell regresses. Diagnose and fix.
 
@@ -656,7 +656,7 @@ Fixes, in order of cost: rescale the purchase loss; chain purchase through the f
 - Immediately reaches for a new architecture without checking data definitions.
 
 #### Q12.11 — ESCM2 and the variance problem
-`Level: Staff` · `Type: Math` · `Time: ~10 min`
+`Level: Senior` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Write the IPS-weighted CVR loss used in ESCM2-style methods. Show it is unbiased under which assumptions, and what you do about its variance.
 

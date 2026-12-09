@@ -283,7 +283,7 @@ The questions move from the mechanics of one training step to memory, communicat
 ### Foundations
 
 #### Q35.1 — Trace one training step
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Walk me through everything that happens in one synchronous training step of a DLRM-style ranker sharded across 32 GPUs: which collectives run, in what order, and what data each one moves.
 
@@ -327,7 +327,7 @@ No collective synchronises embedding gradients across ranks because each row has
 - Talks only about tensor or pipeline parallelism from LLM training.
 
 #### Q35.2 — Memory budget for the embedding layer
-`Level: Senior` · `Type: Math` · `Time: ~8 min`
+`Level: Foundations` · `Type: Math` · `Time: ~8 min`
 
 **Ask:** We have 40 tables totalling 3 billion rows at dimension 128. How many H100s do we need just to hold them if we train with Adam in FP32? With row-wise Adagrad and FP16 weights? What else competes for HBM?
 
@@ -363,7 +363,7 @@ That 6x difference is the whole argument for row-wise Adagrad and reduced precis
 - Assumes 100% of HBM is usable.
 
 #### Q35.3 — Choosing a sharding scheme
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Explain table-wise, row-wise, column-wise and data-parallel sharding of embedding tables. For each, give me a table you would use it for and the cost you pay.
 
@@ -399,7 +399,7 @@ In practice a planner mixes all of them in one model: DP for tiny tables, TW for
 - Would data-parallelise a large table "to avoid all-to-all".
 
 #### Q35.4 — Why is recsys MFU so low?
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Our recsys training job reports 3% MFU and someone wants to file it as a performance bug. Is it? What should we measure instead?
 
@@ -532,7 +532,7 @@ Head-head collisions are the real risk. With 20 million head items in 500 millio
 ### Depth
 
 #### Q35.7 — All-to-all bandwidth budget
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** 64 H100s across 8 nodes, one 400 Gb/s NIC per GPU, NVLink inside the node. Local batch 8,192, 400 sparse features, mean pooling factor 15, dimension 64, FP16 embeddings, int64 IDs. Dense compute takes 25 ms per step. Estimate the all-to-all time and tell me whether we are communication-bound and what you would change first.
 
@@ -580,7 +580,7 @@ After (1)-(3) and FP8 pooled exchange: network bytes about $2 \times 210 \times 
 - Proposes changing batch size as the fix.
 
 #### Q35.8 — Fusing row-wise Adagrad into backward
-`Level: Staff` · `Type: Coding` · `Time: ~20 min`
+`Level: Senior` · `Type: Coding` · `Time: ~20 min`
 
 **Ask:** Write a reference implementation of a sum-pooled embedding bag whose backward pass applies row-wise Adagrad directly to the touched rows, without materialising a full-table gradient. Then explain what a production GPU kernel does differently.
 
@@ -659,7 +659,7 @@ Trade-offs: no gradient tensor to inspect or clip globally; gradient accumulatio
 - Builds a dense gradient of shape (num_rows, d).
 
 #### Q35.9 — Is a cache enough?
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** Our item-ID table has 2 billion rows at FP16, dimension 128: 512 GB. We have 16 GPUs with about 40 GB each to spare for this table and plenty of host DRAM. Can we train with an HBM cache backed by host memory without slowing down? Show me the arithmetic.
 
@@ -703,7 +703,7 @@ So yes, with the real access distribution measured and prefetch implemented. The
 - Ignores the write-back of updated rows.
 
 #### Q35.10 — GPUs at 40% utilisation
-`Level: Staff` · `Type: Debugging` · `Time: ~15 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~15 min`
 
 **Ask:** A new ranker trains at 40% of the expected throughput. The GPU profiler shows long gaps between steps. Walk me through how you would find and fix the bottleneck.
 
@@ -745,7 +745,7 @@ So yes, with the real access distribution measured and prefetch implemented. The
 - Never measures data wait directly.
 
 #### Q35.11 — Training embeddings in low precision
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** We want to store embedding weights in BF16 during training to halve memory. What can go wrong, and how do you make it work?
 

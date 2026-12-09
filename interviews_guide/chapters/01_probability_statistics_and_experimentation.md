@@ -212,7 +212,7 @@ The questions escalate from mechanics a strong Senior must own, through the fail
 ### Foundations
 
 #### Q01.1 — Base rates and the precision of a rare-event detector
-`Level: Senior` · `Type: Math` · `Time: ~8 min`
+`Level: Foundations` · `Type: Math` · `Time: ~8 min`
 
 **Ask:** "We have a conversion-fraud classifier with 99% recall and a 1% false-positive rate. About 0.1% of conversions are fraudulent. An advertiser complains that most conversions we flag are legitimate. Are they right? What would you change?"
 
@@ -256,7 +256,7 @@ Report precision and recall at the chosen operating point to the advertiser, wit
 - Proposes retraining a "better model" without addressing prevalence
 
 #### Q01.2 — Smoothing CTR for cold items
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** "A feature in our ranker is the historical CTR of each item. New items with 2 clicks in 5 impressions are dominating the top of the feed. Fix the feature, and justify the fix probabilistically."
 
@@ -293,7 +293,7 @@ Also beware position and time decay: raw CTR mixes item quality with where it wa
 - Removes cold items entirely
 
 #### Q01.3 — Sample size, MDE and the right unit
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** "Our feed CTR is 5%. Product wants to detect a 1% relative lift with 80% power at $\alpha = 0.05$. How many impressions do we need? Now tell me why that number is wrong."
 
@@ -332,7 +332,7 @@ Finally, sanity-check with an A/A test: the empirical false positive rate of the
 - Confuses relative and absolute MDE
 
 #### Q01.4 — Calibration and why ads cares more than feeds
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** "Our CTR model's AUC went up after we added negative downsampling and a new feature, but revenue dropped. Explain how that is possible and how you'd fix it."
 
@@ -490,7 +490,7 @@ The deeper lesson: an A/A suite is the cheapest integration test an experimentat
 ### Depth
 
 #### Q01.7 — Derive CUPED
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** "Derive the CUPED estimator, its optimal coefficient and the variance reduction. Then tell me when it fails or misleads."
 
@@ -544,7 +544,7 @@ Failure modes:
 - Uses in-experiment data as the covariate
 
 #### Q01.8 — Ratio metrics and the delta method
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** "We randomise by user and our metric is CTR, clicks over impressions. Our A/A tests show 18% false positives. Explain, derive the correct variance, and give a numeric sanity check."
 
@@ -591,7 +591,7 @@ A user-level bootstrap (resample users, recompute $\hat R$) should match the del
 - Computes variance per impression and divides by user count
 
 #### Q01.9 — Diagnose a sample ratio mismatch
-`Level: Staff` · `Type: Debugging` · `Time: ~10 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~10 min`
 
 **Ask:** "A 50/50 test of a new ranking model shows 1,005,000 users in treatment and 995,000 in control. The treatment shows +2% engagement. Walk me through what you do."
 
@@ -632,7 +632,7 @@ Resolution: fix the counting to use assignment-time logging (count everyone assi
 - Proposes to downsample treatment to 995,000
 
 #### Q01.10 — Peeking and sequential testing
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** "Product managers look at the dashboard every day and ship when the p-value drops below 0.05. What's the actual false positive rate, and what would you build instead of telling them to stop?"
 
@@ -669,7 +669,7 @@ The organisational fix is a dashboard that shows only valid inference: it should
 - Proposes Bonferroni by number of days without noticing correlation
 
 #### Q01.11 — Interleaving for rankers
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** "We have twenty candidate ranking models a quarter and only enough traffic for four A/B tests. Design an evaluation funnel using interleaving. Explain team-draft, why it's more sensitive, and where it will lie to you."
 
@@ -712,7 +712,7 @@ Validate by running both methods on past launches and checking directional agree
 - Proposes interleaving as a replacement for A/B launch tests
 
 #### Q01.12 — Off-policy evaluation of a new ranker
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** "We want to estimate offline how a new recommendation policy would perform, using logs from the current policy. Give me IPS, SNIPS and doubly robust, state the assumptions, and tell me what goes wrong with our deterministic production ranker."
 
@@ -762,7 +762,7 @@ If propensities are correct, the correction term removes the model's bias in exp
 - Claims DR works without overlap
 
 #### Q01.13 — Position bias and click models
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** "We train our ranker on clicks. Explain how position bias corrupts that, state the position-based model, and design a way to estimate examination probabilities without hurting users much."
 

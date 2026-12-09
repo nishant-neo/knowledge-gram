@@ -250,7 +250,7 @@ The questions below move from mechanism to judgement. Interviewers should pick t
 ### Foundations
 
 #### Q08.1 — Why a cross-encoder cannot be your first stage
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Explain the architectural difference between a bi-encoder and a cross-encoder, and give a back-of-envelope argument for why a cross-encoder cannot retrieve directly from a corpus of 50 million documents.
 
@@ -286,7 +286,7 @@ Additionally, there is no index structure: the cross-encoder score is not a metr
 - No numbers at all.
 
 #### Q08.2 — How monoT5 produces a score
-`Level: Senior` · `Type: Concept` · `Time: ~6 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~6 min`
 
 **Ask:** monoT5 is a sequence-to-sequence model. How does it turn a (query, document) pair into a real-valued relevance score, and why did that formulation work well?
 
@@ -322,7 +322,7 @@ This is the template for every pointwise LLM reranker: relevance as $P(\text{yes
 - Thinks it generates a number as text and parses it.
 
 #### Q08.3 — ColBERT MaxSim and its storage bill
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Define the ColBERT scoring function. Then estimate the index size for 100 million passages averaging 80 tokens, at 128 dimensions, and compare with a single-vector index.
 
@@ -356,7 +356,7 @@ Storage: $10^8 \times 80 = 8 \times 10^9$ token vectors. At fp16, $128 \times 2 
 - Confuses MaxSim with mean pooling or with a cross-attention.
 
 #### Q08.4 — Choosing a reranker training loss
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** You are training a BERT reranker that will sit behind a dense retriever. Compare pointwise, pairwise and listwise training for it. Which would you choose, and where would your negatives come from?
 
@@ -485,7 +485,7 @@ Truncation also hides a quality problem: annotation guidelines usually judge who
 ### Depth
 
 #### Q08.7 — Deriving margin-MSE
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Write down margin-MSE for distilling a cross-encoder into a bi-encoder. Derive its gradient, explain what invariance it has and lacks, and compare it to listwise KL.
 
@@ -526,7 +526,7 @@ Listwise KL with $p^T = \operatorname{softmax}(s_T/\tau)$ and $p^S = \operatorna
 - MSE on raw teacher logits presented as the default.
 
 #### Q08.8 — ColBERTv2 compression and PLAID
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** Walk me through how ColBERTv2 compresses token vectors and how PLAID uses that representation to speed up retrieval. Why does residual compression work so well for contextual token embeddings?
 
@@ -565,7 +565,7 @@ The gain comes from replacing billions of dot products with table lookups and fr
 - Thinks compression is plain PQ without understanding the residual-to-centroid idea, and cannot explain why it works.
 
 #### Q08.9 — Hard negatives, false negatives, and the localized training trap
-`Level: Staff` · `Type: Debugging` · `Time: ~12 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~12 min`
 
 **Ask:** Your team trains a new bi-encoder with hard negatives mined from the current production retriever's top 50. Offline recall drops versus the model trained with BM25 negatives. Diagnose.
 
@@ -604,7 +604,7 @@ A second, subtler issue: the offline eval also has sparse labels. A model that r
 - "Use harder negatives" with no awareness of false negatives.
 
 #### Q08.10 — Poly-encoder placement
-`Level: Staff` · `Type: Design` · `Time: ~10 min`
+`Level: Senior` · `Type: Design` · `Time: ~10 min`
 
 **Ask:** Explain the poly-encoder. Where would you place it in a retrieval cascade, and why can't it be a first-stage retriever?
 
@@ -635,7 +635,7 @@ In practice today, late interaction or a small cross-encoder has displaced poly-
 - Claims poly-encoders can be served with a single ANN index exactly.
 
 #### Q08.11 — Code MaxSim and listwise distillation
-`Level: Staff` · `Type: Coding` · `Time: ~15 min`
+`Level: Senior` · `Type: Coding` · `Time: ~15 min`
 
 **Ask:** In PyTorch, implement (a) batched ColBERT MaxSim scoring for a batch of queries against a padded batch of candidate documents with masks, and (b) a listwise KL distillation loss from teacher scores to student scores with temperature.
 
@@ -711,7 +711,7 @@ Notes a strong candidate volunteers: masking padded document tokens with zero in
 - KL arguments reversed or softmax applied twice.
 
 #### Q08.12 — Listwise LLM reranking with sliding windows
-`Level: Staff` · `Type: Design` · `Time: ~12 min`
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
 
 **Ask:** Describe RankGPT-style listwise reranking with a sliding window. How many LLM calls does one pass over 100 candidates take with window 20 and stride 10, what does one pass guarantee, and what failure modes would you guard against?
 

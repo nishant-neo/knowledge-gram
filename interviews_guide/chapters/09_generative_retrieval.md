@@ -234,7 +234,7 @@ Use Foundations to check vocabulary and mechanics, Depth for derivations and imp
 ### Foundations
 
 #### Q09.1 — What generative retrieval is and how DSI is trained
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** Explain generative retrieval as introduced by DSI. What are the two training tasks, and why is the second one not optional?
 
@@ -266,7 +266,7 @@ The retrieval task is not optional because queries and documents are distributio
 - Thinks generative retrieval means "an LLM writes the answer".
 
 #### Q09.2 — Comparing docid schemes
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Compare atomic IDs, naive string IDs and semantic IDs. For a corpus of 2 million products, which would you choose and why?
 
@@ -299,7 +299,7 @@ For 2M products I would choose RQ-VAE semantic IDs, 3 levels of 256 plus a colli
 - No awareness of output-layer size for atomic IDs.
 
 #### Q09.3 — RQ-VAE semantic IDs
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Write down residual quantisation and the RQ-VAE training loss. Explain each term and the role of the stop-gradients.
 
@@ -340,7 +340,7 @@ Coarse-to-fine: level 1 quantises the full vector and captures the largest struc
 - Cannot explain what straight-through means.
 
 #### Q09.4 — Implement constrained beam search
-`Level: Senior` · `Type: Coding` · `Time: ~15 min`
+`Level: Foundations` · `Type: Coding` · `Time: ~15 min`
 
 **Ask:** Implement constrained beam search over a prefix trie of valid semantic IDs, given a function that returns next-token log-probabilities for a batch of prefixes.
 
@@ -525,7 +525,7 @@ Generative retrieval inflates more easily than any other retrieval family, becau
 ### Depth
 
 #### Q09.7 — Codebook collapse
-`Level: Staff` · `Type: Debugging` · `Time: ~12 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~12 min`
 
 **Ask:** Your RQ-VAE has 256 codes per level, but level-1 perplexity is 31 and 40% of items share three level-1 codes. What is happening, how does it hurt retrieval, and how do you fix it?
 
@@ -565,7 +565,7 @@ Verify by level-wise perplexity, max cell size and collision rate after each cha
 - Proposes increasing $K$ as the fix.
 
 #### Q09.8 — Collision arithmetic and handling
-`Level: Staff` · `Type: Math` · `Time: ~10 min`
+`Level: Senior` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** You have 5 million items and semantic IDs with 3 levels of 256 codes. Estimate collisions under uniform assignment, explain why reality is worse, and give two handling strategies with their trade-offs.
 
@@ -605,7 +605,7 @@ Strategies:
 - Claims collisions are rare because $K^L \gg N$.
 
 #### Q09.9 — Beam search is not top-k
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** A colleague says "generative retrieval with beam 100 is equivalent to dense retrieval top-100 with a better scorer". Correct them precisely.
 
@@ -638,7 +638,7 @@ The upside is real: during decoding, each ID token is conditioned on the full qu
 - Accepts the equivalence.
 
 #### Q09.10 — TIGER and cold start
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** Explain how TIGER builds its inputs and targets, and how, mechanically, it can recommend an item that was added after training.
 
@@ -669,7 +669,7 @@ In practice TIGER's authors handled this by allowing a controlled share of new i
 - Thinks new items require retraining the RQ-VAE.
 
 #### Q09.11 — What breaks at millions of documents
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** DSI-style results look strong at 100K documents. List what changes when you go to 10 million documents in web-style search, and what evidence we have about it.
 

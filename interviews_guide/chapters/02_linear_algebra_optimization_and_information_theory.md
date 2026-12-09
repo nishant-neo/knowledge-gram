@@ -171,7 +171,7 @@ These questions move from identities every ML engineer should derive cold, to th
 ### Foundations
 
 #### Q02.1 — Dot product vs cosine in a two-tower retriever
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** "We switched our two-tower retriever's scoring from cosine to dot product and recall@100 rose 4%, but the product team says results all look like the same popular items. Explain what happened geometrically and what you'd do."
 
@@ -212,7 +212,7 @@ On the ANN side: dot product is maximum inner product search; HNSW and IVF varia
 - Celebrates the recall gain without slicing by popularity
 
 #### Q02.2 — Derive the softmax cross-entropy gradient
-`Level: Senior` · `Type: Math` · `Time: ~8 min`
+`Level: Foundations` · `Type: Math` · `Time: ~8 min`
 
 **Ask:** "Derive the gradient of softmax cross-entropy with respect to the logits. Then tell me what that form implies for training on easy examples and for label smoothing."
 
@@ -254,7 +254,7 @@ Implications:
 - Claims the gradient can explode due to the log
 
 #### Q02.3 — Write a numerically stable loss
-`Level: Senior` · `Type: Coding` · `Time: ~10 min`
+`Level: Foundations` · `Type: Coding` · `Time: ~10 min`
 
 **Ask:** "Implement log-softmax and binary cross-entropy from logits without using the library loss functions, in a way that won't overflow in fp16 or fp32. Explain each line."
 
@@ -312,7 +312,7 @@ Why each piece:
 - Clamps probabilities to $[10^{-7}, 1-10^{-7}]$ as the only fix (biases gradients, hides the issue)
 
 #### Q02.4 — Entropy, cross-entropy and KL in practice
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** "Relate entropy, cross-entropy and KL. Then: in distillation from a cross-encoder teacher into a bi-encoder student, do you minimise forward or reverse KL, and why does it matter?"
 
@@ -451,7 +451,7 @@ What can be low precision: activations, weights as fed to the matmul, and gradie
 ### Depth
 
 #### Q02.7 — Temperature in contrastive retrieval
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** "In our in-batch contrastive retriever with cosine similarity, we tuned temperature to 0.05. A colleague changed it to 0.2 and recall dropped; another set it to 0.01 and training became unstable and recall also dropped. Explain both, mechanistically."
 
@@ -493,7 +493,7 @@ Gradient with respect to a negative's similarity: $\partial\mathcal{L}/\partial 
 - No link to gradient weighting
 
 #### Q02.8 — Derive InfoNCE as a mutual information lower bound
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** "Show that minimising InfoNCE maximises a lower bound on mutual information between query and item. What does the bound imply about batch size, and why might that implication mislead you in recommendation?"
 
@@ -560,7 +560,7 @@ using $\mathbb{E}[\log r(x,y_1)] = I(X;Y)$ under the joint. This is the original
 - Thinks the bound grows without limit as training proceeds
 
 #### Q02.9 — Sampled softmax and the logQ correction
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** "Our two-tower model uses in-batch negatives. Derive why we need a logQ correction, what it corrects, how you'd estimate $Q$ in a streaming setting, and what happens if you forget it."
 
@@ -618,7 +618,7 @@ With correction during training, the learned $s$ approximates $\log p(j\mid x)$ 
 - Does not know in-batch negatives follow item frequency
 
 #### Q02.10 — Implicit-feedback matrix factorisation with ALS
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** "Derive the ALS update for implicit-feedback matrix factorisation with confidence weighting. How do you make it scale to 100M users and 10M items, and when would you still use it instead of a two-tower model?"
 
@@ -668,7 +668,7 @@ When ALS still wins: as a strong, cheap baseline for candidate generation or as 
 - Builds $Y^\top C^u Y$ over all items per user
 
 #### Q02.11 — Optimizers for huge sparse embedding tables
-`Level: Staff` · `Type: Design` · `Time: ~15 min`
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** "Our CTR model has a 2 TB embedding table plus a 200 MB dense network. We use Adam for everything and hit memory limits; also, rare IDs seem to learn slowly or not at all. What optimizer setup would you use and why?"
 
@@ -711,7 +711,7 @@ Measure success by AUC or log-loss stratified by ID frequency bucket; the tail b
 - Unaware of optimizer state memory
 
 #### Q02.12 — Log-loss vs AUC
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** "For a CTR model, offline AUC improved by 0.002 but log-loss got worse. Which do you trust, and what's the decision process? Also, why do some teams report normalised entropy rather than log-loss?"
 

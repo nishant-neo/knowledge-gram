@@ -380,7 +380,7 @@ Seventeen questions, ordered from mechanism to strategy. Foundations questions s
 ### Foundations
 
 #### Q34.1 — ETS, ARIMA and STL: what each one is for
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** You have three years of daily orders for a marketplace category, with weekly and yearly seasonality and a growth trend. Explain what STL, ETS and ARIMA would each do with this series, how they relate, and which you would use for a 90-day forecast.
 
@@ -418,7 +418,7 @@ Seventeen questions, ordered from mechanism to strategy. Foundations questions s
 - Model selection by in-sample error.
 
 #### Q34.2 — Why your MAPE is lying to you
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** A team reports that their new demand model improved MAPE from 38% to 24% across 200,000 item-store series. Before you believe it, what would you check, and which metric would you rather they had used?
 
@@ -462,7 +462,7 @@ And the protocol: the same series, same horizons, same rolling origins for both 
 - Recommending RMSE across series of different scales.
 
 #### Q34.3 — Derive pinball loss and connect it to CRPS
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Foundations` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Write down the pinball loss for quantile level $\tau$, prove that its expected value is minimised at the $\tau$-quantile, and explain how it relates to CRPS.
 
@@ -513,7 +513,7 @@ What pinball loss does not tell you: whether the quantiles are calibrated in agg
 - Believing low pinball loss implies calibrated intervals.
 
 #### Q34.4 — Forecasting the long tail: intermittent demand
-`Level: Senior` · `Type: Concept` · `Time: ~10 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** Most of a marketplace's two million SKUs sell zero on most days. How do you forecast them, how do you evaluate the forecasts, and what goes wrong with standard methods?
 
@@ -663,7 +663,7 @@ Two caveats nobody tells you:
 ### Depth
 
 #### Q34.7 — Hierarchical reconciliation with MinT
-`Level: Staff` · `Type: Math` · `Time: ~15 min`
+`Level: Senior` · `Type: Math` · `Time: ~15 min`
 
 **Ask:** We forecast ad impressions at country, region and city level with separate models, and finance complains the cities do not add up to the country. Formalise the problem, derive a reconciliation method, and tell me which one you would ship.
 
@@ -708,7 +708,7 @@ Complications. Reconciled forecasts can go negative for small cities; set-negati
 - Not knowing that aggregation tends to improve accuracy.
 
 #### Q34.8 — Build a GBDT forecaster without leaking the future
-`Level: Staff` · `Type: Coding` · `Time: ~15 min`
+`Level: Senior` · `Type: Coding` · `Time: ~15 min`
 
 **Ask:** Write the feature construction for a global LightGBM model that forecasts daily sales $h = 1..14$ days ahead for 50,000 item-store series. Data arrives with a two-day latency. Show me where leakage would creep in and how your code prevents it.
 
@@ -797,7 +797,7 @@ For quantiles, train one model per $\tau$ with the quantile objective, or a sing
 - Using `shift(1)` on the target-date index rather than the origin.
 
 #### Q34.9 — DeepAR, N-BEATS, TFT or a foundation model?
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** A team proposes replacing our per-series ETS for 3 million advertiser-level spend series with a deep model. Walk me through DeepAR, N-BEATS, the Temporal Fusion Transformer and a pretrained time-series foundation model: what each does, what it buys you here, and how you would decide.
 
@@ -836,7 +836,7 @@ For quantiles, train one model per $\tau$ with the quantile objective, or a sing
 - Ignoring that the key drivers are known-future covariates.
 
 #### Q34.10 — The backtest that was too good
-`Level: Staff` · `Type: Debugging` · `Time: ~12 min`
+`Level: Senior` · `Type: Debugging` · `Time: ~12 min`
 
 **Ask:** A new daily revenue forecast shows a MASE of 0.31 in backtest, three times better than the incumbent. Two weeks after launch, live MASE is 1.1, worse than seasonal naive. Diagnose.
 

@@ -35,6 +35,10 @@ theme:
         icon: material/brightness-4
         name: Switch to light mode
 
+extra:
+  # The header logo links to the library home page one level above each book.
+  homepage: ../
+
 plugins:
   - search
 

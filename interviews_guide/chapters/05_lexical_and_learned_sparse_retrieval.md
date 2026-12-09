@@ -208,7 +208,7 @@ These questions move from scoring mechanics to index efficiency to strategy; str
 ### Foundations
 
 #### Q05.1 — Explain BM25's parameters
-`Level: Senior` · `Type: Math` · `Time: ~10 min`
+`Level: Foundations` · `Type: Math` · `Time: ~10 min`
 
 **Ask:** Write down BM25 and explain what $k_1$ and $b$ do. Sketch the term-weight curve as a function of term frequency for different $k_1$.
 
@@ -246,7 +246,7 @@ Tuning: short, uniform documents (titles) prefer small $b$ (0.3 to 0.5); long va
 - Says BM25 is linear in tf.
 
 #### Q05.2 — Inverted index internals
-`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+`Level: Foundations` · `Type: Concept` · `Time: ~8 min`
 
 **Ask:** How is an inverted index laid out on disk and in memory, and what determines query latency?
 
@@ -278,7 +278,7 @@ Latency drivers: (1) total length of posting lists the query touches, which is d
 - Thinks the index stores per-document term lists only.
 
 #### Q05.3 — IDF as information
-`Level: Senior` · `Type: Math` · `Time: ~6 min`
+`Level: Foundations` · `Type: Math` · `Time: ~6 min`
 
 **Ask:** Give two different justifications for IDF, one information-theoretic and one probabilistic-relevance.
 
@@ -409,7 +409,7 @@ Memory planning follows from this. A 25 GB doc-id index fits in RAM across a han
 ### Depth
 
 #### Q05.6 — How WAND works
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** Explain WAND dynamic pruning step by step, then explain what Block-Max WAND adds and why it is faster. When does pruning stop helping?
 
@@ -457,7 +457,7 @@ When pruning stops helping:
 - Thinks pruning changes ranking quality when safe.
 
 #### Q05.7 — Deriving the saturation function
-`Level: Staff` · `Type: Math` · `Time: ~12 min`
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
 
 **Ask:** Where does the $\text{tf}/(\text{tf} + k)$ shape in BM25 come from? Walk me through the 2-Poisson eliteness argument and show why a saturating function is the right approximation.
 
@@ -496,7 +496,7 @@ Length normalisation: the Poisson rates scale with document length. A longer doc
 - No notion of eliteness or asymptote.
 
 #### Q05.8 — SPLADE and the FLOPS regulariser
-`Level: Staff` · `Type: Concept` · `Time: ~12 min`
+`Level: Senior` · `Type: Concept` · `Time: ~12 min`
 
 **Ask:** Explain how SPLADE produces sparse representations, why L1 regularisation is not the right sparsity penalty, and what FLOPS does instead.
 
@@ -532,7 +532,7 @@ Practical numbers: with appropriate $\lambda$, SPLADE documents have on the orde
 - Cannot explain why the penalty is squared mean.
 
 #### Q05.9 — doc2query vs query-side expansion
-`Level: Staff` · `Type: Design` · `Time: ~10 min`
+`Level: Senior` · `Type: Design` · `Time: ~10 min`
 
 **Ask:** You want to fix vocabulary mismatch in a lexical system. Compare query expansion (pseudo-relevance feedback, synonyms, LLM rewriting) with document expansion (doc2query). Which would you choose for a 500M document corpus with 20k QPS?
 
@@ -566,7 +566,7 @@ If budget allows, learned sparse (SPLADE-doc with expansion) subsumes doc2query 
 - Proposes running an LLM per query at 20k QPS without caching or cost analysis.
 
 #### Q05.10 — When sparse beats dense
-`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+`Level: Senior` · `Type: Concept` · `Time: ~10 min`
 
 **Ask:** A team wants to replace BM25 with a fine-tuned dense retriever for a developer documentation search engine. What will go wrong, and how would you prove it before launch?
 
@@ -601,7 +601,7 @@ Expected outcome: hybrid (BM25 or SPLADE plus dense, fused or unioned before a c
 - "Dense is strictly better because it is neural."
 
 #### Q05.11 — Implement DAAT top-k with WAND
-`Level: Staff` · `Type: Coding` · `Time: ~20 min`
+`Level: Senior` · `Type: Coding` · `Time: ~20 min`
 
 **Ask:** Implement WAND top-$k$ retrieval over in-memory posting lists with precomputed per-term score contributions and upper bounds.
 
