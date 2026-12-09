@@ -1,0 +1,126 @@
+site_name: Interviews Guide
+site_description: Staff and Principal interview guide for retrieval, ranking, recommendation, ads and LLMs.
+site_url: https://nishant-neo.github.io/knowledge-gram/interviews/
+repo_url: https://github.com/nishant-neo/knowledge-gram
+edit_uri: edit/main/interviews_guide/
+docs_dir: interviews_guide
+site_dir: site-interviews
+
+theme:
+  name: material
+  font: false
+  features:
+    - navigation.sections
+    - navigation.footer
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tooltips
+    - toc.follow
+    - search.share
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: deep orange
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: deep orange
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+plugins:
+  - search
+
+markdown_extensions:
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.highlight
+  - pymdownx.tasklist:
+      custom_checkbox: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+extra_css:
+  - assets/stylesheets/qa.css
+
+extra_javascript:
+  - assets/javascripts/mathjax.js
+  - https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-mml-chtml.js
+  - assets/javascripts/qa.js
+
+validation:
+  nav:
+    omitted_files: warn
+  links:
+    anchors: warn
+
+nav:
+  - Home: README.md
+  - "Part 0: Method":
+      - "00. How to use this guide": chapters/00_how_to_use_this_guide.md
+  - "Part I: Mathematical foundations":
+      - "01. Probability, statistics and experimentation": chapters/01_probability_statistics_and_experimentation.md
+      - "02. Linear algebra, optimization and information theory": chapters/02_linear_algebra_optimization_and_information_theory.md
+      - "03. Deep learning fundamentals": chapters/03_deep_learning_fundamentals.md
+  - "Part II: Retrieval":
+      - "04. Retrieval system architecture": chapters/04_retrieval_system_architecture.md
+      - "05. Lexical and learned sparse retrieval": chapters/05_lexical_and_learned_sparse_retrieval.md
+      - "06. Bi-encoders and contrastive learning": chapters/06_bi_encoders_and_contrastive_learning.md
+      - "07. ANN search and vector indexing": chapters/07_ann_search_and_vector_indexing.md
+      - "08. Cross-encoders, late interaction and distillation": chapters/08_cross_encoders_late_interaction_and_distillation.md
+      - "09. Generative retrieval": chapters/09_generative_retrieval.md
+  - "Part III: Ranking, recommendation and ads":
+      - "10. Learning to rank": chapters/10_learning_to_rank.md
+      - "11. CTR prediction": chapters/11_ctr_prediction.md
+      - "12. CVR and multi-task learning": chapters/12_cvr_and_multi_task_learning.md
+      - "13. User modeling and embeddings": chapters/13_user_modeling_and_embeddings.md
+      - "14. Recommender systems end to end": chapters/14_recommender_systems_end_to_end.md
+      - "15. Computational advertising": chapters/15_computational_advertising.md
+      - "16. Search: query understanding and relevance": chapters/16_search_query_understanding_and_relevance.md
+  - "Part IV: LLMs and advanced deep learning":
+      - "17. Transformers and LLM internals": chapters/17_transformers_and_llm_internals.md
+      - "18. LLM training and alignment": chapters/18_llm_training_and_alignment.md
+      - "19. LLMs for search and recommendation": chapters/19_llms_for_search_and_recommendation.md
+      - "20. Efficient inference and serving": chapters/20_efficient_inference_and_serving.md
+  - "Part V: Systems, judgement and leadership":
+      - "21. Evaluation, metrics and the online-offline gap": chapters/21_evaluation_metrics_and_the_online_offline_gap.md
+      - "22. Production ML systems": chapters/22_production_ml_systems.md
+      - "23. ML system design cases": chapters/23_ml_system_design_cases.md
+      - "24. Staff and principal leadership": chapters/24_staff_and_principal_leadership.md
+  - "Part VI: Advanced modelling":
+      - "25. Graph learning and knowledge graphs": chapters/25_graph_learning_and_knowledge_graphs.md
+      - "26. Reinforcement learning for recommendation": chapters/26_reinforcement_learning_for_recommendation.md
+      - "27. Self-supervised and representation learning": chapters/27_self_supervised_and_representation_learning.md
+      - "28. Multimodal and generative models": chapters/28_multimodal_and_generative_models.md
+      - "29. LLM agents, tool use and reasoning": chapters/29_llm_agents_tool_use_and_reasoning.md
+  - "Part VII: Rigour and responsibility":
+      - "30. Causal inference beyond A/B tests": chapters/30_causal_inference_beyond_ab_tests.md
+      - "31. Uncertainty, robustness and continual learning": chapters/31_uncertainty_robustness_and_continual_learning.md
+      - "32. Data-centric ML and labelling": chapters/32_data_centric_ml_and_labelling.md
+      - "33. Responsible AI, fairness and LLM security": chapters/33_responsible_ai_fairness_and_llm_security.md
+  - "Part VIII: Platform and product":
+      - "34. Forecasting for marketplaces and ads": chapters/34_forecasting_for_marketplaces_and_ads.md
+      - "35. Recsys training infrastructure": chapters/35_recsys_training_infrastructure.md
+      - "36. ML product sense and metric trees": chapters/36_ml_product_sense_and_metric_trees.md
+  - "Part IX: Interview formats":
+      - "37. Paper critique, debugging and reverse design": chapters/37_interview_formats.md
+  - Appendices:
+      - "A. Interview loops and rubrics": appendices/a_interview_loops_and_rubrics.md
+      - "B. Formula sheet": appendices/b_formula_sheet.md
+      - "C. Coding exercises": appendices/c_coding_exercises.md
+      - "D. Reading list": appendices/d_reading_list.md

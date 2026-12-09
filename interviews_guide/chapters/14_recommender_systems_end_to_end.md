@@ -1,0 +1,1430 @@
+---
+title: "14 - Recommender Systems End to End"
+tags: [interviews, recommender-systems, collaborative-filtering, candidate-generation, re-ranking, bandits, reinforcement-learning, cold-start, marketplace]
+---
+
+# 14. Recommender systems end to end
+
+[Contents](../README.md) | [Previous: User modeling](./13_user_modeling_and_embeddings.md) | [Next: Computational advertising](./15_computational_advertising.md)
+
+> *A recommender is a policy that writes its own training data; everything else is a footnote to that sentence.*
+
+## Why this matters at Staff and Principal level
+
+Almost every candidate who reaches a Staff loop can draw the funnel: candidate generation, ranking, re-ranking, serve. That diagram is table stakes. What separates levels is whether the candidate understands that each box is a *biased sampler of the box after it*, that the logged data is produced by yesterday's policy, and that the objective the team optimizes is a negotiated proxy for something nobody can measure directly (long-term satisfaction, creator health, marketplace liquidity). Recommendation is the area of applied ML where the closed loop is tightest and where offline metrics lie most fluently.
+
+Senior engineers plateau in a predictable place: they can tune a ranker, add a feature, and run an A/B test, but they treat the system as a supervised learning problem with a fixed data distribution. They are surprised when a model that wins offline by 2% NDCG loses online, when a diversity tweak raises a 7-day metric while depressing the 1-day metric, or when a "harmless" exploration budget turns into a creator-ecosystem decision. Staff engineers reason about the loop: exposure bias, selection bias in labels, the counterfactual nature of evaluation, and the interaction between stages. Principal engineers reason about the *portfolio*: which objectives the company should encode, how multiple surfaces share models and data, what research bets (RL for long-term value, generative recommenders) are worth a multi-year investment, and how to keep integrity constraints from being negotiated away one experiment at a time.
+
+This chapter is deliberately broad because the job is broad. You must be able to derive implicit ALS on a whiteboard, explain why the top-K off-policy correction exists, size a real-time feature pipeline, and then switch registers and argue with a VP about why "time spent" is a dangerous north star. Interviewers should use this chapter to probe that range; candidates should use it to find the parts of the loop they have never personally closed.
+
+## Level calibration
+
+| Dimension | Senior | Staff | Principal |
+|---|---|---|---|
+| Mechanism depth | Knows MF, two-tower, MMR; can implement one | Derives ALS updates, logQ correction, LinUCB bounds, IPS estimators; knows when each breaks | Connects mechanisms to system-level failure modes and chooses which to invest in |
+| Feedback-loop reasoning | Mentions "popularity bias" | Diagnoses exposure bias, designs propensity logging and exploration traffic, quantifies variance | Designs the org's data contract so counterfactual learning is possible at all; owns exploration as a product decision |
+| Objective design | Optimizes the given metric | Builds multi-objective value models, identifies proxy failures, ties short-term to long-term via surrogates | Sets the north star with leadership, encodes creator and integrity objectives as constraints, defends them |
+| Scope | One model or stage | Full funnel for one surface; cross-stage consistency | Multiple surfaces, shared platform, multi-year roadmap, build-vs-buy |
+| Production judgement | Ships with guidance | Anticipates latency, freshness, and cold-start failure modes; designs guardrails | Runs post-mortems that change org practices; knows which incidents are structural |
+
+## Primer: what you must own
+
+### The funnel and why each stage exists
+
+```mermaid
+flowchart LR
+  A[Corpus 100M-10B items] --> B[Candidate generation many sources]
+  B --> C[Merge and dedupe 1k-10k]
+  C --> D[Lightweight pre-rank]
+  D --> E[Heavy ranker multi-task 100s]
+  E --> F[Re-rank diversity calibration policy]
+  F --> G[Slate served]
+  G --> H[Logging impressions actions propensities]
+  H --> B
+  H --> E
+```
+
+The stages exist because of a compute budget per request (often 50-200 ms end to end, a few GFLOPs per candidate at the heavy ranker) and because different stages optimize different things. Candidate generation optimizes *recall of what the ranker would like*; ranking optimizes *pointwise or listwise expected value*; re-ranking optimizes *slate-level properties* that are not decomposable per item (diversity, calibration, business rules, integrity). The thing nobody tells you is that the most common source of lost quality is not any single model but **stage misalignment**: a retrieval model trained on clicks feeding a ranker trained on watch time, so retrieval systematically surfaces clickbait the ranker then demotes, wasting the candidate budget.
+
+### Collaborative filtering
+
+**Item-item.** Similarity between items $i,j$ from co-interaction, e.g. cosine over user vectors or adjusted cosine (subtract user mean). Score for user $u$ and candidate $j$:
+
+$$
+\hat r_{uj} = \frac{\sum_{i \in N(u)} s_{ij} \, r_{ui}}{\sum_{i \in N(u)} |s_{ij}|}
+$$
+
+It survived two decades because it is explainable ("because you watched X"), cheap to serve (precomputed neighbor lists), stable (item-item relations change slower than user tastes), and degrades gracefully. Its weakness is popularity domination: raw co-occurrence counts are dominated by head items, so production systems normalize (cosine, Jaccard, or pointwise mutual information style $\log \frac{P(i,j)}{P(i)P(j)}$ with shrinkage on low counts).
+
+**Matrix factorization (explicit).** Minimize over observed entries
+
+$$
+\min_{P,Q} \sum_{(u,i)\in \Omega} (r_{ui} - \mu - b_u - b_i - p_u^\top q_i)^2 + \lambda(\|p_u\|^2 + \|q_i\|^2 + b_u^2 + b_i^2)
+$$
+
+The biases matter more than people expect; on Netflix-prize-style data, biases alone recover a large fraction of the gain over the global mean.
+
+**Implicit ALS (Hu, Koren, Volinsky, 2008).** With implicit feedback, there are no negative labels, only counts $r_{ui} \ge 0$. Define preference $p_{ui} = \mathbb{1}[r_{ui} > 0]$ and confidence $c_{ui} = 1 + \alpha r_{ui}$ (or $1 + \alpha \log(1 + r_{ui}/\epsilon)$). Loss over **all** user-item pairs:
+
+$$
+L = \sum_{u,i} c_{ui} (p_{ui} - x_u^\top y_i)^2 + \lambda \Big(\sum_u \|x_u\|^2 + \sum_i \|y_i\|^2\Big)
+$$
+
+Fix $Y$; the problem in $x_u$ is weighted least squares with $C^u = \mathrm{diag}(c_{u\cdot})$:
+
+$$
+x_u = (Y^\top C^u Y + \lambda I)^{-1} Y^\top C^u p(u)
+$$
+
+The trick that makes it scale: $Y^\top C^u Y = Y^\top Y + Y^\top (C^u - I) Y$. $Y^\top Y$ is computed once per sweep ($O(n f^2)$); $C^u - I$ is nonzero only on the $n_u$ items the user touched, so each user costs $O(f^2 n_u + f^3)$. Total per sweep $O(f^2 \mathcal{N} + f^3 (m+n))$ with $\mathcal{N}$ the number of nonzeros. Linear in data, embarrassingly parallel over users then items. This is why implicit ALS is still a strong baseline and why every candidate should be able to derive it.
+
+**BPR (Rendle et al., 2009)** instead optimizes pairwise ranking: $\max \sum \log \sigma(\hat x_{ui} - \hat x_{uj})$ over observed $i$, sampled unobserved $j$. It is the conceptual ancestor of in-batch negative sampling in two-tower models.
+
+### Candidate generation
+
+**YouTube DNN (Covington, Adams, Sargin, 2016).** Frames candidate generation as extreme multiclass classification: predict the next watched video among millions, $P(w_t = i \mid U, C) = \frac{e^{v_i^\top u}}{\sum_j e^{v_j^\top u}}$, trained with sampled softmax, served by nearest neighbor search on $u$. Lessons still quoted in interviews: (1) predict the *next* watch rather than a held-out random watch, to avoid leaking the future; (2) add "example age" as a feature during training and set it to zero at serving, to model freshness preference without the model learning the training window's time skew; (3) cap training examples per user so heavy users do not dominate the loss.
+
+**Two-tower with logQ correction (Yi et al., 2019, *Sampling-Bias-Corrected Neural Modeling for Large Corpus Item Recommendations*).** In-batch negatives sample items proportionally to their frequency $Q(j)$, so popular items are over-penalized as negatives. Correct the logits:
+
+$$
+s^c(u, j) = s(u, j) - \log Q(j)
+$$
+
+before the softmax. Without it, the model learns to under-score popular items relative to the true full-softmax solution (which is sometimes desirable as a de-popularization effect, but should be a deliberate choice). $Q(j)$ is estimated streaming, e.g. by tracking the average gap between occurrences of each item hashed into an array. See [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md) for the full contrastive treatment.
+
+**Item-to-item and graph sources.** Pixie (Eksombatchai et al., 2018, *Pixie: A System for Recommending 3+ Billion Items to 200+ Million Users in Real-Time*) runs biased random walks with restart on a pin-board bipartite graph from the user's recent pins, counting visits; it boosts candidates visited from multiple query pins and early-stops when enough nodes reach a visit threshold. Graph walks capture multi-hop structure cheaply, are trivially fresh (graph updated in memory), and are naturally personalized by the query set. PinSage later learned embeddings from the same graph with GCNs.
+
+**Multi-source merging.** Production retrieval is a portfolio: two-tower ANN, item-to-item from recent engagements, graph walks, followed creators, trending, fresh-content pool, exploration pool. Each source gets a quota; quotas are themselves tuned by measuring each source's *contribution to final served slates* and *marginal online value* via source-ablation experiments. A Staff candidate should say: measure recall@K of each source against what the ranker would have picked from a large random pool (ranker-as-oracle), not just against clicks.
+
+### Ranking
+
+Covered in depth in [CTR prediction](./11_ctr_prediction.md) and [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md). The recsys-specific point: the ranker predicts several events (click, watch time, like, share, hide, report) and the final score is a **value model**:
+
+$$
+V(u, i) = \sum_k w_k \, f_k\big(\hat p_k(u,i)\big)
+$$
+
+Weights $w_k$ are policy, not learned parameters; they encode what the company values. Tuning them is a multi-objective problem usually handled by online Bayesian optimization over A/B arms, or by constrained optimization ("maximize watch time subject to hides not increasing"). The $f_k$ are often powers ($\hat p^{\alpha}$) to control the trade-off curvature.
+
+### Re-ranking
+
+**MMR (Carbonell and Goldstein, 1998).** Greedy: pick next item
+
+$$
+i^* = \arg\max_{i \notin S} \Big[\lambda\, \mathrm{rel}(i) - (1-\lambda) \max_{j \in S} \mathrm{sim}(i,j)\Big]
+$$
+
+Simple, interpretable, only penalizes the *closest* already-selected item.
+
+**DPP.** A determinantal point process with kernel $L = \mathrm{diag}(q)\, S\, \mathrm{diag}(q)$ (quality $q_i$, similarity $S$ PSD) assigns $P(Y) \propto \det(L_Y)$. Since $\det(L_Y) = \prod_{i \in Y} q_i^2 \cdot \det(S_Y)$, the log-probability splits cleanly into quality and diversity, and $\det(S_Y)$ is the squared volume spanned by the item feature vectors: near-duplicates collapse the volume. Greedy MAP with incremental Cholesky is $O(K^2 N)$ for selecting $K$ from $N$ (Chen, Zhang, Zhou, 2018, *Fast Greedy MAP Inference for DPP*). YouTube published a DPP-based diversification deployment (Wilhelm et al., 2018, *Practical Diversified Recommendations on YouTube with Determinantal Point Processes*), with a tunable trade-off via $q_i \to q_i^{\theta}$-style exponents. DPPs penalize *joint* redundancy across the set, not just nearest pairs.
+
+**Calibration (Steck, 2018, *Calibrated Recommendations*).** If a user's history is 70% drama, 30% comedy, the recommended list should reflect roughly that, not 100% drama because drama items individually score higher. Define $p(g \mid u)$ from history and $q(g \mid u)$ from the list; minimize $\mathrm{KL}(p \,\|\, \tilde q)$ with $\tilde q = (1-\beta) q + \beta p$ to avoid infinity. Greedy objective:
+
+$$
+I^* = \arg\max_{I, |I|=N} (1-\lambda) \sum_{i \in I} s(u,i) - \lambda\, \mathrm{KL}(p \,\|\, \tilde q(I))
+$$
+
+Steck notes the objective is submodular-like enough that greedy works well. The insight: accuracy-optimal ranking *amplifies* the user's majority interest, a mechanical cause of filter bubbles independent of any feedback loop.
+
+**Slate optimization.** The value of a slate is not the sum of item values (position effects, substitution, complementarity). SlateQ (Ie et al., 2019) decomposes slate Q-values into item-level Q-values under a user choice model assumption, making RL over slates tractable. In practice most systems use greedy re-ranking with a learned listwise or contextual re-ranker (e.g. a transformer over the top 50) and treat full combinatorial slate optimization as research.
+
+### Exploration
+
+The logging policy determines what the next model can learn. With no exploration, items never shown are never labeled and their estimates never improve.
+
+- **Epsilon-greedy:** with probability $\epsilon$ show a random (or random-from-pool) item. Simple, wasteful, but propensities are trivially known, which makes it valuable for unbiased evaluation data.
+- **Thompson sampling:** sample parameters from the posterior, act greedily on the sample. For Bernoulli rewards with Beta priors: sample $\theta_i \sim \mathrm{Beta}(\alpha_i, \beta_i)$. Probability-matching; good empirical regret; with neural models approximate the posterior with ensembles, MC dropout, or a Bayesian last layer.
+- **LinUCB (Li et al., 2010, *A Contextual-Bandit Approach to Personalized News Article Recommendation*):** per arm ridge regression $A_a = D_a^\top D_a + I$, $\hat\theta_a = A_a^{-1} b_a$; choose
+
+$$
+a_t = \arg\max_a \; x_{t,a}^\top \hat\theta_a + \alpha \sqrt{x_{t,a}^\top A_a^{-1} x_{t,a}}
+$$
+
+The bonus is the standard deviation of the prediction in the direction of $x$; it shrinks as that direction accumulates data.
+
+- **Neural bandits:** NeuralUCB / NeuralTS use gradient features $g(x;\theta)$ as the "context" in a linear-UCB-like bonus; in practice, last-layer Bayesian linear regression on the penultimate embedding is the robust industrial choice.
+
+Production pattern: a small exploration slot (1-5% of impressions or one position in a slate) with logged propensities, a fresh-item boost with decaying uncertainty bonus, and strict guardrails (exploration still passes integrity filters).
+
+### Cold start
+
+- **New items:** content embeddings (text, image, audio encoders) mapped into the CF space via a learned mapping or a two-tower whose item tower takes content features (so the ID embedding is optional); dedicated fresh-content candidate source; exploration boost with a budget; creator priors (the creator's historical performance); and ID-embedding warm-up via meta-learning (initialize new IDs from content, e.g. "Meta-Embedding" style generators).
+- **New users:** onboarding signals (topic selection), context (geo, device, referral, time), population priors by cohort, fast session-level adaptation (session encoders that need no user ID), and aggressive bandit exploration in the first sessions, because early sessions determine retention.
+
+### Popularity bias, feedback loops, filter bubbles
+
+Exposure is a confounder: $P(\text{click}) = P(\text{exposed}) \cdot P(\text{click} \mid \text{exposed})$, and the logged data only shows the second factor for exposed items. Popular items are exposed more, get more labels, get better estimates, rank higher: a rich-get-richer loop. Mitigations: inverse propensity weighting of training examples ($w = 1/\pi(\text{exposure})$, clipped), position-bias modeling (shallow tower for position at training, dropped at serving), logQ correction, exploration traffic, and calibration/diversity at re-rank. Filter bubbles arise from two distinct mechanisms that candidates often conflate: (a) the static amplification shown by Steck (accuracy-optimal lists overrepresent the majority interest), and (b) the dynamic loop (the user's history becomes more homogeneous because of what was shown). The fixes differ: calibration addresses (a); exploration and long-term objectives address (b).
+
+### Long-term value and RL
+
+Short-term proxies (click, immediate watch) are myopic. Approaches in increasing ambition:
+
+1. **Surrogate metrics:** predict long-term outcomes (30-day retention) from short-term signals, validated across many historical experiments; optimize the surrogate.
+2. **Value-model terms for delayed outcomes:** e.g. predict "user returns tomorrow" as a ranker head.
+3. **RL with off-policy learning.** Chen et al. (2019), *Top-K Off-Policy Correction for a REINFORCE Recommender System*, deployed at YouTube. The policy $\pi_\theta(a \mid s)$ is a softmax over a huge action space (items) given a state from an RNN over history. Data comes from a behavior policy $\beta$ (the mix of production systems). The off-policy REINFORCE gradient:
+
+$$
+\nabla_\theta J \approx \sum_{(s_t,a_t)} \frac{\pi_\theta(a_t \mid s_t)}{\beta(a_t \mid s_t)} \, R_t \, \nabla_\theta \log \pi_\theta(a_t \mid s_t)
+$$
+
+using a per-step importance weight rather than the full trajectory product (lower variance, biased). Three practical innovations: (i) **estimate $\beta$** with a separate softmax head sharing the state representation but with stop-gradient into the state, since the behavior policy is a mixture of uncontrolled systems; (ii) **top-K correction**: the system shows $K$ items, sampled without replacement approximately as $K$ independent draws, so the probability an item appears is $\alpha(a \mid s) = 1 - (1 - \pi(a \mid s))^K$; differentiating gives an extra multiplier
+
+$$
+\lambda_K(s_t, a_t) = K\,(1 - \pi_\theta(a_t \mid s_t))^{K-1}
+$$
+
+which is near $K$ when $\pi$ is small (push hard to get the item into the top K) and near 0 when $\pi$ is already large (it is already in the slate, stop pushing); (iii) **variance reduction** by weight capping and normalized importance sampling. Rewards were discounted future engagement over the trajectory. The bigger lesson for interviews: RL in recsys is mostly *off-policy policy-gradient with careful propensity handling*, not Atari-style online exploration.
+
+### Session-based and sequential recommendation
+
+GRU4Rec (Hidasi et al., 2016) applied RNNs to sessions with session-parallel mini-batches and ranking losses. SASRec (Kang and McAuley, 2018) uses causal self-attention over the item sequence; BERT4Rec (Sun et al., 2019) uses bidirectional masked item prediction (later work showed well-tuned SASRec with full softmax or many negatives is often as good; the comparison is debated and sensitive to negative sampling). Industrial versions add side information (action type, dwell, timestamps) and scale to thousands of events; see [User modeling and embeddings](./13_user_modeling_and_embeddings.md).
+
+### Real-time signals
+
+The largest step-change many systems ever see is going from daily to minute-level freshness of user state. Architecture: event stream (Kafka-like) to a stream processor computing counters and recent-item lists, written to a low-latency feature store; the ranker reads "last N engaged items", "category counts in last 30 minutes", "negative feedback in this session". Item-side real-time features (CTR in last hour, velocity) matter for trending content. Hazards: training-serving skew if training uses batch-recomputed features (log features at serving time and train on the logs), feedback-loop amplification of velocity features, and incident blast radius when the stream lags (always have a staleness-aware fallback).
+
+### Multi-surface and multi-scenario models
+
+A company has home feed, related items, search, notifications, each with different distributions but shared users and items. Options: separate models (no transfer), one shared model with a scenario feature (negative transfer, dominated by the largest scenario), or structured sharing. **STAR (Sheng et al., 2021, *One Model to Serve All: Star Topology Adaptive Recommender for Multi-Domain CTR Prediction*)**: each FC layer has shared weights $W$ and domain-specific weights $W_p$, combined elementwise $W \odot W_p$ with biases added; **partitioned normalization** keeps domain-specific BN statistics and affine parameters; an **auxiliary network** takes the domain indicator to add a domain-specific logit. MMoE/PLE-style gating (see [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md)) is the other common pattern.
+
+### Counterfactual evaluation
+
+To evaluate a new policy $\pi$ from logs of $\beta$ without deploying:
+
+- **IPS:** $\hat V_{\mathrm{IPS}} = \frac{1}{n} \sum_i \frac{\pi(a_i \mid x_i)}{\beta(a_i \mid x_i)} r_i$. Unbiased if $\beta > 0$ wherever $\pi > 0$ and propensities are correct; variance explodes with large weights.
+- **SNIPS:** divide by $\sum_i w_i$ instead of $n$; slightly biased, much lower variance.
+- **Doubly robust:** $\hat V_{\mathrm{DR}} = \frac{1}{n}\sum_i \Big[\hat r(x_i, \pi) + w_i \big(r_i - \hat r(x_i, a_i)\big)\Big]$; unbiased if either the propensities or the reward model are correct.
+- **Replay** (Li et al., 2011): with uniformly random logging, keep only events where the new policy agrees with the logged action.
+
+For slates, the action space is combinatorial; pseudo-inverse estimators (Swaminathan et al., 2017) assume additive slate rewards. The practical truth: counterfactual evaluation is a filter for candidates to A/B test, not a replacement. See [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md).
+
+### Marketplace and creator-side objectives
+
+Two-sided platforms must keep supply healthy. Signals: fraction of creators receiving at least $N$ impressions, Gini coefficient of exposure, new-creator survival, creator retention. These trade off with short-term consumer engagement. Common mechanisms: exposure floors for new creators, boost terms in the value model with decaying weights, and constrained optimization (maximize consumer value subject to exposure distribution constraints, solved via dual variables that act as per-group boosts). Creator-side experiments suffer interference: an A/B test treating 50% of users cannot show what happens to creators when 100% of traffic changes; you need creator-side randomization or two-sided designs.
+
+### Trust, safety and integrity constraints
+
+Integrity is a constraint layer, not a feature weight. Pattern: hard filters (policy-violating content removed at retrieval and before serving), soft demotions (borderline content multiplied by a penalty from a classifier), and distribution limits (no more than $k$ borderline items per session). Crucially, integrity classifiers must be applied on *every* source including exploration and fresh-content pools, because those are where violating content first appears. Value-model tuning experiments must report integrity metrics as guardrails, otherwise optimization will slowly trade integrity for engagement since borderline content often engages more.
+
+## Question bank
+
+Seventeen questions, ordered from mechanism to strategy. Interviewers should pick two or three per level and escalate with the follow-ups rather than covering many superficially.
+
+### Foundations
+
+#### Q14.1 — Derive implicit ALS
+`Level: Senior` · `Type: Math` · `Time: ~12 min`
+
+**Ask:** You have implicit feedback counts only, no explicit ratings. Write down the implicit ALS objective, derive the user update, and explain why it scales to billions of interactions despite summing over all user-item pairs.
+
+**Listen for:**
+
+- Separation of preference (binary) from confidence (count-derived)
+- Correct weighted least-squares closed form
+- The $Y^\top Y$ precomputation trick and per-user cost $O(f^2 n_u + f^3)$
+- Awareness that unobserved pairs are treated as weak negatives, not missing
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+Set $p_{ui} = \mathbb{1}[r_{ui}>0]$ and $c_{ui} = 1 + \alpha r_{ui}$. The objective sums over **all** pairs, because with implicit data the absence of interaction carries weak negative information (the user probably saw or could have found the item and did not engage):
+
+$$
+L = \sum_{u,i} c_{ui}(p_{ui} - x_u^\top y_i)^2 + \lambda\Big(\sum_u \|x_u\|^2 + \sum_i \|y_i\|^2\Big)
+$$
+
+Fixing $Y$ ($n \times f$), the terms involving $x_u$ are $\sum_i c_{ui}(p_{ui} - x_u^\top y_i)^2 + \lambda\|x_u\|^2$. Gradient to zero:
+
+$$
+-2\sum_i c_{ui}(p_{ui} - x_u^\top y_i) y_i + 2\lambda x_u = 0 \;\Rightarrow\; (Y^\top C^u Y + \lambda I)\, x_u = Y^\top C^u p(u)
+$$
+
+Naively $Y^\top C^u Y$ costs $O(n f^2)$ per user, i.e. $O(m n f^2)$ per sweep, impossible. But $C^u = I + (C^u - I)$ where $C^u - I$ has only $n_u$ nonzeros. So $Y^\top C^u Y = Y^\top Y + \sum_{i: r_{ui}>0} (c_{ui}-1) y_i y_i^\top$, costing $O(n_u f^2)$ after a one-off $O(n f^2)$ for $Y^\top Y$. Similarly $Y^\top C^u p(u) = \sum_{i: r_{ui}>0} c_{ui} y_i$ because $p_{ui}=0$ elsewhere. Solve the $f\times f$ system in $O(f^3)$. Per sweep: $O(f^2 \mathcal{N} + f^3(m+n))$, linear in nonzeros. Users are independent given $Y$, so it parallelizes trivially; then swap roles.
+
+Practical notes: $\alpha$ around 10-40 for counts, or log scaling for heavy-tailed counts; $f$ of 64-256; conjugate gradient instead of exact solve for large $f$. At recommendation time, the model also yields explanations: $\hat p_{ui} = \sum_j s^u_{ij} c_{uj}$ with a user-specific item similarity derived from $W^u = (Y^\top C^u Y + \lambda I)^{-1}$.
+
+</details>
+
+**Follow-ups:**
+
+- How would you choose $\alpha$ and validate it? (Offline recall@K on time-split holdout; sensitivity is real.)
+- Compare to BPR with sampled negatives. (BPR optimizes AUC-like pairwise order and needs sampling; ALS uses all negatives with uniform low weight.)
+- How does this relate to two-tower with in-batch negatives? (Same bilinear model; different negative weighting and loss.)
+
+**Red flags:**
+
+- Summing only over observed entries (degenerate solution: everything predicted as 1)
+- Cannot explain why the per-user cost is not $O(n)$
+
+#### Q14.2 — Why item-item still ships
+`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+
+**Ask:** Item-item collaborative filtering is over twenty years old. Why is it still a candidate source in most modern recommenders, and how would you build a good one?
+
+**Listen for:**
+
+- Stability, explainability, cheap serving, freshness via recent-item queries
+- Normalization against popularity (cosine, PMI, shrinkage)
+- Session/time windows for co-occurrence
+- Measuring its marginal contribution in the candidate portfolio
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+Why it ships: (1) **responsiveness** — the query is the user's *latest* items, so it reacts to the current session instantly without retraining any user representation; (2) **stability** — item relations drift slowly, so the neighbor table can be recomputed daily while still being fresh in effect; (3) **cheap serving** — a key-value lookup of top-$k$ neighbors per seed item, merged across seeds; (4) **explainability and debuggability**; (5) it captures complementary and sequential relations (accessories after a phone) that a symmetric two-tower embedding blurs.
+
+Building a good one: compute co-occurrence within a session or a time window (e.g. engaged within 1 hour), weighted by engagement strength and decayed by time gap; normalize to remove popularity, e.g. $s_{ij} = \frac{C_{ij}}{\sqrt{C_i C_j}}$ (cosine) or PMI with a shrinkage term $\frac{C_{ij}}{C_{ij} + \kappa}$ to discount pairs with few co-occurrences; optionally make it asymmetric ($P(j \mid i)$ with a popularity penalty $C_j^{\gamma}$, $\gamma \in [0.3, 0.7]$). Remove heavy users and bots, which create spurious co-occurrence. Serve by taking the user's last $N$ engaged items, fetching top-$k$ neighbors each, and aggregating with weights by recency and engagement type. Evaluate by the source's share of final served impressions and by a source-ablation experiment.
+
+</details>
+
+**Follow-ups:**
+
+- How do you scale co-occurrence counting for 100M items? (Sampling heavy sessions, MapReduce with per-user caps, approximate top-k.)
+- When would a learned item embedding replace it? (When you need long-tail generalization; usually you keep both.)
+
+**Red flags:**
+
+- Raw counts without normalization
+- Claiming deep models have made it obsolete without evidence
+
+#### Q14.3 — Sampled softmax and logQ correction
+`Level: Senior` · `Type: Math` · `Time: ~10 min`
+
+**Ask:** Your two-tower candidate generator uses in-batch negatives. Explain what bias this introduces, derive the correction, and tell me whether you would always apply it.
+
+**Listen for:**
+
+- In-batch negatives are sampled proportional to item frequency in training data
+- Sampled-softmax correction $s - \log Q(j)$
+- Estimating $Q$ in streaming fashion
+- The nuance that uncorrected models act as popularity-debiased, which can be desirable
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+Full softmax: $P(i \mid u) = \frac{e^{s(u,i)}}{\sum_j e^{s(u,j)}}$. With in-batch negatives, the negatives for each positive are the other positives in the batch, which appear with probability proportional to their frequency $Q(j)$ in the training stream. Sampled softmax theory says the sampled estimator is consistent for the full softmax only if each sampled logit is corrected by subtracting $\log Q(j)$: we are using importance sampling for the partition function, $\sum_j e^{s_j} \approx \frac{1}{B}\sum_{j \in \text{batch}} \frac{e^{s_j}}{Q(j)}$, i.e. logits $s_j - \log Q(j)$. Without correction, popular items appear as negatives far more often than they would under uniform weighting in the full softmax, so the model learns to push them down: the learned score approximates $s(u,i) - \log Q(i)$ plus constant, a PMI-like score.
+
+Estimating $Q$: Yi et al. (2019) hash item IDs into arrays tracking the last step each item was seen and a moving average of the gap $\delta$; $\hat Q = 1/\delta$. Works under distribution drift.
+
+Should you always apply it? Apply it if you want retrieval to approximate the full-softmax solution (better recall of what users actually engage with). Not applying it, or applying partially ($s - \gamma \log Q$, $\gamma \in [0,1]$), is a legitimate knob for de-popularizing retrieval and improving tail coverage. The decision should be made by measuring downstream (ranker-selected) recall and online metrics, not by theory alone. Mixed negative sampling (in-batch plus uniformly sampled corpus negatives, Yang et al., 2020) further helps tail items that never appear in batches.
+
+</details>
+
+**Follow-ups:**
+
+- What happens to items never seen in training batches? (Never seen as negatives; scores can be spuriously high — need uniform negatives.)
+- How does temperature interact with logQ? (Temperature scales $s$; apply correction to the scaled logit consistently.)
+
+**Red flags:**
+
+- Adding $\log Q$ instead of subtracting
+- Not realizing in-batch sampling is non-uniform
+
+#### Q14.4 — Exploration basics
+`Level: Senior` · `Type: Concept` · `Time: ~8 min`
+
+**Ask:** Why does a recommender need explicit exploration, and when would you prefer epsilon-greedy over Thompson sampling despite Thompson's better regret?
+
+**Listen for:**
+
+- Logging policy determines learnable data; unexplored items stay unknown
+- Epsilon-greedy gives clean, known propensities useful for unbiased evaluation and training
+- Thompson needs a posterior; approximate posteriors in deep models are miscalibrated
+- Cost framing: exploration is a budget with a measurable short-term price
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+A greedy recommender only gathers labels on items it already ranks highly; estimates for everything else never improve, so the system converges to a self-confirming equilibrium (a classic bandit failure). Exploration buys information.
+
+Epsilon-greedy: with probability $\epsilon$ serve from a random or stratified pool. Regret is linear in $\epsilon T$, but the propensities are exactly known and independent of the model, which makes the exploration traffic a gold-standard dataset for: unbiased offline evaluation (replay, IPS with bounded weights), debiasing training (position/popularity bias estimation), and auditing. Thompson sampling probability-matches to the posterior and wastes little traffic on clearly bad arms, but (1) its propensities are implicit and must be estimated by Monte Carlo if needed for off-policy use, (2) with deep models the posterior is approximated (ensembles, dropout, last-layer Bayesian) and is often overconfident, so exploration collapses, (3) it is harder to reason about as a budget.
+
+A common production design uses both: a small uniform-random slice (e.g. 0.5-1% of impressions, or one slot in a feed) for data quality, plus uncertainty-driven exploration (Thompson or UCB bonus on fresh items) inside the main policy for efficiency. Exploration is still subject to integrity filters, and its cost is measured continuously with a holdout.
+
+</details>
+
+**Follow-ups:**
+
+- How do you set $\epsilon$? (Value of information versus measured engagement cost; often decided per surface with product.)
+- How do you explore in a slate without ruining the experience? (Restrict to lower positions, restrict pool to quality-filtered candidates.)
+
+**Red flags:**
+
+- "Exploration is unnecessary because we have a lot of data"
+- No mention of propensity logging
+
+#### Q14.5 — Back-of-envelope sizing for a recommendation funnel
+`Level: Foundations` · `Type: Math` · `Time: ~8 min`
+
+**Ask:** A home feed serves 50k peak QPS over a 200M-item corpus, with a 150 ms p99 server budget. Size each funnel stage — retrieval, pre-ranking, ranking, re-ranking — in candidates, latency and compute. Where does the money go?
+
+**Listen for:**
+
+- Uses fan-out × per-candidate cost per stage instead of quoting architecture names.
+- Sees that retrieval cost scales with corpus size (sublinearly, via ANN), while ranking cost scales with candidates × model FLOPs.
+- Leaves latency headroom for feature fetch and network, not just model inference.
+- Names the ranking stage as the main compute cost and the feature store as the main latency risk.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+**Candidate counts.** A typical shape is 200M → ~5–10k (retrieval, union of several sources) → ~500–1,000 (lightweight pre-ranker) → ~50–100 (heavy ranker) → ~20–30 shown (re-ranker). Each stage cuts the set by 10–100× and can spend 10–100× more per candidate than the stage before.
+
+**Latency budget (p99 150 ms).** A reasonable split:
+
+- Request parsing, user features, session context: ~15 ms.
+- Retrieval (several ANN sources run in parallel, plus merge and dedup): ~25 ms.
+- Candidate feature fetch (batched key-value lookups for ~1k items): ~20–30 ms. This is often the biggest tail risk.
+- Pre-ranking (two-tower dot product or small MLP over 1k items): ~10 ms.
+- Ranking (big multi-task model over ~100 items): ~30–40 ms.
+- Re-ranking, policy filters, logging: ~10 ms.
+- Network and slack: ~20 ms.
+
+**Compute.** Suppose the ranker costs 50 MFLOPs per candidate (a DLRM-style MLP with feature-interaction layers). Then:
+
+$$
+5\times10^4\ \text{QPS} \times 100\ \text{cand} \times 5\times10^7\ \text{FLOPs} = 2.5\times10^{14}\ \text{FLOP/s}
+$$
+
+That is 250 TFLOP/s sustained. At 30–40% utilisation on accelerators with ~300 dense TFLOP/s each, it needs only a handful of devices in theory. In practice ranking is memory-bandwidth and embedding-lookup bound, so plan for tens to hundreds of devices, or CPU fleets. A 10 MFLOP pre-ranker on 1k items costs about 5×10^14 FLOP/s, i.e. the same order as the ranker. That is why pre-rankers are kept tiny, or use a two-tower dot product (about 2d FLOPs per item).
+
+**Retrieval memory.** 200M items × 128 dims × 1 byte (int8 or PQ) ≈ 25.6 GB per replica, which fits in host RAM. With fp32 it would be 100 GB, which forces sharding. HNSW graph overhead adds roughly 32 neighbours × 4 bytes = 128 bytes per item, another ~25 GB. Product quantisation (PQ) or IVF-PQ reduces both.
+
+**Embedding tables.** Over a billion user and item IDs × 64 dims × 4 bytes is more than 256 GB. These tables, not the MLP weights, decide ranker serving topology: sharded parameter servers, or cached hot rows.
+
+**Where the money goes.** Ranking and pre-ranking inference plus the feature store usually make up 60–80% of serving cost. Retrieval is cheap per query but memory-heavy. Logging and training pipelines are a large fixed cost that people often leave out.
+
+**Levers if over budget:**
+
+- Shrink the ranker's candidate count, using the pre-ranker's recall@100 to show nothing is lost.
+- Cache user-side computation across candidates (the user tower runs once per request).
+- Distil the ranker into the pre-ranker.
+- Quantise embeddings.
+- Run early-exit or cascade ranking.
+
+</details>
+
+**Follow-ups:**
+
+- How would you check whether 100 candidates into the ranker is too few? (Measure how often the ranker's eventual top-10 would include items the pre-ranker cut, using a periodic shadow run on 1k candidates.)
+- What changes if p99 must drop to 80 ms?
+
+**Red flags:**
+
+- No numbers, or numbers that are off by more than 100×.
+- Ignores feature fetch and embedding-table memory.
+- Assumes retrieval is the dominant compute cost.
+
+#### Q14.6 — Offline evaluation splits and the leakage you did not see
+`Level: Foundations` · `Type: Coding` · `Time: ~10 min`
+
+**Ask:** Write a function that computes Recall@K and NDCG@K for a recommender from an interaction log. Then explain why the common "random 80/20 split" or "leave-last-one-out per user" setup can produce numbers that do not match production, and what split you would use instead.
+
+**Listen for:**
+
+- Correct NDCG with a log-2 discount and an ideal-DCG normaliser that is capped at min(K, number of relevant items).
+- Excludes items the user already saw in training from the ranked list, or deliberately chooses not to and says so.
+- Names temporal leakage: leave-last-out with per-user cut-offs lets the model train on interactions that happen after another user's test point, including future popularity.
+- Proposes a global time split (train before T, test after T), optionally with rolling windows.
+- Knows that sampled metrics (rank against 100 random negatives) are inconsistent with full-corpus ranking.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+```python
+import numpy as np
+
+def recall_ndcg_at_k(scores, train_items, test_items, k=10):
+    """scores: [n_users, n_items] model scores.
+    train_items / test_items: list of sets of item ids per user."""
+    recalls, ndcgs = [], []
+    discounts = 1.0 / np.log2(np.arange(2, k + 2))
+    for u in range(scores.shape[0]):
+        rel = test_items[u]
+        if not rel:
+            continue
+        s = scores[u].copy()
+        if train_items[u]:
+            s[list(train_items[u])] = -np.inf  # do not re-recommend seen items
+        top = np.argpartition(-s, k)[:k]
+        top = top[np.argsort(-s[top])]
+        hits = np.array([i in rel for i in top], dtype=float)
+        recalls.append(hits.sum() / min(len(rel), k))
+        idcg = discounts[: min(len(rel), k)].sum()
+        ndcgs.append((hits * discounts).sum() / idcg)
+    return float(np.mean(recalls)), float(np.mean(ndcgs))
+```
+
+Notes on the code:
+
+- Recall is divided by min(|rel|, K), so a perfect ranker can score 1.0. Some papers divide by |rel|. Say which convention you use.
+- Masking training items matches a "discover new items" surface. On re-consumption surfaces such as music or grocery, re-recommending is correct, so you should not mask.
+
+**Why random or leave-last-out splits mislead:**
+
+1. **Temporal leakage.** With leave-last-out, user A's test click might be on 3 March, while user B's training data runs until 30 June. The model learns that an item went viral in April and "predicts" A's March click from it. Popularity-heavy models gain the most from this. Published comparisons have shown that model rankings can flip when you move to a global time split (Ji et al., 2023, "A Critical Study on Data Leakage in Recommender System Offline Evaluation").
+2. **Random splits** leak in the same way and also break sequences. A sequential model sees the "future" items in its context.
+3. **Sampled metrics.** Ranking the positive against 100 random negatives does not preserve the order of methods under full ranking (Krichene and Rendle, 2020, "On Sampled Metrics for Item Recommendation"). Random negatives are mostly easy, so popularity-biased models look good.
+4. **Exposure bias.** The log only contains items the old policy chose to show. Offline metrics therefore reward imitating the old policy. This is a counterfactual problem, not a split problem. See [counterfactual evaluation](./30_causal_inference_beyond_ab_tests.md).
+
+**What I would use:**
+
+- A global cut-off T. Train on everything before T. Evaluate on interactions in [T, T + 1 day or 1 week], for users and items as they existed at T.
+- Report cold-start users and items as a separate slice.
+- Use rolling-origin evaluation over several values of T to get variance estimates.
+- Rank against the full corpus, or against the real retrieval candidate set when the model is a ranker.
+
+</details>
+
+**Follow-ups:**
+
+- Your NDCG rose 4% offline but the A/B test is flat. List three causes in order of likelihood. (Leakage or popularity, exposure bias, metric not aligned with the online objective. See [the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md).)
+- How do you evaluate a ranker that only ever sees about 500 retrieved candidates?
+
+**Red flags:**
+
+- An NDCG normaliser that does not use the ideal ordering.
+- Treats a random split as fine "because it is standard in papers".
+
+### Depth
+
+#### Q14.7 — MMR versus DPP
+`Level: Staff` · `Type: Math` · `Time: ~12 min`
+
+**Ask:** Compare MMR and DPP-based diversification. Show mathematically what each penalizes, and tell me which you would ship for a 20-item feed slate and why.
+
+**Listen for:**
+
+- MMR penalizes max pairwise similarity to selected set; DPP penalizes volume collapse of the whole set
+- $\det(L_Y) = \prod q_i^2 \det(S_Y)$ decomposition
+- Greedy MAP cost and incremental Cholesky
+- Practical: embedding quality for similarity matters more than the algorithm
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+MMR greedily adds $\arg\max_i \lambda\,\mathrm{rel}(i) - (1-\lambda)\max_{j\in S}\mathrm{sim}(i,j)$. It only looks at the nearest selected neighbor, so a candidate moderately similar to *many* selected items is not penalized more than one similar to one item. It is $O(KN)$ similarity evaluations, trivial to tune, easy to explain.
+
+DPP with $L = \mathrm{diag}(q) S \mathrm{diag}(q)$: $\log\det L_Y = 2\sum_{i\in Y}\log q_i + \log\det S_Y$. With $S_{ij} = \phi_i^\top \phi_j$ for unit vectors, $\det S_Y$ is the squared volume of the parallelepiped spanned by $\{\phi_i\}$; adding an item contributes the squared norm of its component orthogonal to the span of selected items (the Schur complement $S_{ii} - S_{i,Y} S_Y^{-1} S_{Y,i}$). So DPP penalizes redundancy against the *span* of the selection: an item that is a mix of two selected topics is penalized even if not close to either. Greedy MAP with incremental Cholesky costs $O(K^2 N)$; for $K=20$, $N=500$, that is around 200k operations, negligible.
+
+Trade-off knob: replace $q_i$ by $q_i^{\theta}$ or equivalently weight $\log\det S_Y$ by $1/\theta$-like factor; tune online. For a 20-item feed I would start with a DPP (or sliding-window DPP over the last $w$ positions, since users see a window, not the full slate) because joint redundancy matters in feeds, but I would insist that the real lever is the similarity embedding: if $\phi$ captures topic and creator and format, both methods work; if $\phi$ is a CTR-trained embedding that clusters by popularity, neither diversifies meaningfully. I would also check that diversity is measured by the same notion users perceive (creator, topic), validated by a long-term holdout since diversity wins usually show on 7-28 day retention, not day-1 clicks.
+
+</details>
+
+**Follow-ups:**
+
+- Why a sliding window? (Users perceive local redundancy; global DPP over 100 items over-constrains.)
+- How would you learn the kernel? (Maximum likelihood DPP learning on observed engaged sets, or tune parametric kernel by online experiments.)
+
+**Red flags:**
+
+- Thinking DPP sampling (not MAP) is used at serving
+- No position-window reasoning
+
+#### Q14.8 — Calibrated recommendations
+`Level: Staff` · `Type: Concept` · `Time: ~10 min`
+
+**Ask:** A user watches 70% documentaries and 30% comedies, yet their feed is 95% documentaries. Nothing is "broken". Explain why this happens even without a feedback loop, and how you would fix it.
+
+**Listen for:**
+
+- Accuracy-optimal top-K overrepresents majority interest (static amplification)
+- Steck's KL calibration objective with smoothing
+- Greedy re-ranking and the $\lambda$ trade-off
+- Measuring miscalibration and its long-term consequence
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+If each documentary has slightly higher predicted engagement than each comedy because the user's majority interest is documentaries, a ranking by score picks almost only documentaries. This is a property of top-K selection over a mixture: the list maximizes expected per-item engagement, not proportional representation. Over time, the feedback loop then makes history more homogeneous, but the first-order cause is static.
+
+Fix (Steck, 2018): let $p(g\mid u)$ be the genre distribution of the user's history (weighted by recency and engagement), $q(g \mid u)$ the distribution in the list (weighted by position if desired). Use $C_{KL} = \sum_g p(g\mid u) \log \frac{p(g\mid u)}{\tilde q(g\mid u)}$ with $\tilde q = (1-\beta) q + \beta p$, $\beta \approx 0.01$, to avoid division by zero. Re-rank greedily maximizing $(1-\lambda)\sum s(u,i) - \lambda C_{KL}$. With $\lambda$ small you lose little accuracy while recovering the minority interest.
+
+In production: compute $p$ over the dimensions that matter (topic, format, creator tier), handle items with multiple genres by fractional membership, and measure both miscalibration KL and long-horizon engagement. Expect a small short-term cost and a retention gain if the minority interest was real; if it was incidental (e.g. kid's account sharing), calibration can hurt — which is why account-sharing detection and session context interplay with calibration.
+
+</details>
+
+**Follow-ups:**
+
+- Should the target $p$ be the history, or a desired distribution? (Policy choice; history entrenches past exposure bias.)
+- How does this interact with DPP diversity? (Calibration targets proportions; diversity targets redundancy; they can be combined in one greedy objective.)
+
+**Red flags:**
+
+- Blaming only the feedback loop
+- Proposing random injection without targeted proportions
+
+#### Q14.9 — LinUCB from first principles
+`Level: Staff` · `Type: Math` · `Time: ~12 min`
+
+**Ask:** Derive the LinUCB selection rule. Where does the confidence bonus come from, and what would you change to make it work with a deep ranker?
+
+**Listen for:**
+
+- Ridge regression posterior/variance $x^\top A^{-1} x$
+- Optimism under uncertainty
+- Shared versus disjoint models
+- Neural adaptations: last-layer, ensembles, and their calibration limits
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+Assume $\mathbb{E}[r \mid x, a] = x^\top \theta_a$. Ridge estimate after observations $D_a$ (rows are contexts) and rewards $c_a$: $A_a = D_a^\top D_a + \lambda I$, $\hat\theta_a = A_a^{-1} D_a^\top c_a$. With Gaussian noise $\sigma^2$ and prior $\theta_a \sim \mathcal{N}(0, \sigma^2/\lambda\, I)$, the posterior is $\mathcal{N}(\hat\theta_a, \sigma^2 A_a^{-1})$, so the predicted mean reward for context $x$ has variance $\sigma^2 x^\top A_a^{-1} x$. Concentration (self-normalized bounds) gives, with high probability, $|x^\top(\hat\theta_a - \theta_a)| \le \alpha \sqrt{x^\top A_a^{-1} x}$. Optimism: choose the arm with the highest upper bound,
+
+$$
+a_t = \arg\max_a\; x^\top\hat\theta_a + \alpha\sqrt{x^\top A_a^{-1} x}
+$$
+
+Update $A_a \mathrel{+}= x x^\top$, $b_a \mathrel{+}= r x$ (Sherman-Morrison for $O(d^2)$ inverse updates). The bonus is large in directions of context space where the arm has little data; it shrinks like $1/\sqrt{n}$ along well-explored directions. Li et al. (2010) also proposed a hybrid model with shared features across arms, essential when arms (articles) churn.
+
+For a deep ranker: treat the penultimate embedding $\phi(x,a)$ as the context and keep a single shared Bayesian linear head with $A = \sum \phi\phi^\top + \lambda I$; bonus $\alpha\sqrt{\phi^\top A^{-1}\phi}$. Since $\phi$ changes when the network retrains, reset or recompute $A$ per model version. Alternatives: bootstrap ensembles (variance across heads), NeuralUCB with gradient features (expensive). Caveats: these uncertainties are not calibrated in an absolute sense; $\alpha$ must be tuned online; and with millions of items you only apply the bonus at the re-rank stage or to a fresh-item pool, not across the corpus.
+
+</details>
+
+**Follow-ups:**
+
+- Why does LinUCB with disjoint arms fail for news? (Arms are short-lived; no data sharing.)
+- How would you log propensities for a deterministic UCB policy? (You cannot directly; add randomization or log scores to reconstruct.)
+
+**Red flags:**
+
+- Bonus as a constant or decaying-by-time heuristic with no data dependence
+- Ignoring that deterministic policies break off-policy evaluation
+
+#### Q14.10 — Top-K off-policy correction
+`Level: Staff` · `Type: Math` · `Time: ~15 min`
+
+**Ask:** Walk me through how you would train a REINFORCE recommender policy from logged data produced by other systems that show K items at a time. Derive the top-K correction.
+
+**Listen for:**
+
+- Off-policy importance weight $\pi/\beta$, per-step rather than trajectory product
+- Estimating $\beta$ with a separate head and stop-gradient
+- Derivation of $\lambda_K = K(1-\pi)^{K-1}$
+- Variance control: capping, normalization
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+Policy $\pi_\theta(a\mid s) = \mathrm{softmax}(s^\top v_a / T)$ where $s$ is the user state from a sequence model. On-policy REINFORCE: $\nabla J = \mathbb{E}_\pi[R\, \nabla\log\pi(a\mid s)]$. Logs come from behavior $\beta$, so reweight: $\mathbb{E}_\beta[\frac{\pi(a\mid s)}{\beta(a\mid s)} R\, \nabla\log\pi]$. The exact trajectory-level weight is a product of per-step ratios, whose variance explodes; Chen et al. (2019) use the per-step ratio (a first-order approximation, biased but practical), then cap weights at $c$ and/or self-normalize.
+
+$\beta$ is unknown — production is a mixture of many systems. Learn $\hat\beta_{\theta'}(a\mid s)$ as a second softmax head on the same state, trained by maximum likelihood on logged actions, with gradients blocked from flowing into the shared state so the state is shaped by the policy objective only.
+
+Top-K: the system serves $K$ items; the user's reward is attributed to the item they engaged with. Approximate the slate as $K$ independent draws from $\pi$, so the probability $a$ appears is $\alpha_\theta(a\mid s) = 1 - (1-\pi_\theta(a\mid s))^K$. The objective becomes $\mathbb{E}_{\alpha}[R]$ and
+
+$$
+\nabla_\theta \alpha_\theta(a\mid s) = K(1-\pi_\theta)^{K-1}\nabla_\theta\pi_\theta = K(1-\pi_\theta)^{K-1}\pi_\theta\nabla_\theta\log\pi_\theta
+$$
+
+Combined with the off-policy correction the per-example gradient is
+
+$$
+\frac{\pi_\theta(a\mid s)}{\beta(a\mid s)}\; K(1-\pi_\theta(a\mid s))^{K-1}\; R\; \nabla_\theta\log\pi_\theta(a\mid s)
+$$
+
+Interpretation: when $\pi$ is tiny, the multiplier is about $K$, so rewarded items get pushed harder (they must enter the top K to matter); when $\pi \to 1$ the multiplier $\to 0$, so the model stops spending probability mass on an item already guaranteed a slot, freeing mass for others. This is why top-K corrected policies diversify better than plain REINFORCE.
+
+Rewards: discounted sum of future engagement within the trajectory (e.g. watch time). Serving: sample or take top-K from $\pi$ as one candidate source feeding the ranker — in the paper's deployment it was a candidate generator, not the final ranker.
+
+</details>
+
+**Follow-ups:**
+
+- What breaks if $\hat\beta$ is badly miscalibrated on rare items? (Huge weights; capping trades bias for variance; monitor effective sample size.)
+- How is this different from a supervised softmax on next engagement? (Supervised imitates $\beta$ weighted by reward; the correction undoes $\beta$'s exposure bias.)
+- Why might the online gain show up in long-term metrics but not day-1? (Reward horizon and exposure of less-explored items.)
+
+**Red flags:**
+
+- Using a trajectory-product weight without addressing variance
+- Not knowing $\beta$ must be estimated
+
+#### Q14.11 — Counterfactual evaluation in practice
+`Level: Staff` · `Type: Math` · `Time: ~12 min`
+
+**Ask:** Product wants offline evidence that a new feed policy beats production before launching an A/B test. What estimators would you use, what assumptions do they need, and when would you refuse to trust them?
+
+**Listen for:**
+
+- IPS/SNIPS/DR formulas and assumptions (overlap, correct propensities, no unobserved confounding)
+- Effective sample size as a diagnostic
+- Slate action space problems and additive assumptions
+- Positioning: a filter, not a launch criterion
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+IPS: $\hat V = \frac1n\sum w_i r_i$, $w_i = \pi(a_i\mid x_i)/\beta(a_i\mid x_i)$. Unbiased under (1) **overlap**: $\beta(a\mid x)>0$ whenever $\pi(a\mid x)>0$, (2) **correct logged propensities**, (3) rewards depend only on context and action (no interference across users or sessions). Variance scales with $\mathbb{E}[w^2]$. SNIPS normalizes by $\sum w_i$, trading tiny bias for big variance reduction and invariance to reward shifts. Doubly robust: $\frac1n\sum[\hat r(x_i,\pi) + w_i(r_i - \hat r(x_i,a_i))]$, consistent if either the reward model or propensities are right, and lower variance when $\hat r$ is good. Switch/clipped variants cap weights.
+
+Diagnostics: effective sample size $\frac{(\sum w)^2}{\sum w^2}$; if ESS is under ~1% of $n$, the estimate is noise. Check $\frac1n\sum w_i \approx 1$ (a necessary condition for correct propensities). Bootstrap confidence intervals.
+
+Refuse to trust when: production is deterministic (no overlap); the new policy moves slates far from production (ESS collapses); the action is a whole slate (combinatorial — need item-position decomposition such as pseudo-inverse estimators with additive-reward assumption, or position-based click models); the metric is long-horizon (rewards depend on future states shaped by the policy, so single-step OPE is biased); or there is two-sided interference (creator effects).
+
+Practical recipe: maintain a uniformly randomized exploration slice to have clean propensities; use DR with a learned reward model for ranking candidate policies; validate the estimator by checking its rank-correlation with past A/B outcomes; then A/B test the top few. Report offline estimates with intervals, never as point launches.
+
+</details>
+
+**Follow-ups:**
+
+- Why is the check $\frac1n\sum w_i\approx1$ useful? (Its expectation under $\beta$ is exactly 1 if propensities are right.)
+- How would you evaluate a re-ranker that only permutes the top 20? (Position-based model with estimated examination probabilities; interleaving online.)
+
+**Red flags:**
+
+- Using ranker scores as propensities without calibration
+- Treating OPE as a substitute for A/B tests
+
+#### Q14.12 — Cold-starting a new item type
+`Level: Staff` · `Type: Design` · `Time: ~12 min`
+
+**Ask:** Your platform launches a new content format (say, short audio clips) with zero interaction history. Design how these items get recommended in the first two weeks.
+
+**Listen for:**
+
+- Content-based representations aligned to the CF space
+- Dedicated candidate source and exploration budget with decaying boosts
+- Calibration of the ranker on a new distribution
+- Measuring success separately and protecting both the format and users
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+Phase 0 (before launch): build content encoders (audio embeddings, transcripts via speech-to-text, text encoder for title, creator features). Train a mapping from content features to the existing item-embedding space using items that have both (e.g. videos with audio tracks) so new items can be placed near similar warm items; or ensure the two-tower item tower accepts content features with ID embedding as an optional residual. Seed creator priors: creators of the new format often already exist on the platform.
+
+Phase 1 (launch): a dedicated candidate source (content-ANN from user's recent engagements plus a fresh-format pool) with a guaranteed quota; the ranker has a format feature but no data, so its predictions for the new format are uncalibrated — add a per-format calibration layer refit hourly from the exploration traffic, and an uncertainty bonus (Thompson on a per-item Beta posterior initialized from a content-based prior: $\alpha_0 = m\,\hat p_{\text{content}}$, $\beta_0 = m(1-\hat p_{\text{content}})$ with pseudo-count $m$). Restrict exposure to users with affinity signals (audio engagement, podcast listening) before broad rollout.
+
+Phase 2 (warm-up): as interactions accrue, ID embeddings learn; decay the boost as a function of impressions; retrain with format-balanced sampling; check the format's metrics separately (completion, skip, follow) because aggregate metrics will be dominated by incumbent formats. Guardrails: integrity classifiers for audio (new modality — likely weaker), impression floor per new creator, and a user-side holdout to measure the cost to engagement.
+
+Success: format reaches calibrated predictions (reliability curves within a few percent), the source's quota can be reduced without losing format engagement, and creator retention in the format is healthy.
+
+</details>
+
+**Follow-ups:**
+
+- How do you avoid the new format being judged by metrics designed for video? (Format-specific value-model terms; equivalence mapping of engagement.)
+- What if the format genuinely underperforms? (Decide based on long-term holdouts and strategic value; make the subsidy explicit.)
+
+**Red flags:**
+
+- "Just add a format feature and retrain"
+- No calibration or exploration plan
+
+#### Q14.13 — Semantic IDs instead of random item IDs
+`Level: Senior` · `Type: Design` · `Time: ~12 min`
+
+**Ask:** Your ranker and retrieval models use a hashed embedding per item ID. A colleague suggests replacing it with Semantic IDs: short codes learned from content embeddings with residual quantisation. Explain how Semantic IDs are built, what they buy you in a recommender (not only in generative retrieval), and what can go wrong.
+
+**Listen for:**
+
+- RQ-VAE or residual k-means turns a content embedding into a coarse-to-fine tuple of codes, for example 3–4 levels of 256 codes each.
+- Benefits: cold start through shared prefixes, much smaller embedding tables, fewer hash collisions, and a vocabulary that can be decoded autoregressively.
+- Costs: lost memorisation of item-specific behaviour, sensitivity to codebook collapse, and the need to version the code space when the content encoder changes.
+- Uses prefix n-gram or sum-of-level embeddings in the ranker, possibly together with a residual per-item ID embedding.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+**Construction.** Take a content embedding $x$ for each item, from text, image or a multimodal encoder, possibly fine-tuned on co-engagement. Residual quantisation then picks a code at each level from that level's codebook $C_l$:
+
+$$
+c_1 = \arg\min_k \lVert x - e^{(1)}_k \rVert,\quad r_1 = x - e^{(1)}_{c_1},\quad c_2 = \arg\min_k \lVert r_1 - e^{(2)}_k \rVert,\ \dots
+$$
+
+The codebooks are trained either as an RQ-VAE (reconstruction loss plus commitment loss) or with residual k-means. With 3 levels of 256 codes there are $256^3 \approx 1.7\times10^7$ possible tuples. A 4th "dedup" level separates items that collide. This is the TIGER recipe (Rajput et al., 2023, "Recommender Systems with Generative Retrieval"). Industrial reports from 2024–2025 use the same IDs inside discriminative rankers as well. Mechanics are covered in [generative retrieval](./09_generative_retrieval.md).
+
+**Using them in a ranker.** Replace the single item-ID embedding $E[\text{id}]$ with:
+
+$$
+v_{\text{item}} = \sum_{l} E_l[c_l] + \sum_{l} E'_{l}[(c_1,\dots,c_l)]
+$$
+
+The first sum is per-level unigram embeddings. The second is prefix n-gram embeddings, hashed into a fixed table. Prefix embeddings let items in the same semantic cluster share statistical strength. Singh et al. (2024, "Better Generalization with Semantic IDs") report that prefix-n-gram Semantic IDs match random-ID quality on head items and beat it on tail and cold items.
+
+**What it buys:**
+
+- **Cold start.** A new item gets a code from its content on day 0, and its prefix embeddings are already trained on similar items. A random ID starts as noise.
+- **Table size.** Instead of hundreds of millions of rows that churn, you get a bounded table of about 10^6–10^7 hashed prefix rows that stays stable as the catalogue grows.
+- **Fewer destructive collisions.** Hashing random IDs mixes unrelated items. Semantic prefixes mix similar ones, which is much less harmful.
+- **Generative decoding.** The same vocabulary lets a sequence model emit items token by token, and beam search with a trie keeps outputs valid.
+
+**What goes wrong:**
+
+1. **Lost memorisation.** Two near-duplicate items with very different engagement, such as the original and a re-upload, share most of their code. A head item's idiosyncratic CTR gets blurred. Common fix: keep a small per-item residual ID embedding for head items only (frequency-gated).
+2. **Codebook collapse.** A few codes absorb most items, and level-1 utilisation falls below about 30%. Monitor code usage entropy. Re-initialise dead codes from current residuals, and use k-means initialisation.
+3. **Encoder drift.** Retraining the content encoder reshuffles every code, so all downstream embeddings become invalid at once. Freeze the code space for each model generation, and migrate with a dual-write period.
+4. **Content–behaviour mismatch.** Purely content-based codes group items that look alike but are consumed differently. Fine-tune the encoder with a collaborative signal before quantising.
+
+**Verdict.** This is worth it where the catalogue churns fast or has a long tail (short video, marketplaces, news). The gain is small for a stable, head-heavy catalogue. Ship it as an added feature first, then consider replacing IDs.
+
+</details>
+
+**Follow-ups:**
+
+- How do you assign a code to an item uploaded 30 seconds ago, and what serving path does that need?
+- Semantic IDs improved tail recall but hurt head-item calibration. What do you change?
+
+**Red flags:**
+
+- Thinks a Semantic ID is just a k-means cluster ID, with no hierarchy and no residuals.
+- Ignores versioning when the encoder changes.
+
+#### Q14.14 — Offline AUC up, online flat: hunting training–serving skew
+`Level: Senior` · `Type: Debugging` · `Time: ~12 min`
+
+**Ask:** A new ranker adds a "user clicks on this creator in the last 1 hour" feature. Offline AUC goes up by +0.8 points, which is large. The A/B test shows no change in engagement. Calibration in the treatment arm has drifted: predicted CTR is 25% above observed. Walk me through the investigation.
+
+**Listen for:**
+
+- Suspects the new feature first, and specifically how the training value was computed compared with the serving value.
+- Point-in-time correctness: features computed in a backfill include the label click itself, or clicks after the impression.
+- Compares logged serving features with the offline features for the same impression IDs.
+- Checks freshness and latency: the serving path reads a value that is minutes stale, or defaults to 0 on timeout.
+- Fix: log features at serve time and train on the logged values (log-and-wait).
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+A large offline gain from one real-time count feature, no online gain, and over-prediction online together form the classic pattern of **label leakage through the feature**, combined with **serve-time staleness or defaults**.
+
+**Step 1: join on impression ID.** Take about 1M treatment impressions where the serving system logged the feature vector. Recompute the same feature through the offline training pipeline. Compare the two distributions:
+
+- If the offline value is systematically higher, especially with excess mass at ≥1 for positives, the backfill counts the labelled click itself. The window [t − 1h, t] was evaluated at event-processing time rather than at impression time, or the window end is inclusive and the click arrives within milliseconds.
+- If serving shows a spike at exactly 0, lookups are timing out or missing and a default is used. The model never saw that default in training.
+
+**Step 2: quantify the leak.** Train the model with only the new feature, offline. If the feature alone gets AUC around 0.75 on a task where the full model was at 0.78, it is almost certainly carrying label information. Compare AUC conditional on feature = 0 against feature > 0. A leaky feature looks like a near-oracle in the > 0 bucket.
+
+**Step 3: freshness.** Streaming counters, for example from Flink into a key-value store, often lag by 30 s to 5 min at p99. The impressions that matter most, mid-session after a click on the same creator, are exactly the ones where serving sees the stale value. Training saw the fresh value. Plot the serve-minus-offline difference against seconds since the user's last click.
+
+**Why calibration drifts upward.** In training the model learned "feature high → very likely click", partly from leaked labels. At serving, the feature is high in honest cases too (the user really clicked this creator 20 minutes ago). The model assigns those cases leakage-level confidence, but the true rate is lower. A 25% over-prediction is consistent with this.
+
+**Fixes, best first:**
+
+1. **Log-and-wait.** Train on feature values logged at serve time and joined to labels afterwards. Skew becomes impossible by construction. The cost: a new feature needs weeks of logging before you can train on it.
+2. If you must backfill, use **point-in-time joins**: a strict window end at impression time minus the expected serving lag. Simulate the serving lag explicitly.
+3. Make serving defaults explicit (a missing-value indicator), and include them in training at the observed rate.
+4. Add a standing **skew monitor**: per-feature PSI or KL divergence between logged and recomputed values on a daily sample. Alert at a threshold.
+
+**Generalise the lesson.** Any feature whose offline lift is far larger than its plausible causal value is guilty until proven innocent. A ranker that adds one count feature rarely gains more than 0.2 to 0.3 AUC points honestly. See [production ML systems](./22_production_ml_systems.md) for feature-store patterns.
+
+</details>
+
+**Follow-ups:**
+
+- Log-and-wait means a 3-week delay for every feature. How do you shorten it without leakage? (Shadow-log candidate features before the model uses them. Run streaming backfill with replayed event time and a watermark.)
+- Can skew go in the opposite direction, with online better than offline? When?
+
+**Red flags:**
+
+- Blames A/B test noise or novelty without checking the feature.
+- Proposes recalibrating with Platt scaling and shipping.
+
+### Staff
+
+#### Q14.15 — Debugging a popularity collapse
+`Level: Staff` · `Type: Debugging` · `Time: ~15 min`
+
+**Ask:** Over three months, the share of impressions going to the top 1% of items rose from 30% to 55%. Engagement is flat, creator complaints are up. Nobody shipped anything "about popularity". How do you investigate and what do you change?
+
+**Listen for:**
+
+- Treat as a feedback-loop problem; reconstruct the launch timeline anyway
+- Decompose by stage: retrieval source mix, ranker scores, re-ranker
+- Identify mechanisms: removed logQ, velocity features, label changes, exploration cuts
+- Fixes with measurement: exposure-aware training, exploration, constraints, long-term holdouts
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+First, quantify and localize. Compute the concentration (top-1% share, Gini of exposure) at each stage: retrieved candidates per source, ranker top-50, final served. If retrieved candidates are already concentrated, the issue is upstream; if the ranker concentrates a diverse candidate set, it is the ranker or value model; if re-ranking stopped diversifying, check its config. Plot the curve against the launch log of every stage (models, features, value-model weights, infra changes). Popularity creep is usually the sum of many small launches each individually "neutral" on engagement.
+
+Likely mechanisms: (1) a two-tower retrain that changed the negative sampling or dropped logQ correction; (2) a new real-time velocity feature ("CTR last hour") that creates a positive loop — popular gets exposure, exposure gets clicks, clicks raise the feature; (3) cuts to exploration traffic to recover engagement, which starved new items; (4) a label change (e.g. from completion to watch time) favoring long, established content; (5) retraining frequency increase that tightens the loop; (6) a candidate-quota change. Each has a test: ablate in a holdout and see whether concentration reverses.
+
+Why is engagement flat? Because concentration trades personalization for safe bets; the loss shows up in long-horizon metrics, new-creator survival, and catalog coverage, not day-1 engagement. Pull long-term holdout data (a cohort that has been on an old model for months) if available.
+
+Fixes: exposure-aware training (IPS-weighted or position/popularity debiasing tower), restore exploration with logged propensities, velocity features normalized by exposure (CTR rather than clicks, with Bayesian smoothing), a re-rank constraint or boost for under-exposed but high-predicted-quality items, and an explicit exposure-distribution guardrail in every launch review. Organizationally: make concentration a reported metric in the launch template so that the next drift is caught early.
+
+</details>
+
+**Follow-ups:**
+
+- How do you prove a velocity feature causes the loop? (Compare with a variant using exposure-normalized feature; simulate the loop offline.)
+- Product says "users like popular things". Your response? (Show long-term holdout and creator-side metrics; frame as marketplace health.)
+
+**Red flags:**
+
+- Jumping straight to "add diversity re-ranking" without localizing
+- No awareness that day-1 metrics will not show the cost
+
+#### Q14.16 — One model for many surfaces
+`Level: Staff` · `Type: Design` · `Time: ~15 min`
+
+**Ask:** You have five surfaces — home feed, related items, notifications, search-suggested items, and a new shopping tab — each with its own ranker. Leadership wants one model. Design it and tell me what can go wrong.
+
+**Listen for:**
+
+- Benefits (shared data for small surfaces, maintenance) versus negative transfer
+- Architectures: scenario feature, MMoE/PLE, STAR shared-times-specific weights, partitioned normalization
+- Label and objective differences per surface; calibration per surface
+- Rollout, ownership, and blast-radius concerns
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+Why unify: small surfaces (shopping tab, notifications) have sparse data; sharing user and item representations gives them transfer; one feature pipeline cuts skew and maintenance. Why not naively: the largest surface dominates gradients; label semantics differ (a notification "open" is not a feed "click"); feature availability differs (search has a query; notifications have no in-session context); latency budgets differ.
+
+Architecture: shared embedding tables and a shared user-sequence encoder; then scenario-aware layers. Options: (a) STAR-style FC layers, $W_{\text{eff}}^{(p)} = W \odot W_p$, $b^{(p)} = b + b_p$, initialized with $W_p = 1$ so each domain starts at the shared solution, plus **partitioned normalization** (per-domain BN statistics and affine parameters, because input statistics differ by surface) and an auxiliary small network on domain indicator features whose logit is added; (b) multi-gate mixture of experts with scenario-specific gates and towers (PLE adds scenario-specific experts to reduce negative transfer); (c) scenario-specific heads on a shared trunk (the minimal version). I would start with (c) plus per-scenario calibration and partitioned normalization, then move to STAR/PLE if negative transfer appears.
+
+Training: sample-balance scenarios (or loss-weight by inverse frequency with a temperature), per-scenario labels, and per-scenario evaluation. Calibrate per scenario post hoc (isotonic or Platt per surface), since each surface's value model consumes probabilities.
+
+What goes wrong: (1) negative transfer to the large surface — must show home feed is neutral or better; (2) coupling: one bad feature or a data outage now breaks five surfaces — needs per-scenario guardrails and the ability to fall back; (3) organizational: five teams now co-own one model; launches need a shared release train and per-surface sign-off; (4) iteration speed falls for small teams. I would insist on a governance model (model owners, per-surface eval gates) as part of the design.
+
+</details>
+
+**Follow-ups:**
+
+- How would you detect negative transfer? (Compare per-scenario metrics against single-scenario baselines; gradient-conflict diagnostics.)
+- A surface needs a feature others do not have. (Scenario-specific input towers; masking with learned defaults.)
+
+**Red flags:**
+
+- Single model with a scenario one-hot and nothing else
+- Ignoring the org/ownership dimension
+
+#### Q14.17 — Value model and creator-side objectives
+`Level: Staff` · `Type: Strategy` · `Time: ~15 min`
+
+**Ask:** Your feed ranks by a weighted sum of predicted click, watch time, like, share and hide. A new goal arrives: "grow new creators". How do you encode it, tune the weights, and measure success without fooling yourself?
+
+**Listen for:**
+
+- Value model weights are policy; tuning via online multi-objective search or constrained optimization
+- Creator goals as constraints with dual variables, not ad hoc boosts
+- Two-sided experiment design for creator outcomes (interference)
+- Guarding against Goodhart on creator metrics
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+Define the target precisely: e.g. "creators in their first 30 days who get at least 1,000 impressions and some positive engagement; and 90-day retention of new creators". Encode as a constraint: maximize consumer value $\sum_i V(u,i)$ subject to new-creator exposure share $\ge \tau$. Lagrangian relaxation gives a per-item boost $\mu\cdot\mathbb{1}[\text{new creator}]$ in score units, with $\mu$ adapted by a controller (dual ascent) to hit $\tau$ at the population level. This beats a hand-set boost because it auto-adjusts as supply changes. Better still, make the boost quality-aware: boost $\mu \cdot \hat p_{\text{positive}}$ so you subsidize promising new creators, not all of them.
+
+Tuning value weights overall: treat $w$ as hyperparameters with online Bayesian optimization over several A/B arms, with an explicit scalarization or with constraints (no regression on hides, integrity metrics). Keep the weights' semantics stable across ranker retrains by calibrating each head.
+
+Measurement: user-randomized A/B tests mismeasure creator outcomes, because treatment and control share creators — a boost in 10% of traffic yields only a fraction of the creator effect at 100%, and creators' responses (posting more) spill into control. Use creator-side randomization (randomize which new creators are eligible for the boost) for creator outcomes, and user-side randomization for consumer cost; or a two-sided/cluster design. Measure long-term: new-creator retention at 30/90 days, subsequent upload rates, and eventually consumer engagement with those creators unboosted.
+
+Goodhart risks: creators gaming "new" status (account recycling), low-quality content farmed for boosts, and a hidden consumer cost. Mitigate with integrity checks and decay boosts after creators prove themselves.
+
+</details>
+
+**Follow-ups:**
+
+- How do you pick $\tau$? (Leadership decision informed by marginal cost curves; present the Pareto frontier.)
+- What if boosting new creators cannibalizes mid-tier creators? (Measure exposure redistribution by tier; constrain the whole distribution, not one group.)
+
+**Red flags:**
+
+- Constant manual boost with no feedback control
+- User-side A/B only for creator outcomes
+
+#### Q14.18 — Real-time session adaptation
+`Level: Staff` · `Type: Design` · `Time: ~15 min`
+
+**Ask:** Users report that the feed "doesn't notice" when they binge a new topic within a session. Your models refresh user embeddings daily. Design the path to in-session adaptation within 5 seconds of an action.
+
+**Listen for:**
+
+- Streaming features and recent-sequence inputs rather than retraining
+- Train on logged serving-time features to avoid skew
+- Retrieval side: item-to-item from recent items, query-time user tower
+- Failure modes: stream lag, overreaction, negative feedback handling
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+The model does not need to retrain to adapt; it needs fresh inputs. Architecture:
+
+```mermaid
+flowchart LR
+  A[Client events] --> B[Event stream]
+  B --> C[Stream processor]
+  C --> D[Online feature store recent items counters]
+  D --> E[Retrieval user tower and item-to-item]
+  D --> F[Ranker sequence features]
+  F --> G[Serving logs with features]
+  G --> H[Training]
+```
+
+1. **Events** (impression, engagement, dwell, skip, hide) go to a stream with p99 ingestion under 1-2 s; a stream processor maintains per-user ring buffers of last N engaged item IDs with action types and timestamps, plus decayed topic counters; writes to a low-latency store.
+2. **Retrieval:** compute the user-tower embedding at request time from the fresh sequence (a light transformer or pooled recent-item embeddings), not from a daily batch; add item-to-item candidates seeded by the last few engagements; a short-term interest source boosted when the session diverges from the long-term profile.
+3. **Ranking:** add target-attention features between the candidate and the recent sequence (DIN-style) and session counters ("topic X engagements this session").
+4. **Training:** log the exact features served at request time and train on those logs, so training sees the same staleness distribution as serving.
+
+Failure modes and guards: if the stream lags, features silently fall back to stale values — expose a staleness feature so the model learns to rely less on stale inputs, and alert on lag. Over-reaction: one accidental click on a topic can flood the feed; use dwell-weighted signals and cap the short-term weight. Negative feedback ("not interested") must propagate faster than positive. Budget: the user tower at request time adds a few ms; the feature store read must fit p99 under ~10 ms.
+
+Measurement: session-level metrics (session length, within-session topic follow-through) and a dedicated "reactivity" offline eval replaying sessions.
+
+</details>
+
+**Follow-ups:**
+
+- How do you prevent the feed from becoming a single topic after a binge? (Calibrate between long- and short-term interest; diversity constraints.)
+- What is your rollback if the stream processor corrupts counters? (Versioned features, kill switch to batch features.)
+
+**Red flags:**
+
+- "Retrain the model every few minutes" as the main answer
+- No training-serving consistency plan
+
+#### Q14.19 — Should we replace the DLRM ranker with a generative sequential recommender?
+`Level: Staff` · `Type: Design` · `Time: ~15 min`
+
+**Ask:** Leadership has read the 2024 "generative recommender" results, where sequential transducers over raw user action histories beat feature-engineered DLRMs and showed scaling-law behaviour. You own a DLRM ranker with 800 hand-built features. Lay out how you would decide whether to migrate, what experiment would de-risk it, and how serving cost changes.
+
+**Listen for:**
+
+- Understands the change: from aggregated count features plus a pointwise MLP, to a long raw event sequence modelled by a transformer-like encoder, with candidates scored by target-aware attention.
+- Serving cost: sequence length L, with attention cost roughly quadratic in L. Notes KV or prefix caching of the user history across candidates and across requests.
+- Proposes an incremental path: a sequence-model embedding as a feature in DLRM, then a hybrid, then a possible replacement. Does not propose a big-bang rewrite.
+- Plans a compute-matched comparison and a scaling curve, not a single point.
+- Mentions what DLRM features carry that sequences may not: counters from other surfaces, content features, creator stats.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+**What actually changes.** Zhai et al. (2024, "Actions Speak Louder than Words: Trillion-Parameter Sequential Transducers for Generative Recommendations") recast ranking and retrieval as sequential transduction over a user's interleaved (item, action) history. They used the HSTU architecture (pointwise aggregated attention, no softmax normalisation, relative time bias), and reported quality that keeps improving with compute over several orders of magnitude. A tuned DLRM plateaus much earlier. Most of the gain comes from replacing lossy hand-built aggregates ("clicks on category X in 7 days") with the raw history, which the model aggregates itself.
+
+**Decision framework:**
+
+1. **Is the data shaped like the published wins?** You need long, dense histories (hundreds to thousands of events per active user) and a high-velocity catalogue. If the median user has 15 events, the sequence model has little to work with, and DLRM with good counters is close to optimal.
+2. **What do the 800 features carry that is not in the action sequence?** Cross-surface counters, item quality scores, creator stats, integrity signals. These must either become sequence tokens or side inputs. Otherwise you regress on exactly the signals the integrity team depends on.
+3. **Compute economics.** Target-aware attention over L history items for C candidates costs about $O(L^2 d)$ to encode the history once (cacheable) plus $O(C\,L\,d)$ for cross-attention. With L = 4,000, d = 512 and C = 500, encoding the history costs about $8\times10^{9}$ multiply-adds per layer, and cross-attention adds about $10^{9}$ more. With 8 layers that is about $1.5\times10^{11}$ FLOPs per request, compared with about $2.5\times10^{10}$ for a DLRM at 50 MFLOPs per candidate over 500 candidates. So the sequence model costs roughly 5–10× more, and the cost grows quadratically with L. You need: (a) caching of the encoded history, updated incrementally as events arrive; (b) the M-FALCON-style trick of batching many candidates against one shared history encoding; (c) sequence truncation or sampling (recent N plus a stochastic sample of older events).
+
+**De-risking plan:**
+
+- **Phase 0 (4–6 weeks).** Train the sequence model offline on the same labels. Plot quality against training FLOPs at 3–4 sizes, and compare against DLRM variants at matched compute. If the curves are not still rising at your largest affordable size, stop.
+- **Phase 1.** Feed the sequence model's user embedding (or its per-candidate score) into the existing DLRM as a feature. This captures perhaps half of the gain at a fraction of the serving cost. Run it as an A/B test.
+- **Phase 2.** Run a hybrid in which the sequence model ranks and a small set of DLRM features enter as side tokens. Prune hand-built features by ablation.
+- **Phase 3.** Full replacement only if Phase 2 beats Phase 1 by more than the extra serving cost is worth. Express this in a shared currency, such as engagement per 1k accelerator-hours.
+
+**Organisational cost.** Feature engineers become sequence and data engineers. Feature-store pipelines shrink, but event-log quality becomes critical: dedup, bot filtering, and consistent action taxonomies. Freshness moves from batch counters to streaming histories, which is a bigger infrastructure change than the model itself. See [user modeling](./13_user_modeling_and_embeddings.md) and [training infrastructure](./35_recsys_training_infrastructure.md).
+
+**Honest caveat.** Published scaling results come from a handful of very large platforms. Replications at mid-size companies show real but smaller gains, and the result is debated. Make the decision based on your own scaling curve.
+
+</details>
+
+**Follow-ups:**
+
+- The sequence model wins offline but costs 6× more to serve. How do you make the economic case, or shrink the cost? (Distil it, cache aggressively, apply it only on the top-100 after a cheap pre-ranker.)
+- How do you handle a user whose history is mostly from a different surface?
+
+**Red flags:**
+
+- Recommends a big-bang rewrite on the strength of the paper.
+- Cannot estimate the serving-cost change.
+
+#### Q14.20 — Engagement drops 3% right after a retrieval model refresh
+`Level: Staff` · `Type: Debugging` · `Time: ~15 min`
+
+**Ask:** Every week you retrain the two-tower retrieval model and rebuild the ANN index. This Tuesday, engagement fell about 3% within an hour of the push. Offline recall of the new model was +1%. There was no code change to the serving path. You are the incident lead. Walk me through the first hour, the root cause candidates, and the systemic fixes.
+
+**Listen for:**
+
+- Mitigation first: roll back to the previous model and index pair before diagnosing.
+- Suspects version skew between the query tower and the item index: the new user tower queries the old index, or the reverse, during or after the rollout.
+- Checks ANN health separately from model quality: recall of the new index against brute force, and embedding norm distribution.
+- Looks at candidate-source mix and the ranker's input distribution, because the downstream ranker was trained on the old retrieval distribution.
+- Proposes atomic versioned deployment, canary by retrieval-recall probes, and rank-stage robustness.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+**First 15 minutes: mitigate.** Roll back both artefacts together, the user-tower model and the item index, to last week's pair. If engagement recovers, the cause is in the refresh, not in traffic or seasonality. Freeze further pushes.
+
+**Root-cause candidates, by prior probability:**
+
+1. **Tower–index version skew.** Two-tower embeddings from separate training runs live in different, arbitrarily rotated spaces. A dot product between new-run user vectors and old-run item vectors is close to noise. This happens when:
+   - the index rebuild for a shard failed and served stale data;
+   - user embeddings are cached for 24 h in a feature store, so old user vectors meet the new index;
+   - model servers rolled faster than index shards.
+
+   Signature: the cosine similarity of top-retrieved items collapses, and engagement on that retrieval source drops sharply while other sources look fine. Check by tagging each request with (tower version, index version) and slicing engagement by the pair.
+2. **ANN degradation.** The new embeddings have a different norm or angle distribution. For example, a temperature change made them more anisotropic. IVF centroids trained on the old distribution, or HNSW parameters tuned for it, now give much lower recall. Measure recall@100 of the ANN against exact search on 10k sampled queries. A drop from 0.95 to 0.7 explains a lot even with a better model.
+3. **Downstream distribution shift.** Retrieval now returns a different mix: more tail items, or items in a new region of the catalogue. The ranker was trained on logs from the old retrieval and is poorly calibrated on this mix. Signature: retrieval-only offline metrics improve, but ranked-list metrics and the ranker's calibration on the new candidates worsen.
+4. **Training-data problem.** A logging bug last week (for example, a dropped event type) produced a model that looks fine on the equally broken offline evaluation set. Check whether the evaluation data came from the same broken pipeline.
+5. **Filter interaction.** New candidates fail integrity or availability filters at a higher rate, so fewer candidates survive and the list is backfilled with weak fallback items. Check the per-stage candidate-count funnel.
+
+**Diagnosis in the first hour.** Dashboard of the per-source funnel: candidates retrieved, candidates surviving filters, share of the final slate, and engagement per source. Then version-pair slicing. Then the ANN recall probe.
+
+**Systemic fixes:**
+
+- **Atomic versioning.** Tower and index share a model version ID. The serving layer refuses to query an index with a mismatched version and falls back to the previous pair. Caches are keyed by version.
+- **Pre-push canary.** Automated probes on held-out queries: ANN recall against brute force, overlap of top-K with the previous model (an alarm if Jaccard overlap is below roughly 0.2 without explanation), and the norm and anisotropy distribution.
+- **Shadow then 1% ramp** with an auto-rollback guardrail on engagement per retrieval source, not just overall engagement.
+- **Ranker robustness.** Include some exploration and other-source candidates in the ranker's training data, so it can cope with retrieval mix shifts. Or retrain the ranker on shadow-logged candidates from the new retrieval model before the push.
+- Optionally use **backward-compatible embeddings**: train the new item tower with a compatibility loss against the old space, so mixed versions degrade gracefully.
+
+See [ANN indexing](./07_ann_search_and_vector_indexing.md) and [production ML systems](./22_production_ml_systems.md).
+
+</details>
+
+**Follow-ups:**
+
+- Rollback fixed it. A week later the same model pushed atomically still loses 0.8%. Now what? (Candidate 3, the ranker–retrieval co-adaptation. Run an interleaving test with ranker retraining.)
+- How would you design compatible embeddings so that the index can be rebuilt lazily?
+
+**Red flags:**
+
+- Starts debugging before rolling back.
+- Assumes embeddings from two training runs are comparable.
+
+### Principal
+
+#### Q14.21 — Betting on long-term value optimization
+`Level: Principal` · `Type: Strategy` · `Time: ~20 min`
+
+**Ask:** Your CEO wants the recommender to optimize "long-term user satisfaction" instead of engagement. You have two years and a team of 30. What do you build, in what order, and what would make you stop?
+
+**Listen for:**
+
+- Operationalizing the goal: surveys, retention, return visits; surrogate validation across historical experiments
+- Infrastructure first: long-term holdouts, propensity logging, exploration
+- Staged bets from surrogate value terms to off-policy RL
+- Explicit kill criteria and how to communicate uncertainty
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+Year 0-0.5: **define and measure.** "Long-term satisfaction" must become a measurable outcome: blend of 28-day retention, return-visit frequency, and survey-based satisfaction (in-product micro-surveys, sampled with known propensities, debiased for response). Build the measurement backbone: (a) long-running holdouts (a small fraction of users frozen on a fixed policy for 6+ months) to detect slow effects; (b) a library of every past A/B test with short- and long-term outcomes. Train surrogate models predicting long-term outcomes from short-term signals; validate by how well the surrogate predicts long-term treatment effects *across experiments* (the right unit of validation), not across users.
+
+Year 0.5-1: **cheap wins via the value model.** Add heads predicting surrogate outcomes (survey "worth your time", return tomorrow) and reweight the value model; use the experiment library to pick weights that correlate with long-term effects. Fix known myopic incentives (clickbait demotion, regret signals like quick-back). Ship exploration and propensity logging across all candidate sources, because every later step requires them.
+
+Year 1-2: **policy learning.** Off-policy RL as a candidate source (REINFORCE with top-K correction and learned behavior policy), reward = discounted multi-day engagement or surrogate. Evaluate with long-term holdouts. In parallel, research on user-state simulators for offline policy iteration, with skepticism about sim-to-real gaps.
+
+Team shape: measurement/causal inference (6), value model and ranker (10), RL/candidate generation (8), infra for logging/streaming (6).
+
+Kill or pivot criteria: if surrogates do not predict long-term effects across experiments (rank correlation below an agreed bar), stop optimizing them and invest in direct long-term experiments instead; if RL candidate sources fail to beat supervised baselines in two consecutive long holdouts, park them. Communicate that long-term wins are smaller per launch, slower to read, and must be judged against holdouts; set expectations that day-1 metrics may dip.
+
+The thing nobody tells you: the hardest part is political, not technical — every short-term metric owner will feel the pain first. Get leadership to adopt the long-term metric in the launch criteria before the first model ships.
+
+</details>
+
+**Follow-ups:**
+
+- How do you protect long-term holdouts from contamination by shared infrastructure changes? (Hold out at the policy level, accept infra changes; document.)
+- Survey responses are biased toward engaged users. (Response-propensity modeling; incentives; stratified sampling.)
+
+**Red flags:**
+
+- Jumping directly to "deploy deep RL"
+- No validation of surrogates against experiments
+
+#### Q14.22 — Integrity as a constraint, not a weight
+`Level: Principal` · `Type: Strategy` · `Time: ~20 min`
+
+**Ask:** An internal audit finds that over two years, a series of individually small ranking launches increased the share of borderline content in feeds by 40%, each passing its launch review. As the principal for recommendations, what structural changes do you make?
+
+**Listen for:**
+
+- Diagnose the process failure: metrics that reward engagement, no cumulative guardrails
+- Constraints with budgets enforced in serving and in launch criteria
+- Measurement independence: integrity metrics owned outside the ranking team
+- Classifier quality, coverage of all sources, appeals and false positives
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+Root cause is structural: borderline content engages more on average, so any engagement-optimizing launch has a small positive gradient toward it; per-launch guardrails with noise-level thresholds (e.g. "no statistically significant increase") let a ratchet of small increases through. This is a cumulative-drift failure, analogous to popularity creep.
+
+Changes:
+
+1. **Encode integrity as a serving-time constraint:** a prevalence budget (e.g. borderline impressions at most $x\%$ per user-day and globally) enforced in re-ranking via dual variables. Launches can no longer buy engagement with borderline exposure because the constraint binds regardless of model.
+2. **Cumulative guardrails in launch review:** track the metric against a fixed long-term baseline (long holdout), not only per-launch deltas; require explicit sign-off when the cumulative budget is consumed.
+3. **Measurement independence:** prevalence measured by human-labeled samples of served impressions (stratified, with known sampling propensities), owned by the integrity org, not by the ranking team's classifier scores (which the ranker can implicitly learn to evade).
+4. **Coverage:** apply integrity filters to every candidate source including exploration and fresh pools; audit by source.
+5. **Objective hygiene:** add value-model terms for negative signals (hides, reports, regret surveys) so the optimizer's gradient no longer points toward borderline content.
+6. **Classifier lifecycle:** precision/recall monitoring per language and format, appeals for false positives (creator trust), retraining cadence tied to adversarial drift.
+
+Communicate the expected engagement cost transparently and get leadership to set the budget — this is a values decision. Then publish the metric internally so the drift is visible every quarter.
+
+</details>
+
+**Follow-ups:**
+
+- How do you handle languages where the classifier is weak? (Lower-confidence demotions, human review sampling, conservative budgets.)
+- How do you prevent the ranker from learning proxies for borderline content? (Constraint at serving makes proxies irrelevant; audit feature attributions.)
+
+**Red flags:**
+
+- "Add a negative weight to the borderline score" as the whole answer
+- Integrity measured by the same team's model scores
+
+#### Q14.23 — Platformizing recommendation across the company
+`Level: Principal` · `Type: Strategy` · `Time: ~20 min`
+
+**Ask:** The company has seven recommendation stacks built by different teams over eight years. You are asked to produce a three-year plan for a shared recommendation platform. What do you unify, what do you leave alone, and how do you avoid building a platform nobody adopts?
+
+**Listen for:**
+
+- Layering: data/logging contracts, feature and embedding infra, retrieval serving, training pipelines versus surface-specific modeling
+- Adoption strategy: start with a lighthouse customer, measurable wins, migration cost reduction
+- Build vs buy for ANN, feature stores, orchestration
+- Explicit non-goals and governance
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+Principle: unify what is **expensive and undifferentiated**, leave **modeling choices** to surfaces. Ranked by leverage:
+
+1. **Logging and data contract (year 1):** one impression/event schema with request IDs, served features, positions, propensities, model versions. This unlocks counterfactual learning, cross-surface training data, and consistent metrics. Highest leverage, least glamorous.
+2. **Feature and embedding infrastructure:** shared online/offline feature store with point-in-time correctness; shared user and item embeddings published as versioned products (see [User modeling and embeddings](./13_user_modeling_and_embeddings.md)) consumed by every surface.
+3. **Retrieval serving:** one ANN service (often buy or adopt open source for the index library, build the serving layer), one candidate-source framework with quotas and source attribution.
+4. **Training and evaluation pipelines:** standard trainers for two-tower and multi-task rankers, standard offline eval with counterfactual estimators, experiment library integration.
+5. **Leave alone:** value-model weights, surface-specific features, re-ranking policies, UX-coupled logic.
+
+Adoption: pick a lighthouse surface with pain (a small team spending most time on infra), deliver a measurable win (e.g. halved iteration time, metric gain from shared embeddings), and publish migration cost honestly. Build migration tooling (shadow mode, metric parity checks) and give teams a reason to move — shared embeddings that only exist on the platform, or the exploration/OPE stack. Never mandate migration before parity is proven; never freeze legacy stacks without a path.
+
+Build vs buy: buy or adopt for commodity (vector index libraries, stream processing, orchestration); build where your scale or semantics are unique (event schema, feature consistency, embedding versioning). Governance: platform team owns SLOs and APIs; surface teams own models; a design council resolves conflicts; metrics for the platform itself: adoption, iteration time, incidents, cost per QPS.
+
+Failure modes I would plan for: the platform becoming the bottleneck for all launches (mitigate with extension points), lowest-common-denominator abstractions that make the best team slower, and a second-system rewrite that never ships (mitigate by delivering year-1 value incrementally).
+
+</details>
+
+**Follow-ups:**
+
+- Two flagship teams refuse to migrate. (Find what they need; let them contribute modules; accept partial adoption.)
+- How do you measure platform ROI? (Iteration velocity, incident rate, infra cost, and attributed metric gains.)
+
+**Red flags:**
+
+- "One giant model for everything" as the plan
+- No adoption or governance strategy
+
+#### Q14.24 — Where LLMs belong in the recommendation stack: a three-year portfolio
+`Level: Principal` · `Type: Strategy` · `Time: ~20 min`
+
+**Ask:** Your CEO wants "LLM-powered recommendations" across the product, with a fixed budget of about 2,000 accelerators for three years. Your mature stack serves 1B requests per day. Where would you put LLMs in the stack, where would you deliberately not put them, and how would you sequence and measure the investment?
+
+**Listen for:**
+
+- Rejects "LLM ranks every request" on cost and latency grounds, with numbers.
+- Distinguishes offline or nearline LLM use (item understanding, labels, Semantic IDs, synthetic data) from online use (conversational or intent surfaces, slate explanation).
+- Ranks bets by expected value per unit of compute and by how reversible each bet is.
+- Identifies the platform pieces that outlive any single model: item understanding service, evaluation harness, LLM-as-judge with human calibration.
+- Talks about the org: who owns it, how wins are attributed, and when to kill a bet.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+**Cost reality first.** 1B requests per day is about 12k QPS on average and about 30k at peak. Online LLM scoring of 100 candidates at about 500 tokens each is 50k tokens per request, or 1.5×10^9 tokens per second at peak. That is orders of magnitude beyond 2,000 accelerators. So LLMs run **on items and on aggregated user state, offline or nearline, and online only on a small slice of traffic.**
+
+**Portfolio, in order of conviction:**
+
+1. **Item understanding (year 1, about 30% of budget).** Run a multimodal LLM once per item, plus on edits, to produce structured attributes, topic taxonomies, quality and integrity signals, and content embeddings. With 50M new items per day at about 2k tokens each, that is 10^11 tokens per day, or about 1.2M tokens per second. A distilled 7–8B model can serve that on a few hundred accelerators. This benefits cold start, retrieval, ranking features and integrity all at once. It is low risk, easy to measure through feature ablations, and reversible.
+2. **Semantic IDs and content-grounded retrieval (year 1–2).** Build on the item embeddings from bet 1. See [generative retrieval](./09_generative_retrieval.md). The main wins are cold start and tail coverage.
+3. **Labels and judges (year 1, about 10%).** Use LLM-as-judge for relevance, satisfaction and "regret" labels on sampled slates, calibrated against human raters every quarter. This gives a training signal beyond clicks and makes offline evaluation faster. The risk is the judge's own biases. Keep a human gold set and measure agreement with it.
+4. **User-intent summaries (year 2, about 20%).** A nearline LLM condenses long histories into natural-language or latent interest profiles, refreshed daily or per session, and these become ranker features. Spend compute on active users only. Value is less certain, so measure with holdouts.
+5. **Conversational and intent surfaces (year 2–3, about 20%).** These are explicit-intent entry points ("find me something like X but calmer") where a lower QPS justifies online LLM cost. Treat them as a product bet with its own success metrics, not a home-feed replacement.
+6. **Distillation into the core ranker (continuous, about 20%).** Distil LLM signals into the production DLRM or sequence model. This is how LLM value reaches the main 1B-request path at an affordable cost.
+
+**Where I would not put them:** per-request scoring of the main feed; replacing the ranker end-to-end (the evidence is weak and serving cost is 100× higher); and generating explanations for every impression (no measured value, real hallucination risk).
+
+**Measurement and governance:**
+
+- Each bet gets a pre-registered metric and a kill date.
+- Item understanding is judged by feature-ablation A/B tests.
+- Labels and judges are judged by agreement with humans and by downstream lift.
+- Conversational surfaces are judged by retention of the users who adopt them, with a long-term holdout.
+- Keep a 1% "no-LLM-signal" holdout for a year to measure total contribution and to guard against LLM features quietly homogenising content.
+
+**Org shape:** a small central LLM platform team owns item understanding, the judge harness and distillation tooling. Product recsys teams consume these as features. This avoids ten teams each fine-tuning their own 7B model. See [LLMs for search and recommendation](./19_llms_for_search_and_recommendation.md).
+
+**Multi-year view.** Inference costs fall by roughly 3–10× per year from hardware, distillation and quantisation. Design interfaces (an item-understanding API, user-profile features) so that, as costs fall, more of the work can move online without re-plumbing.
+
+</details>
+
+**Follow-ups:**
+
+- After 9 months, item understanding shows +0.4% engagement but the conversational surface shows nothing. Do you kill the conversational surface?
+- The board compares you with a competitor's "AI-native feed". How do you communicate a slower but compounding strategy?
+
+**Red flags:**
+
+- Proposes online LLM ranking for every request without cost numbers.
+- No kill criteria and no holdout, so LLM value cannot be falsified.
+
+#### Q14.25 — Regulation-ready recommenders: non-profiled feeds, user controls and audits
+`Level: Principal` · `Type: Strategy` · `Time: ~20 min`
+
+**Ask:** You run recommendations for a very large platform operating in the EU and other regulated markets. Regulation (for example the EU Digital Services Act) requires you to offer at least one feed option not based on profiling, to explain the main ranking parameters, to give users meaningful controls, and to support systemic-risk audits. Other jurisdictions are drafting similar rules. Design the multi-year technical and organisational response, and tell me what it costs the business.
+
+**Listen for:**
+
+- Treats compliance as an architecture problem, not a policy patch: the ranking pipeline is parameterised by a "personalisation mode" from end to end.
+- Defines what "not based on profiling" means technically: no personal history, inferred interests or cross-site signals, while contextual and aggregate signals are allowed.
+- User controls that actually change the model's inputs or objective, not cosmetic toggles, and measurement of whether they work.
+- Audit readiness: reproducible ranking, logged parameter snapshots, risk metrics computed by default.
+- Quantifies business impact and turns compliance infrastructure into product and quality advantages.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+**1. A personalisation mode as a first-class request attribute.** Each request carries a mode (`personalised`, `non_profiled`, and possibly `limited`, for example for minors). The mode controls:
+
+- which features may be read, enforced by an allow-list in the feature service rather than by convention inside each model;
+- which retrieval sources run (no user-tower ANN in `non_profiled`);
+- which model variant scores the candidates.
+
+If enforcement lives in the feature store and is logged, an auditor can verify it. Otherwise one team's "harmless" feature quietly leaks profiling.
+
+**2. A non-profiled feed that is actually good.** Allowed inputs, subject to legal review: coarse location or language, time, device, the current session's explicit query, and item-level aggregates (popularity, quality, freshness, follows the user explicitly chose, depending on the interpretation). Build it as a real product: a quality-weighted trending ranker with locality, diversity and freshness, plus the contextual-bandit exploration that needs no user state. Expect engagement 10–40% below the personalised feed for users who opt in. Opt-in rates have typically been low single-digit percentages, so the platform-level cost is small. A bad non-profiled feed, however, is a regulatory and reputational risk of its own ("malicious compliance").
+
+**3. Controls with causal teeth.** "Show less of this topic", "reset my recommendations", "hide this creator", and interest-category toggles must map onto concrete mechanisms:
+
+- hard filters at re-ranking;
+- down-weighting of history events in the sequence model's input;
+- a real state reset that cuts the user's history off from the user tower, not just a UI reset.
+
+Measure efficacy: after "show less of X", exposure to X should fall by at least an agreed amount within N requests. Run this continuously as an automated test. Mozilla-style audits have shown that controls on some platforms barely change exposure. Do not be that platform.
+
+**4. Transparency and audit infrastructure:**
+
+- **Versioned ranking snapshots.** Model versions, objective weights and policy rules, stored so that any past ranking can be replayed for an auditor.
+- **"Main parameters" documentation** generated from the real value model, for example the weights on watch time, likes and integrity penalties. Keeping it auto-generated stops it drifting from reality.
+- **Systemic-risk metrics computed by default:** exposure to borderline content by cohort (minors especially), concentration and diversity indices, amplification ratios of flagged categories compared with baseline. Sliced by the mode the user chose.
+- **Researcher data access** through privacy-preserving aggregate APIs with differential-privacy noise, rather than raw logs.
+
+**5. Organisation.** A recommender governance group made up of ML, legal, trust and safety, and policy owns the mode schema, the feature allow-lists and the risk-metric definitions. The design-review checklist for every new feature or objective asks: which modes may use it, what risk metrics could it move, and is it in the documented parameter set? Product teams keep shipping velocity because the guardrails are automated.
+
+**6. Cost and upside.**
+
+- Direct costs: engineering for the mode-aware pipeline (one-time, a few quarters), a second model family to maintain, and audit storage.
+- Engagement cost: small, given low opt-in.
+- Upside: user controls and the risk metrics become quality levers (fewer regretted sessions, better long-term retention). The same infrastructure also serves teen protections and advertiser brand-safety asks. Build it once, globally, rather than forking per jurisdiction. Forking multiplies cost with every new law.
+
+Related reading: [responsible AI](./33_responsible_ai_fairness_and_llm_security.md) and [causal inference](./30_causal_inference_beyond_ab_tests.md) for amplification measurement.
+
+</details>
+
+**Follow-ups:**
+
+- Legal says "follows" count as profiling in one market but not in another. How does the architecture absorb this without forking?
+- An auditor asks you to prove the feed does not amplify a category of harmful content. What counterfactual baseline do you use?
+
+**Red flags:**
+
+- Builds a deliberately poor chronological feed to discourage opt-in.
+- Treats controls as UI-only, with no measured effect on exposure.
+- Plans separate stacks per jurisdiction.
+
+## Case study / design exercise
+
+**Prompt.** Design the recommendation system for the home feed of a short-video platform with 300M daily active users, 2B videos (50M uploaded per day), and 4M active creators. The product goal for the next year is "grow daily active users while keeping new-creator retention above its current level and borderline-content prevalence below 0.1% of impressions".
+
+**Constraints and numbers.**
+
+- Peak 1.5M feed requests per second; each request returns 10 items; p99 latency budget 150 ms server-side.
+- Users swipe through on average 60 videos per session; signals: watch fraction, rewatch, like, share, follow, skip within 1 s, "not interested", report.
+- 20% of daily views go to videos less than 48 hours old.
+- Integrity classifiers exist for text and image; video-level classifier recall is about 80%.
+
+**Expected phases (30-45 min).**
+
+1. Clarify objectives and translate them into a value model plus constraints (5 min).
+2. Candidate generation portfolio with quotas, fresh-content handling (8 min).
+3. Ranking: multi-task heads, sequence features, real-time signals, calibration (8 min).
+4. Re-ranking: diversity, creator constraint, integrity budget, exploration slot (7 min).
+5. Feedback loops, logging, and evaluation: offline, counterfactual, A/B with long-term holdouts, creator-side experiments (7 min).
+6. Scaling and failure modes (5 min).
+
+| Area | Meets bar (Staff) | Exceeds bar (Principal) |
+|---|---|---|
+| Objectives | Value model with multiple heads and integrity guardrail | Constraints with dual-variable control; explicit plan to validate DAU surrogates; negotiates trade-offs with product |
+| Retrieval | Multiple sources incl. two-tower and fresh pool, logQ-aware | Source quotas tuned by marginal value; ranker-as-oracle recall; RL candidate source as a staged bet |
+| Ranking and re-ranking | Multi-task ranker, DPP/MMR diversity, calibration | Sliding-window DPP plus creator constraint plus exploration slot with propensities, all composed coherently |
+| Feedback loops | Mentions popularity bias and exploration | Quantifies loop risks, designs long-term holdouts, creator-side randomization |
+| Operations | Latency budget per stage, fallback paths | Cost model, cumulative-drift guardrails, governance of value-model changes |
+
+<details markdown="1">
+<summary>Reference solution sketch</summary>
+
+**Objectives.** DAU is slow and noisy; use surrogates: next-day return probability per user and session satisfaction (sampled surveys). Value model: $V = w_1 \hat p_{\text{watch}>50\%} + w_2 \widehat{\text{watch time}}^{\,\gamma} + w_3 \hat p_{\text{like}} + w_4 \hat p_{\text{share}} + w_5 \hat p_{\text{follow}} - w_6 \hat p_{\text{skip}} - w_7 \hat p_{\text{not interested}}$, plus a return-tomorrow head used as a multiplier tuned against long-term holdouts. Constraints: new-creator exposure share at least $\tau$ (dual variable $\mu_c$ controlled hourly); borderline prevalence at most 0.1% (dual $\mu_b$ plus a hard cap per session). Because classifier recall is 80%, set the internal threshold to target about 0.08% measured prevalence and verify via human-labeled impression samples.
+
+**Retrieval (about 5k candidates).** Sources: two-tower ANN on a request-time user tower over the last 200 events (2k); item-to-item from the last 10 engaged videos (1k); followed creators' recent uploads (500); fresh pool: videos under 48 h scored by a content-based two-tower variant with exploration bonus (800); trending by locale (300); off-policy REINFORCE source (400, staged). Integrity filter applied to all sources before merge. Index refresh: fresh videos inserted into the ANN within minutes (a small real-time index merged with the main index).
+
+**Pre-rank and rank.** Pre-rank: a small two-tower-like model scores 5k down to 500 in under 15 ms. Ranker: multi-task model (MMoE or PLE) with target attention over the last 1k events, real-time counters, creator features; per-head calibration. Cost: 500 candidates times about 50 MFLOPs is 25 GFLOPs per request, on GPU inference with batching.
+
+**Re-rank.** Sliding-window DPP (window 5) on topic/creator embeddings; at most 1 video per creator per 5; dual boosts for new creators; integrity demotion and cap; one exploration slot in positions 4-10 filled by Thompson sampling from the fresh pool, with propensity logged.
+
+**Logging and evaluation.** Log served features, positions, propensities. Offline: per-head AUC and calibration, recall of sources against ranker-as-oracle. OPE with DR on the exploration slice for re-rank changes. Online: user-randomized A/B for consumer metrics; creator-randomized boost eligibility for creator retention; a 1% long-term holdout refreshed annually; cumulative guardrails on concentration and prevalence.
+
+**Failure modes.** Stream lag (staleness-aware features, fallback), ANN index build failure (serve previous version), runaway velocity features, classifier outages (fail closed for fresh content: no unclassified video gets more than an exploration budget).
+
+</details>
+
+## Rapid-fire round
+
+1. Why is implicit ALS cost linear in nonzeros?
+2. What does "example age" do in the YouTube DNN paper?
+3. Sign of the logQ correction?
+4. MMR penalizes what, exactly?
+5. What does $\det(S_Y)$ measure geometrically?
+6. Why smooth $q$ in Steck's calibration KL?
+7. LinUCB bonus term?
+8. Top-K correction multiplier and its limits?
+9. SNIPS vs IPS in one line?
+10. What diagnostic tells you OPE is unreliable?
+11. Two distinct causes of filter bubbles?
+12. What is partitioned normalization in STAR?
+13. Why do creator experiments need creator-side randomization?
+14. Why must integrity filters run on exploration pools?
+15. Pixie's key trick for multi-pin queries?
+
+<details markdown="1">
+<summary>Answers</summary>
+
+1. $Y^\top C^u Y = Y^\top Y + Y^\top(C^u - I)Y$, and $C^u - I$ is nonzero only on observed items; $Y^\top Y$ is shared.
+2. Lets the model learn freshness preference from training-time age; set to zero (or slightly negative) at serving so predictions reflect "now".
+3. Subtract: $s(u,j) - \log Q(j)$.
+4. Maximum similarity of the candidate to any already-selected item, traded against relevance by $\lambda$.
+5. Squared volume of the parallelepiped spanned by the selected items' feature vectors.
+6. To keep KL finite when the list has zero mass on a genre in the user's profile.
+7. $\alpha\sqrt{x^\top A_a^{-1}x}$, the scaled predictive standard deviation.
+8. $K(1-\pi)^{K-1}$: about $K$ when $\pi \to 0$, about 0 when $\pi \to 1$.
+9. SNIPS normalizes by the sum of importance weights: small bias, much lower variance.
+10. Low effective sample size, or mean importance weight far from 1.
+11. Static amplification of majority interests by top-K selection; dynamic homogenization through the feedback loop.
+12. Domain-specific normalization statistics and affine parameters while sharing the rest of the network.
+13. Creators are shared between user-randomized arms, so effects are diluted and spill over.
+14. Exploration and fresh pools are exactly where newly uploaded violating content first gets exposure.
+15. Random walks with restart from each query pin, boosting nodes visited from multiple pins and early stopping.
+
+</details>
+
+## Preparation notes for candidates
+
+- **Derive, do not recite.** Practice deriving implicit ALS, logQ, LinUCB, top-K correction, and IPS/DR on paper until each takes under five minutes. Interviewers probe one level below the formula.
+- **Always close the loop.** For every design, state what gets logged, what propensities exist, and how the next model will be trained and evaluated. Candidates who stop at "serve the slate" cap at Senior.
+- **Separate objective from mechanism.** Practice articulating the value model and constraints before touching architecture.
+- **Know your numbers.** Candidate counts per stage, latency budgets, FLOPs per candidate, exploration fractions, holdout sizes.
+- **Build something small:** an implicit ALS plus two-tower plus MMR re-ranker on a public dataset (MovieLens, a public e-commerce session dataset), then simulate a feedback loop by retraining on your own recommendations and watching concentration rise. You will never forget the lesson.
+- **Common traps:** treating diversity as a day-1 metric, trusting OPE without ESS, and confusing calibration (Steck) with probability calibration of a classifier.
+
+## Further reading
+
+- Hu, Koren, Volinsky, 2008, *Collaborative Filtering for Implicit Feedback Datasets* — the implicit ALS derivation and confidence weighting.
+- Rendle et al., 2009, *BPR: Bayesian Personalized Ranking from Implicit Feedback* — pairwise ranking from implicit data.
+- Covington, Adams, Sargin, 2016, *Deep Neural Networks for YouTube Recommendations* — the canonical two-stage deep recommender and its practical lessons.
+- Yi et al., 2019, *Sampling-Bias-Corrected Neural Modeling for Large Corpus Item Recommendations* — logQ correction and streaming frequency estimation.
+- Eksombatchai et al., 2018, *Pixie: A System for Recommending 3+ Billion Items to 200+ Million Users in Real-Time* — graph random-walk retrieval at scale.
+- Carbonell and Goldstein, 1998, *The Use of MMR, Diversity-Based Reranking for Reordering Documents and Producing Summaries* — MMR.
+- Chen, Zhang, Zhou, 2018, *Fast Greedy MAP Inference for Determinantal Point Process to Improve Recommendation Diversity* — practical DPP inference.
+- Wilhelm et al., 2018, *Practical Diversified Recommendations on YouTube with Determinantal Point Processes* — DPP in production.
+- Steck, 2018, *Calibrated Recommendations* — the KL calibration objective and the static amplification argument.
+- Li, Chu, Langford, Schapire, 2010, *A Contextual-Bandit Approach to Personalized News Article Recommendation* — LinUCB and replay evaluation.
+- Chen et al., 2019, *Top-K Off-Policy Correction for a REINFORCE Recommender System* — off-policy RL in production recsys.
+- Ie et al., 2019, *SlateQ: A Tractable Decomposition for Reinforcement Learning with Recommendation Sets* — slate RL.
+- Sheng et al., 2021, *One Model to Serve All: Star Topology Adaptive Recommender for Multi-Domain CTR Prediction* — multi-scenario modeling.
+- Kang and McAuley, 2018, *Self-Attentive Sequential Recommendation* — SASRec.
+- Swaminathan et al., 2017, *Off-policy Evaluation for Slate Recommendation* — pseudo-inverse estimator.
+- Dudík, Langford, Li, 2011, *Doubly Robust Policy Evaluation and Learning* — DR estimators.
+
+[Contents](../README.md) | [Previous: User modeling](./13_user_modeling_and_embeddings.md) | [Next: Computational advertising](./15_computational_advertising.md)
