@@ -13,6 +13,8 @@ These are ML coding exercises, not algorithm puzzles. Each one is something a st
 
 Every reference solution ends with a quick self-check. The self-check is part of the answer: candidates who test their own code unprompted are showing the habit we are hiring for.
 
+For the general fundamentals that appear in almost every ML coding loop, such as a two-layer network with a hand-written backward pass, optimisers, normalisation layers, an autograd engine and a correct training loop, start with [Chapter 38: ML coding from scratch](../chapters/38_ml_coding_from_scratch.md). The exercises below build on those habits for retrieval, ranking and LLM work.
+
 ## How interviewers should use this appendix
 
 - **Pick one exercise matched to the team's domain** and one follow-up that escalates (numerical stability, vectorisation, or a production twist).

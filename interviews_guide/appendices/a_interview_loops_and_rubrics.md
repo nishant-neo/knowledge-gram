@@ -5,7 +5,7 @@ tags: [interviews, rubric, loops, hiring]
 
 # A. Interview loops and rubrics
 
-[Contents](../README.md) | [Previous: Interview formats](../chapters/37_interview_formats.md) | [Next: Formula sheet](./b_formula_sheet.md)
+[Contents](../README.md) | [Previous: ML coding from scratch](../chapters/38_ml_coding_from_scratch.md) | [Next: Formula sheet](./b_formula_sheet.md)
 
 > *A loop is an instrument. Calibrate it, or it will measure the interviewers.*
 
@@ -22,7 +22,7 @@ Each loop has five or six 60-minute rounds. Chapters in brackets are the primary
 | 1 | Retrieval depth: bi-encoders, negatives, ANN | [06](../chapters/06_bi_encoders_and_contrastive_learning.md), [07](../chapters/07_ann_search_and_vector_indexing.md) |
 | 2 | Rerankers and generative retrieval | [08](../chapters/08_cross_encoders_late_interaction_and_distillation.md), [09](../chapters/09_generative_retrieval.md) |
 | 3 | Maths and evaluation | [01](../chapters/01_probability_statistics_and_experimentation.md), [02](../chapters/02_linear_algebra_optimization_and_information_theory.md), [21](../chapters/21_evaluation_metrics_and_the_online_offline_gap.md) |
-| 4 | ML coding | [Appendix C](./c_coding_exercises.md) |
+| 4 | ML coding | [38](../chapters/38_ml_coding_from_scratch.md) fundamentals, then [Appendix C](./c_coding_exercises.md) |
 | 5 | System design | [23](../chapters/23_ml_system_design_cases.md) cases b, d or e |
 | 6 | Leadership | [24](../chapters/24_staff_and_principal_leadership.md) |
 
@@ -33,7 +33,7 @@ Each loop has five or six 60-minute rounds. Chapters in brackets are the primary
 | 1 | CTR modelling depth | [11](../chapters/11_ctr_prediction.md) |
 | 2 | CVR, multi-task, LTR | [10](../chapters/10_learning_to_rank.md), [12](../chapters/12_cvr_and_multi_task_learning.md) |
 | 3 | Ads economics or experimentation | [15](../chapters/15_computational_advertising.md), [01](../chapters/01_probability_statistics_and_experimentation.md) |
-| 4 | ML coding | [Appendix C](./c_coding_exercises.md) |
+| 4 | ML coding | [38](../chapters/38_ml_coding_from_scratch.md) fundamentals, then [Appendix C](./c_coding_exercises.md) |
 | 5 | System design | [23](../chapters/23_ml_system_design_cases.md) cases a or c |
 | 6 | Leadership | [24](../chapters/24_staff_and_principal_leadership.md) |
 
@@ -44,7 +44,7 @@ Each loop has five or six 60-minute rounds. Chapters in brackets are the primary
 | 1 | User modelling depth | [13](../chapters/13_user_modeling_and_embeddings.md) |
 | 2 | Recsys end to end | [14](../chapters/14_recommender_systems_end_to_end.md), [06](../chapters/06_bi_encoders_and_contrastive_learning.md) |
 | 3 | Deep learning and LLMs | [03](../chapters/03_deep_learning_fundamentals.md), [17](../chapters/17_transformers_and_llm_internals.md), [19](../chapters/19_llms_for_search_and_recommendation.md), [25](../chapters/25_graph_learning_and_knowledge_graphs.md), [26](../chapters/26_reinforcement_learning_for_recommendation.md) |
-| 4 | ML coding | [Appendix C](./c_coding_exercises.md) |
+| 4 | ML coding | [38](../chapters/38_ml_coding_from_scratch.md) fundamentals, then [Appendix C](./c_coding_exercises.md) |
 | 5 | System design | [23](../chapters/23_ml_system_design_cases.md) cases a, f or g |
 | 6 | Leadership | [24](../chapters/24_staff_and_principal_leadership.md) |
 

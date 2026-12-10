@@ -5,7 +5,7 @@ tags: [interviews, interview-formats, paper-critique, debugging, incident-analys
 
 # 37. Interview formats: paper critique, debugging and reverse design
 
-[Contents](../README.md) | [Previous: ML product sense and metric trees](./36_ml_product_sense_and_metric_trees.md) | [Next: Interview loops and rubrics](../appendices/a_interview_loops_and_rubrics.md)
+[Contents](../README.md) | [Previous: ML product sense and metric trees](./36_ml_product_sense_and_metric_trees.md) | [Next: ML coding from scratch](./38_ml_coding_from_scratch.md)
 
 > *Anyone can build the thing they were asked to build. The level shows when you hand them something already broken.*
 

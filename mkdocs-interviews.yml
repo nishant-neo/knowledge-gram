@@ -123,6 +123,8 @@ nav:
       - "36. ML product sense and metric trees": chapters/36_ml_product_sense_and_metric_trees.md
   - "Part IX: Interview formats":
       - "37. Paper critique, debugging and reverse design": chapters/37_interview_formats.md
+  - "Part X: Coding":
+      - "38. ML coding from scratch": chapters/38_ml_coding_from_scratch.md
   - Appendices:
       - "A. Interview loops and rubrics": appendices/a_interview_loops_and_rubrics.md
       - "B. Formula sheet": appendices/b_formula_sheet.md
