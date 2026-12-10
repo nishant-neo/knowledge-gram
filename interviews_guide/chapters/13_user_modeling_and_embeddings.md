@@ -504,7 +504,136 @@ flowchart LR
 
 **The debate.** Generative recommenders demand GPU serving, a new feature paradigm (many hand-crafted features are dropped in favour of raw sequences), and a large migration. Evidence outside a few companies is still limited. The author's view: the direction is right for sequence-rich products; the bet must be staged (for example, first as a feature or retrieval source alongside the existing ranker, then expanded as wins are proven).
 
-### 15. Privacy, consent and federated considerations
+### 15. Sequence modelling inside the ranker: BST, DSIN and TransAct
+
+**The idea in one sentence.** Rankers can model the user's action sequence *together with the candidate item*, which retrieval towers cannot, and modern rankers combine a short real-time sequence with longer batch-computed embeddings.
+
+**Building intuition.** A retrieval user tower must produce one vector before it knows the candidates, so it summarises the whole history blindly. A ranker scores perhaps 500 candidates that are already known. It can therefore ask a sharper question for each one: "given *this* candidate, which of the user's recent actions matter?" A user who watched cooking videos this morning and football highlights last night should have the cooking history weigh heavily when the candidate is a recipe video, and the football history when it is a match preview.
+
+**The family tree.** Most ranking-side sequence models are refinements of one idea, target attention, introduced by DIN and covered in [Chapter 11](./11_ctr_prediction.md):
+
+| Model | What it adds | Typical sequence length |
+| --- | --- | --- |
+| DIN (Zhou et al., 2018) | Attention from the candidate to each past behaviour, weights not normalised | Tens |
+| DIEN (Zhou et al., 2019) | A GRU over behaviours to model how interests evolve | Tens |
+| BST (Chen et al., 2019) | A Transformer over the behaviour sequence with the candidate appended, so behaviours also attend to each other | Tens |
+| DSIN (Feng et al., 2019) | Splits behaviour into sessions; self-attention within sessions, then a sequence model across sessions | Hundreds |
+| SIM, ETA, TWIN, TWIN-V2 | A cheap search over a lifelong history, then target attention over the retrieved subset (Section 7) | Thousands to hundreds of thousands |
+| TransAct (Xia et al., 2023) | A Transformer over the most recent real-time actions, combined with batch user embeddings | Around 100 recent actions |
+
+**TransAct and the hybrid pattern.** Pinterest's TransAct is a useful template because it is explicit about combining two time scales. A Transformer encodes the user's most recent actions, read from a real-time event stream, with each action's embedding fused with the candidate's embedding before the Transformer (*early fusion*), so the encoder is candidate-aware. Its output is combined with PinnerFormer embeddings (Section 8), which are computed daily in batch over a long horizon. The real-time branch captures what the user is doing right now; the batch branch captures stable taste. Pinterest reported that the combination beat either branch alone, and that the real-time branch was especially valuable for responsiveness within a session.
+
+The diagram below shows the hybrid pattern.
+
+```mermaid
+flowchart LR
+    E[Real-time event stream] --> R[Last 100 actions]
+    C[Candidate item] --> F[Early fusion with each action]
+    R --> F
+    F --> T[Transformer encoder]
+    B[Daily batch user embedding] --> M[Ranking model]
+    T --> M
+    X[Other features] --> M
+    M --> S[Score for this candidate]
+```
+
+**Why it matters in practice.** Candidate-aware sequence modelling is the single most reliable source of ranking gains in sequence-rich products, but its cost grows with *candidates times sequence length*. That is why production designs keep the real-time sequence short, use retrieval over history for the long tail (SIM, TWIN), or amortise the history computation across candidates (HSTU's M-FALCON, Section 14).
+
+### 16. Scaling the dense model: Wukong and recommendation scaling laws
+
+**The idea in one sentence.** For years recommendation models grew mainly by adding embedding-table rows, which does not follow the smooth scaling laws seen in language models; Wukong and HSTU are two different answers to "how do we make recommendation quality improve predictably with more compute?"
+
+**Building intuition.** A typical deep learning recommendation model (DLRM) might have a trillion parameters, but almost all of them sit in embedding tables, and each training example touches only a few hundred rows. The dense part, which does the actual reasoning, is often only tens of millions of parameters. Making tables bigger helps until every ID already has a row; after that, extra parameters add little. Language models instead scale *dense* compute, and their quality improves as a smooth power law. The question for recommendation is which dense component to scale, and whether it keeps paying off.
+
+**Wukong.** Meta's Wukong (Zang et al., 2024) scales the *feature-interaction* stack, the part of a ranker that combines features (as FM and DCN do; see [Chapter 11](./11_ctr_prediction.md)). Each Wukong layer has two blocks:
+
+- A **Factorization Machine Block** that computes pairwise interactions between all the current embeddings, like an FM, and maps the result to new embeddings.
+- A **Linear Compression Block** that linearly recombines the current embeddings, keeping lower-order information.
+
+Their outputs are concatenated and passed to the next layer, with residual connections and normalisation. Because each layer multiplies the existing interactions together again, stacking $l$ layers captures interactions of order up to $2^l$: four layers reach 16-way feature combinations. The paper reports that Wukong's quality keeps improving across more than two orders of magnitude of training compute, while earlier architectures such as DCN-v2 and AutoInt plateau. Its largest configurations use dense training compute per example in the same range as large language models.
+
+**Two different bets.**
+
+| | Wukong | HSTU |
+| --- | --- | --- |
+| What is scaled | The feature-interaction stack | A sequence model over the action stream |
+| Input | Many engineered and embedded features | Raw sequences of actions and items |
+| Fits into an existing DLRM | Yes, it replaces the interaction module | No, it replaces the feature paradigm |
+| Main cost driver | Dense FLOPs per example | Sequence length and candidates per request |
+
+**Scaling laws for sequential models.** Work on ID-based sequential recommenders (for example Zhang et al., 2024, *Scaling Law of Large Sequential Recommendation Models*) reports that, with careful training (techniques that stabilise deep, wide models), next-item prediction quality also improves predictably as models grow to hundreds of millions of dense parameters, with the largest gains on harder tasks such as cold-start and long-tail items.
+
+**A common confusion.** A scaling law fitted offline tells you how the *training loss* falls with compute. It does not guarantee that online metrics follow, and in recommendation the data distribution shifts daily. Use scaling curves to choose model size for a fixed budget, then confirm with online tests.
+
+### 17. The 2024-2025 wave: LLM-based and end-to-end generative recommenders
+
+**The idea in one sentence.** Several large companies now report production systems that either use language-model architectures directly over user histories or replace the multi-stage cascade with one generative model; the ideas are important, but most evidence comes from the companies that built them.
+
+**Building intuition.** HSTU (Section 14) showed that a single large sequence model can act as both user model and ranker. Three directions followed:
+
+- **Using LLMs as the sequence model.** **HLLM** (Chen et al., 2024, ByteDance) is hierarchical: an *item LLM* turns each item's text into an embedding, and a *user LLM* reads the sequence of those item embeddings and predicts the next item's embedding. Both start from pretrained language-model weights. Because items are represented by their content rather than by an ID, new items get useful embeddings immediately, which helps cold start. The cost is running a language model over every item and over long user sequences.
+- **Replacing the cascade.** **OneRec** (Kuaishou, 2025) generates the recommended items directly as sequences of semantic IDs (see [Chapter 9](./09_generative_retrieval.md)) with an encoder-decoder model with mixture-of-experts layers, instead of retrieving candidates and then ranking them. It then aligns the generator with a reward model trained on user feedback, using preference optimisation in the spirit of DPO (see [Chapter 18](./18_llm_training_and_alignment.md)). Kuaishou reported deploying it in its main short-video feed.
+- **Adapting generative models to ranking realities.** Meituan's **MTGR** (2025) builds on the HSTU architecture but keeps hand-crafted cross features, which pure sequence models drop and which matter a lot in local-services recommendation. ByteDance's **LONGER** (2025) targets very long sequences in industrial ranking, with techniques for compressing the sequence and caching computation at serving time.
+
+The diagram below places these approaches relative to the classic cascade.
+
+```mermaid
+flowchart TD
+    A[Classic cascade: retrieval, pre-ranking, ranking] --> B[Bigger sequence features inside the ranker: TWIN, TransAct]
+    A --> C[One sequence model as user model and ranker: HSTU, MTGR, LONGER]
+    C --> D[End-to-end generation of the item list: OneRec]
+    C --> E[LLM backbones over item content: HLLM]
+```
+
+**How to read these results.** The reported gains are real signals of direction, but treat them carefully:
+
+- Most results are from one company's traffic, with baselines and evaluation chosen by the authors.
+- Offline gains are often reported on metrics that do not transfer one-to-one to other products.
+- Serving cost is frequently the deciding factor and is reported less consistently than quality.
+
+The practical lesson for an interview is not to memorise every system, but to be able to say *which problem each one attacks*: cold start (content-based LLM items), cascade inconsistency (end-to-end generation), missing cross features (MTGR), or sequence length (LONGER, TWIN).
+
+### 18. Engineering user sequences in production
+
+**The idea in one sentence.** Most failures of sequence models in production come from how the sequences are built and served, not from the architecture.
+
+**Building training sequences without leakage.** A training example says "given the actions before time $t$, predict the action at $t$". The sequence must contain *only* events that the serving system would have seen at time $t$. Three common leaks:
+
+- **Logging delay ignored.** Events take minutes to reach the feature store. If training uses events up to the exact second, the model learns to rely on events it will not have at serving time. Build sequences with the same delay the production pipeline has.
+- **Future events through aggregates.** A "user's total watch count" computed over the whole day includes the future. Compute every aggregate as of time $t$ (point-in-time correctness; see [Chapter 22](./22_production_ml_systems.md)).
+- **The label in the sequence.** If the target interaction is also appended to the history before the example is built, the model sees the answer.
+
+**Time, not just position.** Positions tell the model the order of events, not the gaps between them. Two events one minute apart and two events one month apart look the same to a positional embedding. Add time-gap features (bucketed log of seconds since the previous event and since now), or a relative time bias in attention as HSTU does.
+
+**Jagged tensors.** Users have very different history lengths: a new user has 3 events, a heavy user 10,000. Padding every sequence to the maximum wastes most of the compute. Production systems store sequences as *jagged* tensors (a flat array of all events plus offsets marking where each user's sequence starts, like `EmbeddingBag` in [Chapter 38](./38_ml_coding_from_scratch.md)) and use kernels that operate on them directly.
+
+**Serving cost arithmetic.** Suppose a ranker runs a 4-layer Transformer of width $d = 256$ over a 1,000-event history, for 500 candidates per request, at 50,000 requests per second. A naive design that recomputes the history for every candidate costs roughly
+
+$$
+\text{FLOPs per request} \approx C \times 2 \times P_{\text{layer}} \times n_{\text{layers}} \times L
+$$
+
+where $C$ is the number of candidates, $P_{\text{layer}} \approx 12 d^2$ is the parameter count of one Transformer layer, and $L$ is the sequence length. That is $500 \times 2 \times 12 \times 256^2 \times 4 \times 1{,}000 \approx 3.1 \times 10^{12}$ FLOPs per request, ignoring attention, or about $1.6 \times 10^{17}$ FLOPs per second at 50,000 requests per second: hundreds of high-end GPUs for this one model. Encoding the history once per request and letting candidates attend to the cached result divides the history cost by $C = 500$. This is why amortisation (M-FALCON, Section 14) and caching are not optimisations but prerequisites.
+
+**Incremental state.** Most users add only a few events between requests. Caching each user's encoded history (for example the attention keys and values) and processing only the new events turns per-request cost from proportional to $L$ into proportional to the number of new events. The cache needs an eviction policy and must be invalidated whenever the model version changes.
+
+The diagram below shows the request path with caching.
+
+```mermaid
+flowchart LR
+    Q[Request] --> K{Cached user state for this model version?}
+    K -->|yes| N[Encode only new events]
+    K -->|no| F[Encode full history]
+    N --> S[Updated user state]
+    F --> S
+    S --> W[Write back to cache]
+    S --> A[Score candidates against user state]
+    A --> O[Ranked results]
+```
+
+**Why it matters in practice.** Sequence models fail quietly when training and serving sequences differ: offline metrics look excellent and online results are flat. Q13.14 covers that pattern; the checks above prevent most of it.
+
+### 19. Privacy, consent and federated considerations
 
 **The idea in one sentence.** A user embedding is personal data derived from behaviour, so it can leak sensitive attributes, must respect consent and deletion, and may need privacy-preserving training.
 
@@ -534,7 +663,7 @@ flowchart LR
     P --> M[Retrain or unlearn models per policy]
 ```
 
-### 16. Evaluating user embeddings
+### 20. Evaluating user embeddings
 
 **The idea in one sentence.** The only evaluation that ultimately matters is the improvement an embedding gives to the models that consume it, but intrinsic metrics, probes, stability and coverage checks tell you why, and leakage traps can make all of them lie.
 
@@ -544,7 +673,7 @@ flowchart LR
 
 - **Downstream tasks**: plug the embedding into consumer models (retrieval recall, ranking NE, normalised entropy) and measure deltas. This is the only evaluation that ultimately matters.
 - **Intrinsic future-action prediction**: recall@k of future engagements within a horizon, on a strict temporal split (train before time $T$, evaluate on actions after $T$), with users disjoint or not depending on the claim (disjoint users test generalisation to unseen users; shared users test prediction of the future for known users).
-- **Probes**: linear probes for interpretable attributes (topics, lifecycle stage) to understand what the embedding contains; also used for privacy audits (Section 15).
+- **Probes**: linear probes for interpretable attributes (topics, lifecycle stage) to understand what the embedding contains; also used for privacy audits (Section 19).
 - **Stability**: day-over-day cosine drift and nearest-neighbour overlap. Consumers hate embeddings that rotate every retrain, because their models were trained on the old coordinates.
 - **Coverage and fairness**: quality by activity level, region, and new versus tenured users.
 
@@ -580,6 +709,8 @@ flowchart LR
 - Multi-interest models (MIND, ComiRec, PinnerSage) fix the "midpoint" problem at the cost of K ANN queries, score normalisation and dominance control.
 - Match the training horizon to the refresh period, as PinnerFormer does with its dense all-action loss over a 14 to 28 day window.
 - Combine freshness levels: daily batch embeddings, streaming features and a request-time short-term encoder; long sequences need truncation, compression, retrieval or KV caching, and generative recommenders such as HSTU push this furthest.
+- In the ranker, combine a short candidate-aware real-time sequence with long-horizon batch embeddings (TransAct), and scale dense compute deliberately: interactions (Wukong) or sequences (HSTU), judged by online results, not offline curves alone.
+- Newer systems (HLLM, OneRec, MTGR, LONGER) each attack a specific problem: cold start, cascade inconsistency, missing cross features or sequence length; most serving cost is avoided only by amortising and caching the history.
 - Evaluate by downstream deltas on strict temporal splits, check stability and coverage, avoid sampled metrics, and treat embeddings as personal data subject to consent and deletion.
 
 ## Question bank
@@ -827,9 +958,84 @@ Practical note: target attention needs the history item embeddings to share a sp
 - No mention of multi-interest collapse under mean pooling.
 - Treating attention as free without any cost estimate.
 
+#### Q13.7 — Building training sequences without leakage
+`Level: Foundations` · `Type: Debugging` · `Time: ~10 min`
+
+**Ask:** You are building training examples for a next-item sequence model from an interaction log. Walk me through how you construct each example, and name three ways the sequence can accidentally contain information the serving system would not have.
+
+**Listen for:**
+
+- Each example is "events strictly before time $t$ predict the event at $t$", built with the same cut-off the serving system sees.
+- Logging and feature-pipeline delay reproduced in training.
+- Point-in-time correctness for aggregates attached to events.
+- The target event never appearing in its own history, and a temporal train-test split.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+A training example pairs a history with a target: the history is every event for that user with a timestamp before $t$ (minus whatever the serving system could not yet see), and the target is the event at $t$. For a causal model such as SASRec, one sequence yields many such examples at once, one per position. The rule that keeps it honest is that **every input must be reconstructible from what the production system knew at the moment of the request**.
+
+Three common leaks:
+
+1. **Ignoring pipeline delay.** If events take five minutes to reach the feature store, the serving model never sees the last five minutes of activity. Training on histories that include them teaches the model to rely on the most predictive events of all, the immediately preceding ones, which it will not have online. Reproduce the delay when building training histories.
+2. **Aggregates computed over the whole day.** Attaching "number of times the user watched this creator today" to an event, computed at the end of the day, includes future events. Compute aggregates as of the event's timestamp.
+3. **The target inside the history.** A bug that appends the current interaction before building the example lets the model read the answer. Offline metrics become spectacular and online results are flat.
+
+Finally, split train and test **by time** (train on everything before a date, test after it), not by randomly holding out events, or the model is evaluated on the past using the future.
+
+</details>
+
+**Follow-ups:**
+
+- How would you detect such a leak after the fact? *(Offline metrics far better than any comparable model; a large drop when you add an artificial delay to the inputs; feature-importance analysis dominated by the most recent event.)*
+- Is leave-one-out evaluation (the last item of each user as test) safe? *(It is time-ordered per user but not globally: test events of one user can precede training events of another, leaking global trends such as newly popular items.)*
+
+**Red flags:**
+
+- Random splits of events for a sequential model.
+- No awareness that the production pipeline has a delay.
+
+#### Q13.8 — Softmax attention versus HSTU's pointwise attention
+`Level: Foundations` · `Type: Concept` · `Time: ~10 min`
+
+**Ask:** HSTU replaces softmax-normalised attention weights with pointwise SiLU-activated weights. Using a small example, explain what information softmax attention throws away in a user-history model, and why the authors made this change.
+
+**Listen for:**
+
+- Softmax weights always sum to 1, so the output is a weighted *average*.
+- An average cannot express *how much* relevant history there is.
+- Pointwise weights produce a weighted *sum* whose size grows with the amount of relevant evidence, as DIN's unnormalised weights do.
+- Awareness of the trade-off: unnormalised sums need normalisation elsewhere to stay stable.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+Softmax attention computes weights $w_j = e^{s_j} / \sum_k e^{s_k}$ over the history, so they always sum to 1 and the output $\sum_j w_j v_j$ is a weighted average of the value vectors $v_j$.
+
+Consider two users and a candidate cooking video. User A has 1 cooking video among 100 history events; user B has 30. Suppose cooking events get a score of 3 and other events a score of 0, and every cooking event has the same value vector $v_c$.
+
+- With softmax, user A's weight on cooking is $e^3 / (e^3 + 99) \approx 0.17$ and user B's is $30 e^3 / (30 e^3 + 70) \approx 0.90$. The output differs, but only through the *proportion* of cooking events in the history.
+- Now give user A only 6 events, 1 of them cooking: the weight on cooking becomes $e^3 / (e^3 + 5) \approx 0.80$, almost the same as user B, even though B has thirty times more evidence.
+
+Softmax answers "what fraction of the history looks relevant?" but not "how much relevant history is there?". For recommendation, the absolute amount is a strong signal: thirty cooking sessions mean much more than one. DIN made the same argument and used unnormalised weights for target attention.
+
+HSTU computes weights pointwise, for example $w_j = \mathrm{SiLU}(s_j)$, without dividing by a sum, so the output is a weighted *sum* that grows with the amount of relevant evidence. The paper also argues this suits non-stationary item vocabularies better than softmax. The trade-off is that the output scale now depends on history length, so the architecture needs normalisation (HSTU normalises the attention output) and care with very long sequences.
+
+</details>
+
+**Follow-ups:**
+
+- Does this matter for language models? *(Less: language modelling benefits from a well-calibrated distribution over context positions, and the amount of relevant context is less informative.)*
+- What would you check if you switched an existing ranker to pointwise attention? *(Output scale against history length, training stability, and gains sliced by user activity level.)*
+
+**Red flags:**
+
+- Believing softmax attention can count relevant events.
+- Missing the stability implications of unnormalised sums.
+
 ### Depth
 
-#### Q13.7 — Multi-interest retrieval
+#### Q13.9 — Multi-interest retrieval
 `Level: Senior` · `Type: Concept | Design` · `Time: ~15 min`
 
 **Ask:** Explain why a single user vector is a problem for retrieval, describe how MIND or ComiRec produce multiple interests and how they are trained, and design how you would serve them.
@@ -864,7 +1070,7 @@ Serving: each of $K$ vectors issues an ANN query for top $M$ (e.g. $K=4$, $M=200
 
 - Merges by raw score without considering norms.
 
-#### Q13.8 — Short-term and long-term interests
+#### Q13.10 — Short-term and long-term interests
 `Level: Senior` · `Type: Design` · `Time: ~15 min`
 
 **Ask:** Design a user representation for a short-video feed that captures both what the user is into right now and their stable tastes, under a 15 ms user-side latency budget.
@@ -895,14 +1101,14 @@ Latency: KV fetch 2 ms, streaming fetch 2 ms (in parallel), encoder 1 to 3 ms, f
 
 **Follow-ups:**
 
-- What if the long-term embedding version changes while the short-term model is trained against the old one? (Version pinning, co-training or adapters; see Q13.16.)
+- What if the long-term embedding version changes while the short-term model is trained against the old one? (Version pinning, co-training or adapters; see Q13.20.)
 - How do you encode time between events? (Log-bucketed deltas as embeddings, or relative time bias in attention.)
 
 **Red flags:**
 
 - Using the current day's long-term embedding in training (leakage).
 
-#### Q13.9 — PinnerFormer's dense all-action loss
+#### Q13.11 — PinnerFormer's dense all-action loss
 `Level: Senior` · `Type: Concept | Math` · `Time: ~15 min`
 
 **Ask:** Why would a user embedding computed once a day be trained to predict all actions over the next several weeks rather than the next action? Write the loss.
@@ -939,7 +1145,7 @@ with negatives $\mathcal{N}$ from in-batch and random samples. The causal Transf
 
 - Cannot connect the objective to the refresh cadence.
 
-#### Q13.10 — LightGCN and graph-based user embeddings
+#### Q13.12 — LightGCN and graph-based user embeddings
 `Level: Senior` · `Type: Math | Concept` · `Time: ~15 min`
 
 **Ask:** Write LightGCN's propagation in matrix form. Why did removing non-linearities and transforms help? What are the production obstacles to graph-based user embeddings?
@@ -977,7 +1183,7 @@ Production obstacles: (1) the graph changes constantly; full propagation is a ba
 
 - Cannot write the normalised adjacency.
 
-#### Q13.11 — Evaluating a user embedding
+#### Q13.13 — Evaluating a user embedding
 `Level: Senior` · `Type: Concept` · `Time: ~15 min`
 
 **Ask:** You have trained a new general-purpose user embedding. Five teams might consume it. How do you evaluate it before asking them to adopt it?
@@ -1013,7 +1219,7 @@ Pitfalls: features computed with future data (popularity counts over the full wi
 
 - Only reports intrinsic recall.
 
-#### Q13.12 — Sequence model wins offline, loses online
+#### Q13.14 — Sequence model wins offline, loses online
 `Level: Senior` · `Type: Debugging` · `Time: ~15 min`
 
 **Ask:** You replaced a pooled-history user feature with a transformer over the last 200 actions. Offline AUC rose by 1.2 points, a very large gain. Online, the A/B test is flat to slightly negative. Walk me through how you would find the cause.
@@ -1057,7 +1263,7 @@ The fastest single test is the replay: score the logged online requests with bot
 - Not asking how the training sequence is joined to the label timestamp.
 - Accepting a large offline gain without suspicion.
 
-#### Q13.13 — Retraining breaks every downstream consumer
+#### Q13.15 — Retraining breaks every downstream consumer
 `Level: Senior` · `Type: Debugging | Design` · `Time: ~15 min`
 
 **Ask:** Your team retrains the shared user-embedding model weekly. After this week's retrain, three downstream rankers that consume the embedding as a feature dropped 2-4% in online metrics, even though the new embedding is better on your own evaluation. Explain why and how you would make retrains safe.
@@ -1107,9 +1313,89 @@ For a shared platform, I combine warm starts, versioning with a deprecation wind
 - Not knowing that dot-product losses are rotation-invariant.
 - Proposing that all consumers simply retrain every week, with no coordination cost.
 
+#### Q13.16 — Adding a real-time action sequence to a ranker
+`Level: Senior` · `Type: Design` · `Time: ~15 min`
+
+**Ask:** Your feed ranker uses a daily batch user embedding and hundreds of aggregated features. Product wants the feed to react within a session: if a user engages with three gardening posts, the next refresh should show more gardening. Design the addition of a real-time action sequence to the ranker, in the spirit of Pinterest's TransAct.
+
+**Listen for:**
+
+- A short sequence of recent actions (with action type and time) read from a streaming store at request time.
+- Candidate-aware encoding (early fusion of the candidate with each action, or target attention), not just a pooled recent-history vector.
+- Keeping the batch embedding for long-term taste and combining both.
+- Latency and cost: sequence length, candidate count, and what can be computed once per request.
+- Training-serving consistency for the streamed events.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+**Data path.** Write every user action (item ID, action type such as click, save, hide, dwell bucket, timestamp) to a low-latency store keyed by user, keeping the most recent $N$ actions, with $N$ around 100. At request time, read the list in one lookup. In training, rebuild the same list from logs with the same cut-off and delay as production, or offline gains will not transfer.
+
+**Encoding.** For each action, build a token from the item embedding, an action-type embedding and a time-gap bucket. Make the encoder **candidate-aware**: TransAct concatenates the candidate's embedding to every action token before a small Transformer (early fusion), so the same history is read differently for a gardening candidate and a cooking one. A cheaper alternative is DIN-style target attention from the candidate over the action tokens. Pool the encoder output (for example, max-pooling plus the most recent few positions) into a vector for the ranker.
+
+**Combining time scales.** Keep the daily batch embedding: it encodes stable taste over weeks, and the real-time branch encodes the current session. Feed both to the ranker. Users with no recent actions then fall back gracefully to the batch representation.
+
+**Latency and cost.** With 500 candidates and 100 actions, early fusion means 500 encoder passes over 100 tokens. Keep the encoder small (one or two layers, width 64-128), batch all candidates of a request on the GPU together, and consider precomputing the parts that do not depend on the candidate. Measure p99 latency against the ranking budget.
+
+**Measuring success.** Beyond the overall online metric, look at within-session responsiveness: the change in engagement on the refresh after a burst of interest, and diversity, because a real-time branch can over-react and collapse the feed onto one topic. Add a cap or decay if it does.
+
+</details>
+
+**Follow-ups:**
+
+- Why not just retrain the batch embedding hourly? *(Hourly is still too slow for within-session reactions, and retraining cost scales with users, not with active sessions.)*
+- How do negative actions such as "hide" enter the model? *(As action-type tokens; the model learns that hiding gardening content should reduce gardening scores, which a positives-only history cannot express.)*
+- What happens if the streaming store is down? *(Fall back to the batch branch with an empty sequence, which the model must have seen in training via dropout of the real-time branch.)*
+
+**Red flags:**
+
+- Training on sequences built differently from serving.
+- Replacing the long-term embedding instead of complementing it.
+
+#### Q13.17 — Wukong versus DCN: scaling feature interactions
+`Level: Senior` · `Type: Concept` · `Time: ~15 min`
+
+**Ask:** Explain how a Wukong layer is built and why stacking layers captures higher-order feature interactions. How does that differ from DCN-v2, and why does Meta's paper claim Wukong scales where earlier architectures plateau?
+
+**Listen for:**
+
+- The two blocks: a Factorization Machine Block for pairwise interactions between embeddings and a Linear Compression Block that recombines them.
+- Interaction order roughly doubling per layer, reaching order $2^l$ after $l$ layers.
+- DCN-v2's cross layers raising the interaction order by one per layer in a polynomial over input features.
+- The scaling argument: dense compute per example can grow smoothly with depth and width, unlike embedding-table growth.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+**What a Wukong layer does.** The input is a set of $n$ feature embeddings, each of dimension $d$ (one per categorical or dense feature). A layer has two parallel blocks:
+
+- The **Factorization Machine Block (FMB)** computes interactions between all pairs of embeddings, in the spirit of an FM: essentially the matrix of dot products $X X^\top$ (often with a learned projection to keep cost manageable), which is then flattened and passed through an MLP to produce a new set of embeddings.
+- The **Linear Compression Block (LCB)** linearly recombines the input embeddings into a new set, preserving lower-order information.
+
+The two outputs are concatenated into the next layer's set of embeddings, with a residual connection and layer normalisation.
+
+**Why the order doubles.** If the inputs to a layer already contain interactions of order up to $k$, multiplying pairs of them in the FMB produces interactions up to order $2k$. Starting from first-order features, after $l$ layers the model can represent interactions up to order $2^l$: four layers reach 16-way combinations. The LCB keeps lower-order terms available so the model is not forced to use only high orders.
+
+**DCN-v2 by contrast.** A cross layer computes $x_{l+1} = x_0 \odot (W_l x_l + b_l) + x_l$, multiplying by the original input $x_0$ each time, so the polynomial degree grows by one per layer: $l$ layers reach order $l + 1$. Reaching very high orders needs many layers, and in practice DCN-style models stop improving when made much larger.
+
+**The scaling claim.** Wukong's authors trained models across more than two orders of magnitude of compute and reported that quality kept improving roughly as a power law, while DCN-v2, AutoInt and similar architectures plateaued. The practical importance is that recommendation teams could spend extra compute on *dense* model capacity with a predictable return, rather than only growing embedding tables.
+
+</details>
+
+**Follow-ups:**
+
+- Is higher interaction order always useful? *(No; many useful interactions are low-order, and high-order ones overfit without enough data; the LCB and regularisation matter.)*
+- What does scaling Wukong cost at serving time? *(Dense FLOPs per candidate grow with depth and width, so ranking hundreds of candidates per request may need GPU serving or distillation into a smaller model.)*
+- How would you test the scaling claim on your own data? *(Train three or four sizes under fixed data and compute-matched schedules, fit loss against compute, and confirm the trend online for at least two sizes.)*
+
+**Red flags:**
+
+- Confusing parameter count in embedding tables with dense model capacity.
+- Treating an offline scaling curve as proof of online gains.
+
 ### Staff
 
-#### Q13.14 — Precomputed versus online user towers
+#### Q13.18 — Precomputed versus online user towers
 `Level: Staff` · `Type: Design` · `Time: ~20 min`
 
 **Ask:** Your two-tower retrieval serves 300k QPS. The user tower is a 4-layer Transformer over the last 500 events. Should you compute it at request time, precompute it, or something in between? Show the numbers.
@@ -1151,7 +1437,7 @@ My recommendation absent measurements: hybrid, with event-triggered recompute fo
 - No numbers.
 - Assumes fresher is always worth it.
 
-#### Q13.15 — Scaling sequence length
+#### Q13.19 — Scaling sequence length
 `Level: Staff` · `Type: Math | Design` · `Time: ~15 min`
 
 **Ask:** Offline, going from 200 to 2,000 events improved recall by 3% and NE of the ranker by 0.4%. Product wants 20,000. Lay out the costs and the architecture choices.
@@ -1191,7 +1477,7 @@ Recommendation: options 1 plus 3, since they control serving cost; measure the m
 
 - Proposes full self-attention at 20k online per request without a cost estimate.
 
-#### Q13.16 — A shared user-embedding platform
+#### Q13.20 — A shared user-embedding platform
 `Level: Staff` · `Type: Design` · `Time: ~20 min`
 
 **Ask:** You are asked to provide a user embedding as a service for ten consumer teams. Design the versioning, refresh, compatibility and SLAs.
@@ -1233,7 +1519,7 @@ Governance: consumers are registered (needed for deprecations and privacy review
 
 - Overwrites the embedding table in place with each retrain.
 
-#### Q13.17 — Implement a causal sequential recommender
+#### Q13.21 — Implement a causal sequential recommender
 `Level: Staff` · `Type: Coding` · `Time: ~25 min`
 
 **Ask:** Implement in PyTorch a SASRec-style causal Transformer user model and a sampled softmax loss with logQ correction and accidental-hit masking. Explain your padding scheme.
@@ -1316,7 +1602,7 @@ Notes: item embeddings are tied between input and output, standard for SASRec. S
 - Key-padding masks that create fully masked rows and NaNs, with no awareness.
 - Loss computed on pad positions.
 
-#### Q13.18 — Item IDs versus semantic IDs as sequence tokens
+#### Q13.22 — Item IDs versus semantic IDs as sequence tokens
 `Level: Staff` · `Type: Design | Trade-off` · `Time: ~20 min`
 
 **Ask:** Your sequential user model tokenises history as raw item IDs with a 500M-row embedding table. Catalogue churn is high: 20% of items are new each week. A team proposes replacing raw IDs with semantic IDs (a short code of 3-4 tokens per item, learned by residual quantisation of content embeddings). Lay out the trade-offs and how you would decide.
@@ -1362,7 +1648,7 @@ How to decide: run an offline comparison sliced by item age (under 1 day, 1-7 da
 - Ignoring the sequence-length blow-up.
 - No plan to slice evaluation by item freshness.
 
-#### Q13.19 — Every user gets the same recommendations
+#### Q13.23 — Every user gets the same recommendations
 `Level: Staff` · `Type: Debugging` · `Time: ~20 min`
 
 **Ask:** Product reports that home-feed retrieval feels "the same for everyone". You check: the average pairwise cosine similarity between user embeddings is 0.93, and the top-100 retrieved items overlap 70% across random user pairs. Recall@100 on your offline set is still reasonable. Diagnose and fix.
@@ -1422,9 +1708,93 @@ A healthy 128-d tower might have effective rank of 40-80; a collapsed one sits i
 - No spectral or popularity-correlation diagnostic.
 - Trusting aggregate recall as evidence the model is healthy.
 
+#### Q13.24 — Serving cost of a generative ranker
+`Level: Staff` · `Type: Math` · `Time: ~20 min`
+
+**Ask:** You want to serve an HSTU-style ranker: 8 layers, width $d = 512$, user histories of 4,096 events, 1,000 candidates per request, 20,000 requests per second. Estimate the compute per request for (a) a naive design that scores each candidate with its own forward pass over the history, (b) an amortised design that encodes the history once and appends the candidates, and (c) a design that also caches each user's encoded history between requests. Assume a GPU sustains about $4 \times 10^{14}$ FLOPs per second. What does caching cost in memory?
+
+**Listen for:**
+
+- A per-token cost from parameter count (about $2 \times 12 d^2$ FLOPs per layer) plus attention cost that grows with history length.
+- Recognising that the naive design is off by three orders of magnitude, and that amortisation is a prerequisite.
+- Incremental caching reducing history cost to the number of new events.
+- The KV-cache memory calculation, and the conclusion that only active users can be cached.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+**Per-token cost.** A Transformer layer has about $12 d^2$ parameters (attention projections plus a 4x MLP), and each parameter costs 2 FLOPs per token, so projections and MLP cost $2 \times 12 \times 512^2 \times 8 \approx 5.0 \times 10^7$ FLOPs per token across 8 layers. Attention adds about $4 L d$ FLOPs per token per layer for scores and the weighted sum over $L$ positions.
+
+**History encoding, once.** Projections: $5.0 \times 10^7 \times 4{,}096 \approx 2.1 \times 10^{11}$. Attention over the full history (an upper bound that ignores causal masking): $4 L^2 d \times 8 \approx 2.7 \times 10^{11}$. Total about $4.8 \times 10^{11}$ FLOPs.
+
+**(a) Naive.** Repeating that for each of 1,000 candidates gives $4.8 \times 10^{14}$ FLOPs per request, or about $10^{19}$ FLOPs per second at 20,000 requests per second: roughly 24,000 GPUs. Not viable.
+
+**(b) Amortised, as in M-FALCON.** Encode the history once ($4.8 \times 10^{11}$), then process the 1,000 candidates as extra tokens that attend to the history but not to each other. Each candidate costs about $5.0 \times 10^7 + 4 \times 4{,}096 \times 512 \times 8 \approx 1.2 \times 10^8$ FLOPs, so $1.2 \times 10^{11}$ for all of them. Total about $6 \times 10^{11}$ per request, about 30 GPUs at this traffic.
+
+**(c) Cached history.** If a returning user added only 20 events since the last request, encoding just those costs about $20 \times 1.2 \times 10^8 \approx 2.4 \times 10^9$ FLOPs, and the request is dominated by the candidates: about $1.2 \times 10^{11}$, roughly 6 GPUs.
+
+**The memory catch.** Caching means storing the keys and values for every history token: $2 \times d \times 2$ bytes in bf16 per layer, times 8 layers, is about 16 KB per token, so 64 MiB for one user's 4,096-event history. Ten million cached users would need about 670 TB. In practice you cache only users active in the current session, with a short time-to-live, compress older history (as TWIN-V2 and LONGER do), and accept full re-encoding for users returning after a long gap.
+
+**What a Staff answer concludes.** Amortisation is mandatory; caching is a further 5x but is a memory-system design problem; and history length is the main cost lever, so sequence compression and retrieval of relevant history are worth more than micro-optimising kernels.
+
+</details>
+
+**Follow-ups:**
+
+- How does causal masking change the history estimate? *(It roughly halves the attention term; the conclusion does not change.)*
+- Where else could you cut cost? *(A smaller pre-ranking model to reduce candidates from 1,000 to 200; lower precision such as FP8; shorter histories with relevance-based retrieval.)*
+- What breaks when you ship a new model version? *(Every cached state is invalid; plan a warm-up period or version-keyed caches.)*
+
+**Red flags:**
+
+- Estimating cost per request without separating history and candidate costs.
+- Proposing to cache every user's full KV state without computing the memory.
+
+#### Q13.25 — Designing a scaling-law study for your recommender
+`Level: Staff` · `Type: Design` · `Time: ~20 min`
+
+**Ask:** Leadership has read the HSTU and Wukong papers and asks whether your ranking model would improve predictably with more compute. Design a study that answers this for your own system within one quarter, and explain how its results would inform next year's GPU budget.
+
+**Listen for:**
+
+- A defined family of models varying width and depth, trained on the same data with schedules matched to compute.
+- Measuring a stable offline metric (held-out log loss or normalised entropy) on a fixed temporal test set, then fitting loss against compute.
+- Controlling confounders: data volume, repeated epochs, learning-rate tuning per size, embedding-table versus dense parameters.
+- Confirming with online tests for at least two sizes and including serving cost.
+- Turning the curve into a cost per unit of metric gain for budgeting.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+**Question to answer.** Does quality keep improving with dense compute in *our* model family, at what rate, and is the improvement worth its training and serving cost?
+
+**Model family.** Choose one architecture (for example the current ranker with its interaction module made deeper and wider, or a Wukong-style stack) and define four or five sizes spanning about 30-100x in dense compute per example. Hold the embedding tables fixed so that the study isolates dense capacity.
+
+**Training protocol.** Same training data and the same number of examples for every size, so that differences come from capacity rather than data. Tune the learning rate per size on a small sweep, because a badly tuned large model looks like a plateau. Avoid repeating epochs differently across sizes. Use a fixed temporal test set (for example the week after training ends).
+
+**Measurement.** Record held-out normalised entropy (log loss divided by the entropy of the base rate) and training FLOPs. Fit a power law of the form $\text{NE}(C) \approx a \cdot C^{-\alpha} + b$, where $C$ is compute and $b$ is the irreducible floor. A clear power law with a meaningful exponent is evidence of scaling; a flattening curve suggests the architecture or the data, not compute, is the bottleneck.
+
+**Online confirmation.** Run online tests for the current size and one or two larger sizes. Offline NE gains do not convert one-to-one into engagement, so you need the conversion rate from offline gain to online gain for this product.
+
+**Budget translation.** Combine three numbers: offline gain per doubling of compute, the online gain per unit of offline gain, and the cost per doubling (training GPUs plus serving GPUs, which usually dominate for rankers). The output is a cost per unit of online metric for each step up in size, which leadership can compare with other investments.
+
+**Typical pitfalls.** Comparing models trained for different numbers of steps; counting embedding parameters as "model size"; testing on a random split; and ignoring that serving cost grows with candidates per request.
+
+</details>
+
+**Follow-ups:**
+
+- The curve flattens after the second size. What do you conclude? *(Check tuning and data first; if it holds, the model family is data- or feature-limited, so invest there or change architecture.)*
+- Training data grows 20% per year. How does that affect the plan? *(Scaling laws involve both model size and data; a compute-optimal plan grows both, and the study should include at least two data sizes.)*
+
+**Red flags:**
+
+- Running only one larger model and calling it a scaling law.
+- Ignoring serving cost in the budget recommendation.
+
 ### Principal
 
-#### Q13.20 — Betting on generative recommenders
+#### Q13.26 — Betting on generative recommenders
 `Level: Principal` · `Type: Strategy` · `Time: ~25 min`
 
 **Ask:** Your org runs a classical stack: two-tower retrieval, a DLRM-style ranker with hundreds of hand-crafted features, and separate user embeddings. A team proposes migrating to an HSTU-style generative recommender over raw action sequences. How do you evaluate and stage this bet?
@@ -1465,7 +1835,7 @@ Organisational: feature-engineering teams' roles shift to sequence data quality,
 - All-or-nothing migration.
 - Dismisses the paradigm without evaluating.
 
-#### Q13.21 — Privacy-preserving user modeling
+#### Q13.27 — Privacy-preserving user modeling
 `Level: Principal` · `Type: Strategy` · `Time: ~25 min`
 
 **Ask:** New regulation and company policy require purpose limitation, consent-gated use of certain signals, deletion within 30 days including derived data, and minimisation. Your user embeddings feed dozens of models. Design the technical strategy and tell me what you would give up.
@@ -1505,7 +1875,7 @@ What I would give up: some quality from purpose separation and shorter retention
 - "Hash the user ID" as a privacy strategy.
 - No lineage.
 
-#### Q13.22 — One foundation user model or many
+#### Q13.28 — One foundation user model or many
 `Level: Principal` · `Type: Strategy` · `Time: ~20 min`
 
 **Ask:** Search, feed, ads and notifications each train their own user models. Leadership asks whether to consolidate into one foundation user model. Make a recommendation and a plan.
@@ -1547,7 +1917,7 @@ Kill or reshape criteria: if large surfaces see no gain and small ones only marg
 
 - Answers "yes, one model" or "no" without trade-offs or a staged plan.
 
-#### Q13.23 — Where the next 10x of user-model compute goes
+#### Q13.29 — Where the next 10x of user-model compute goes
 `Level: Principal` · `Type: Strategy` · `Time: ~25 min`
 
 **Ask:** Leadership will fund a 10x increase in training and serving compute for user modelling over two years. The candidates are: longer histories (from 1k to 100k events), deeper sequence models (HSTU-style scaling of layers and width), bigger embedding tables, or more frequent retraining. How do you allocate it, and how do you justify the allocation to a CFO who will ask what each dollar buys?
@@ -1593,7 +1963,7 @@ The thing nobody tells you: compute increases often get eaten by data pipeline l
 - Ignoring serving cost.
 - Assuming language-model scaling laws transfer exactly without local validation.
 
-#### Q13.24 — User modelling when users talk instead of click
+#### Q13.30 — User modelling when users talk instead of click
 `Level: Principal` · `Type: Strategy` · `Time: ~25 min`
 
 **Ask:** Over the next three years, a growing share of your users will reach your catalogue through conversational assistants and AI agents, some of them third-party, rather than by scrolling a feed. Click histories get sparser and partly invisible to you. What happens to your user-modelling stack, and what multi-year bets do you make now?
@@ -1642,6 +2012,85 @@ Organisationally, the hardest part is that the profile store sits between privac
 - Assuming nothing changes because embeddings are general.
 - Betting the whole stack on the shift with no hedge or leading indicators.
 - Ignoring consent and data ownership for natural-language memories.
+
+#### Q13.31 — Should we adopt an LLM-based recommender?
+`Level: Principal` · `Type: Strategy` · `Time: ~20 min`
+
+**Ask:** A team proposes replacing your ID-based sequential recommender with an HLLM-style design: a language model encodes each item from its text and images, and a second language model reads the user's sequence of item embeddings. They point to strong cold-start results. Decide whether and how to invest.
+
+**Listen for:**
+
+- Clarity on the benefit: content-based item representations help cold start, long tail and cross-domain transfer; ID embeddings still win on head items with rich interaction data.
+- The costs: item encoding for the whole catalogue, user-side inference cost, latency and GPU capacity.
+- A hybrid path rather than a replacement: content embeddings alongside IDs, or the LLM model as a retrieval source or feature.
+- A staged plan with gates sliced by item age and popularity, and a clear stop criterion.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+**What the approach buys.** An ID-based model learns nothing about an item until users interact with it, so new and long-tail items are poorly represented. An item LLM produces a meaningful embedding from content on day one, and a user LLM that reads content-based item embeddings can generalise across items that share no interaction history. The gains should therefore be largest for new items, tail items, new markets and sparse users, and smallest for head items, where ID embeddings already encode rich collaborative signal that text does not contain.
+
+**What it costs.** Encoding the catalogue with a large model is a batch job that must rerun when items change or the model is updated. The user model is a large Transformer over long sequences, with the serving costs worked through in Q13.24, and the latency budget is the same as today's. There is also organisational cost: a new training stack, GPU capacity and on-call ownership.
+
+**Recommendation: hybrid first.**
+
+1. **Content embeddings as features.** Add item-LLM embeddings next to ID embeddings in the existing model, with ID dropout so the model learns to rely on content when IDs are untrained. This captures much of the cold-start benefit at low cost.
+2. **LLM model as an extra retrieval source.** Serve the HLLM-style user model as one candidate generator, measuring its contribution to new-item exposure and engagement.
+3. **Replacement only if earned.** Consider replacing the main sequential model only if stages 1 and 2 show that the LLM path wins on head traffic too, at acceptable serving cost.
+
+**Gates and stop criterion.** Report every online test sliced by item age, item popularity decile and user activity. Proceed to stage 2 only if stage 1 shows clear gains on new and tail items with no loss on head items; stop if stage 2 cannot meet the latency budget at an acceptable GPU cost per unit of gain.
+
+</details>
+
+**Follow-ups:**
+
+- How do you keep item embeddings fresh as the item LLM is retrained? *(Version the embeddings, re-encode the catalogue in batch, and switch atomically, or train with a backward-compatibility loss; see [Chapter 27](./27_self_supervised_and_representation_learning.md).)*
+- Could you get the same cold-start benefit more cheaply? *(Often yes: a smaller content encoder plus ID dropout recovers much of it; the LLM's advantage is largest when item text is rich and domains are mixed.)*
+
+**Red flags:**
+
+- Replacing a working ID-based system on the strength of cold-start results alone.
+- No analysis by item popularity or age.
+
+#### Q13.32 — Acting on a published industrial result
+`Level: Principal` · `Type: Strategy` · `Time: ~20 min`
+
+**Ask:** A widely shared paper from a large company reports that replacing its retrieval-and-ranking cascade with a single generative recommender increased watch time by several percent and cut serving cost. Your CEO forwards it and asks why we are not doing the same. How do you respond, and what would you do in the next quarter?
+
+**Listen for:**
+
+- Respect for the result combined with a precise list of what does not transfer: traffic, product, baselines, infrastructure and team.
+- Identifying the mechanism behind the gain and testing that mechanism cheaply on your own data.
+- A time-boxed plan with an explicit decision at the end, not a vague "we will explore".
+- Communication suitable for an executive: what we know, what we will learn, by when, and at what cost.
+
+<details markdown="1">
+<summary>Model answer</summary>
+
+**Take it seriously, and be precise about transfer.** The result is real evidence that the direction can work at scale. It does not tell us the size of the gain for us, because several things differ:
+
+- **The baseline.** The reported gain is relative to that company's previous system. If our cascade is newer or better tuned, our headroom is smaller; if it is older, it may be larger.
+- **The product.** Short-video feeds have dense, fast feedback and long sessions, which favour sequence models. Products with sparse feedback benefit less.
+- **The infrastructure.** End-to-end generation needs GPU serving at our traffic and an inference stack for it; the paper's cost reduction depends on their hardware and previous system.
+- **The team.** Such systems take large, experienced teams over multiple years.
+
+**Find the mechanism.** Ask what drove the gain: one model that removes inconsistencies between retrieval and ranking stages, much longer user sequences, preference alignment with a reward model, or simply more compute. Each mechanism can be tested more cheaply than a full replacement.
+
+**Next quarter.** Run two or three cheap experiments that test the mechanisms most likely to matter for us: for example, longer real-time sequences in the current ranker, a generative retrieval source (semantic IDs) alongside existing candidate generators, and a stage-consistency analysis that measures how often the ranker's top items were never retrieved. In parallel, estimate serving cost at our traffic with the methods in the serving-cost question above.
+
+**Executive message.** "This is a credible signal that one-model recommenders can win. We will know within one quarter which of its ingredients improve our product and what a full migration would cost. At the end of the quarter we will recommend one of three paths: adopt components into the current system, start a staged migration, or not pursue it, with the numbers behind the choice."
+
+</details>
+
+**Follow-ups:**
+
+- The CEO asks for a yes or no today. What do you say? *(Not yet a yes for a migration; yes to a funded, time-boxed evaluation with a decision date.)*
+- What would make you recommend a full migration? *(Component tests showing large, consistent gains, a serving-cost estimate within budget, and staffing to run two systems during the transition.)*
+
+**Red flags:**
+
+- Dismissing the paper because "our setting is different".
+- Committing to a multi-year migration on the strength of one external paper.
 
 ## Case study / design exercise
 

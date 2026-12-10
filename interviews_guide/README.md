@@ -8,7 +8,7 @@ tags: [interviews, book, index, retrieval, ranking, recommendation, ads, llm]
 
 > *A senior engineer knows the answer. A staff engineer knows why it is the answer. A principal knows when it stops being the answer.*
 
-<span id="qa-meta" data-questions="882" data-chapters="39" data-exercises="42"></span>
+<span id="qa-meta" data-questions="890" data-chapters="39" data-exercises="42"></span>
 
 This is a working book for two people sitting on opposite sides of the same table.
 
@@ -18,7 +18,7 @@ For the **candidate**, it is a curriculum. Each chapter opens with a primer that
 
 The centre of gravity is the work of a modern relevance team: **bi-encoders, cross-encoders, generative retrieval, CTR and CVR rankers, user embeddings, and user-item recommendation**. The guide deliberately extends outward into search, advertising, experimentation mathematics, deep learning, LLMs, production systems and technical leadership, because Staff and Principal engineers are hired for the edges of the map, not the centre.
 
-**Material:** 39 chapters in eleven parts, 882 levelled questions with model answers, 7 full system-design mocks with 29 deep-dive probes, 15 ready-to-run paper-critique, debugging, reverse-design and domain-transfer exercises, a formula sheet, 20 ML coding exercises with reference solutions, and a curated reading list of about 190 papers and books.
+**Material:** 39 chapters in eleven parts, 890 levelled questions with model answers, 7 full system-design mocks with 29 deep-dive probes, 15 ready-to-run paper-critique, debugging, reverse-design and domain-transfer exercises, a formula sheet, 20 ML coding exercises with reference solutions, and a curated reading list of about 190 papers and books.
 
 ## How every chapter is built
 
