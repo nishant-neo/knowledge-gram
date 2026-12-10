@@ -29,42 +29,103 @@ Senior candidates know ESMM and MMoE as diagrams. Staff candidates can derive wh
 
 ## Primer: what you must own
 
-### The funnel and its notation
+This primer covers how ranking systems predict what happens *after* a click: conversions, their delays, their value, and how several such predictions are learned together and combined into one score. It starts with the funnel and its notation, moves through the two classic data problems (selection bias and sparsity) and the models built to fix them (ESMM, ESCM2), then turns to conversion labels and delayed feedback. The second half covers multi-task architectures, negative transfer, loss weighting, multi-objective fusion, value regression with ZILN, and uplift modeling. Each section starts with the idea in one sentence, builds intuition with a small numeric example, and only then introduces the formulas, with every symbol defined where it appears.
 
-Impression $\to$ click $\to$ conversion. Let $x$ be features, $y\in\{0,1\}$ click, $z\in\{0,1\}$ conversion (only possible if $y=1$ for click-through conversions). Three quantities:
+### 1. The funnel and its notation
+
+**The idea in one sentence.** A user first sees an ad (impression), may then click it, and may then convert (buy, install, subscribe), and each step has its own probability that the system must predict.
+
+**Building intuition.** Picture 1,000,000 impressions of an ad. Suppose 2% are clicked, giving 20,000 clicks. Suppose 5% of those clicks lead to a purchase, giving 1,000 conversions. Three different rates describe this funnel:
+
+- The click-through rate is $20{,}000 / 1{,}000{,}000 = 0.02$.
+- The post-click conversion rate is $1{,}000 / 20{,}000 = 0.05$.
+- The rate of "clicked *and* converted" per impression is $1{,}000 / 1{,}000{,}000 = 0.001$, which is exactly $0.02 \times 0.05$.
+
+The key point is that these three rates have *different denominators*. The first and third are measured over all impressions; the second is measured only over clicks.
+
+**The notation.** Impression $\to$ click $\to$ conversion. Let $x$ be the features of an impression (user, ad, context), $y\in\{0,1\}$ whether it was clicked, and $z\in\{0,1\}$ whether it converted. For click-through conversions, $z=1$ is only possible if $y=1$. The three quantities are:
 
 - $\text{pCTR} = p(y=1\mid x)$, defined on all impressions.
-- $\text{pCVR} = p(z=1\mid y=1, x)$, post-click conversion rate.
+- $\text{pCVR} = p(z=1\mid y=1, x)$, the post-click conversion rate, defined on clicked impressions.
 - $\text{pCTCVR} = p(y=1, z=1\mid x)$, defined on all impressions.
 
-For oCPC or oCPM bidding (advertiser bids per conversion, platform charges per click or per impression), the auction needs $\text{eCPM} = 1000\times \text{bid}_{\text{conv}}\times \text{pCTR}\times\text{pCVR}$. Errors in pCVR multiply directly into prices.
+Here the vertical bar $\mid$ means "given", so $p(z=1\mid y=1,x)$ reads "the probability of conversion given that the impression was clicked and has features $x$".
 
-Typical magnitudes in e-commerce or app-install ads: CTR 0.5 to 3%, post-click CVR 1 to 10%, so pCTCVR around $10^{-4}$ to $10^{-3}$. A day with $10^{10}$ impressions yields about $10^8$ clicks and $10^6$ to $10^7$ conversions, spread across millions of ads. Per-ad conversion data is thin.
+The diagram below shows the funnel and where each quantity lives.
 
-### Sample selection bias and data sparsity
+```mermaid
+flowchart LR
+    A[Impression: all traffic] -->|pCTR| B[Click]
+    B -->|pCVR| C[Conversion]
+    A -->|pCTCVR equals pCTR times pCVR| C
+    A -->|no click| D[No click: CVR never observed]
+```
 
-The naive approach trains pCVR on clicked impressions only, with $z$ as label, and serves it on all impressions. Two problems, named in the ESMM paper (Ma et al., 2018):
+**Why prices depend on it.** In oCPC or oCPM bidding, the advertiser bids per conversion, while the platform charges per click (oCPC, optimised cost per click) or per thousand impressions (oCPM, optimised cost per mille). To rank ads in the auction, the platform converts every bid into expected revenue per thousand impressions:
 
-- **Sample selection bias (SSB)**: training distribution $p(x\mid y=1)$ differs from serving distribution $p(x)$. Clicked impressions over-represent attractive creatives, engaged users, top positions. The model never sees the non-clicked region; its predictions there are extrapolation.
-- **Data sparsity (DS)**: clicked data is 1 to 3% of impressions; embeddings for ads and users learn from far fewer examples.
+$$
+\text{eCPM} = 1000\times \text{bid}_{\text{conv}}\times \text{pCTR}\times\text{pCVR}
+$$
 
-There is a subtle point that strong candidates make: if the model is a perfect estimator of $p(z\mid y=1,x)$ for every $x$, SSB does not matter because the conditional is what you want. SSB hurts because models are not perfect: capacity and regularisation are spent on the clicked region, and the extrapolation to unclicked regions is uncontrolled. It becomes a genuine *bias* when there are unobserved confounders: if clicking depends on something the model does not see that also affects conversion, then $p(z\mid y=1,x)$ is not the counterfactual "conversion rate if clicked" for impressions that were not clicked. Formally the missing-not-at-random (MNAR) problem.
+Here $\text{eCPM}$ is the expected cost (revenue) per mille, $\text{bid}_{\text{conv}}$ is the advertiser's bid per conversion, and the product $\text{pCTR}\times\text{pCVR}$ is the expected number of conversions per impression.
 
-### ESMM: entire space multi-task model
+With a bid of USD 50 per conversion, pCTR of 0.02 and pCVR of 0.05, the eCPM is $1000 \times 50 \times 0.02 \times 0.05 = 50$, so USD 50 per thousand impressions. If pCVR is over-predicted by 20% (0.06 instead of 0.05), eCPM becomes USD 60. **Errors in pCVR multiply directly into prices**: the ad wins auctions it should lose and the advertiser pays for conversions that do not come. [Chapter 15](./15_computational_advertising.md) covers auctions in depth, and [Chapter 11](./11_ctr_prediction.md) covers the pCTR side.
 
-ESMM models pCTR and pCVR with two towers sharing embeddings, and supervises only quantities defined on the entire impression space:
+**Typical magnitudes.** In e-commerce or app-install ads, CTR is about 0.5 to 3% and post-click CVR about 1 to 10%, so pCTCVR is around $10^{-4}$ to $10^{-3}$. A day with $10^{10}$ impressions yields about $10^8$ clicks and $10^6$ to $10^7$ conversions, spread across millions of ads. That sounds like a lot, but divided across millions of ads it is only a handful per ad. **Per-ad conversion data is thin**, and that thinness drives most of the design choices in this chapter.
+
+### 2. Sample selection bias and data sparsity
+
+**The idea in one sentence.** If you train a conversion model only on clicked impressions but use it to score every impression, you train on one population and serve on another, and you also train on very little data.
+
+**Building intuition.** The naive approach trains pCVR on clicked impressions only, with $z$ as the label, and serves it on all impressions. Imagine an ad shown half the time in a top slot and half the time in a bottom slot. Top-slot CTR is 4%; bottom-slot CTR is 0.5%. Out of every 100 impressions, the top slot produces $50 \times 0.04 = 2$ clicks and the bottom slot produces $50 \times 0.005 = 0.25$ clicks. So $2 / 2.25 \approx 89\%$ of the clicks (the training data) come from the top slot, even though serving traffic is split 50/50. The model learns mostly about top-slot users and must guess about the rest.
+
+The two problems were named in the ESMM paper (Ma et al., 2018):
+
+- **Sample selection bias (SSB)**: the training distribution $p(x\mid y=1)$ differs from the serving distribution $p(x)$. Here $p(x\mid y=1)$ is the distribution of features among clicked impressions, and $p(x)$ is the distribution over all impressions. Clicked impressions over-represent attractive creatives, engaged users and top positions. The model never sees the non-clicked region; its predictions there are extrapolation.
+- **Data sparsity (DS)**: clicked data is 1 to 3% of impressions, so embeddings for ads and users learn from far fewer examples than the CTR model gets.
+
+The diagram below shows how the naive setup creates both problems.
+
+```mermaid
+flowchart LR
+    A[All impressions: serving population] --> B[Click filter]
+    B -->|1 to 3 percent| C[Clicked impressions: training data]
+    C --> D[Naive CVR model]
+    D --> E[Scores all impressions]
+    A --> E
+    C -.->|few examples| F[Data sparsity]
+    E -.->|unseen region| G[Selection bias]
+```
+
+**The subtle point that strong candidates make.** If the model were a perfect estimator of $p(z\mid y=1,x)$ for every $x$, SSB would not matter, because that conditional probability is exactly what you want. SSB hurts because models are not perfect: capacity and regularisation are spent on the clicked region, and the extrapolation to unclicked regions is uncontrolled.
+
+It becomes a genuine *bias*, not just poor extrapolation, when there are **unobserved confounders**. A confounder is a hidden factor that affects both clicking and converting. Suppose some users have high purchase intent that the features do not capture. They click more *and* convert more. Then among clicked impressions, high-intent users are over-represented, and $p(z\mid y=1,x)$ is not the counterfactual "conversion rate if clicked" for impressions that were not clicked. Formally this is the **missing-not-at-random (MNAR)** problem: whether the conversion label is observed depends on factors related to the label itself. [Chapter 30](./30_causal_inference_beyond_ab_tests.md) covers this family of problems more broadly.
+
+**A common confusion.** SSB is not "the model is trained on too few rows". That is sparsity. SSB is about *which* rows: even with infinite clicked data, the unclicked region remains unobserved.
+
+### 3. ESMM: entire space multi-task model
+
+**The idea in one sentence.** Instead of supervising pCVR on clicks only, ESMM supervises pCTR and the product pCTR $\times$ pCVR on *all* impressions, so the CVR tower learns indirectly from the entire space.
+
+**Building intuition.** Labels for "clicked" and "clicked and converted" exist for every impression. A non-clicked impression has $y=0$ and therefore $yz=0$. So you can train two quantities that are both defined over all impressions, and recover pCVR as the factor that links them. With pCTR $=0.02$ and pCVR $=0.05$, the model outputs pCTCVR $=0.001$, and both the click label and the click-and-convert label grade it on every impression.
+
+**The formula.** ESMM models pCTR and pCVR with two towers sharing embeddings, and supervises only quantities defined on the entire impression space:
 
 $$
 p(y=1,z=1\mid x) = \underbrace{p(y=1\mid x)}_{\text{pCTR}}\times\underbrace{p(z=1\mid y=1,x)}_{\text{pCVR}} .
 $$
 
-This is the chain rule. The loss over all $N$ impressions:
+This is the chain rule of probability: the chance of clicking and converting equals the chance of clicking times the chance of converting given a click. The loss over all $N$ impressions is
 
 $$
 \mathcal{L} = \sum_{i=1}^{N}\ell\big(y_i,\ f_{\text{ctr}}(x_i)\big) + \sum_{i=1}^{N}\ell\big(y_i z_i,\ f_{\text{ctr}}(x_i)\, f_{\text{cvr}}(x_i)\big),
 $$
 
-with $\ell$ binary cross-entropy. The CVR tower receives no direct label; it is trained through the product. Gradients for $f_{\text{cvr}}$ flow from every impression, including non-clicked ones (where the CTCVR label is 0). Shared embeddings get click-level data volume, addressing sparsity.
+Here $\ell$ is binary cross-entropy, $f_{\text{ctr}}(x_i)$ and $f_{\text{cvr}}(x_i)$ are the outputs of the CTR and CVR towers for impression $i$, $y_i$ is its click label, and $y_iz_i$ is its click-and-convert label.
+
+**How the CVR tower learns.** The CVR tower receives no direct label; it is trained through the product. Gradients for $f_{\text{cvr}}$ flow from every impression, including non-clicked ones (where the CTCVR label is 0). Shared embeddings get click-level data volume, addressing sparsity. To see how much signal a non-clicked impression sends, write $a = f_{\text{ctr}}$, $b = f_{\text{cvr}}$, $p = ab$. For label 0, the cross-entropy is $-\log(1-p)$ and its derivative with respect to $b$ is $a/(1-p)$. With $a=0.02$ and $b=0.05$, that is $0.02/0.999 \approx 0.02$: a small push downward on pCVR, scaled by pCTR.
+
+The diagram shows the architecture.
 
 ```mermaid
 flowchart TD
@@ -80,77 +141,223 @@ flowchart TD
   H --> J[Loss on click and convert label]
 ```
 
-Critiques that matter:
+**Critiques that matter.**
 
-- On non-clicked impressions, the CTCVR loss pushes the product toward zero; the gradient is split between towers, so the CVR tower can be pushed down on unclicked impressions even though their counterfactual CVR may be high. ESCM2 (Wang et al., 2022) argues ESMM's CVR estimate is biased in expectation ("inherent estimation bias") and that the CVR tower is not constrained to represent the causal post-click effect ("potential independence priority").
-- Division is ill-posed: you cannot recover pCVR by dividing pCTCVR by a near-zero pCTR, which is why the towers must be explicit.
-- When the product's goal is $\text{pCTCVR}$ (oCPM), what you actually need is the product; ESMM is natural. When you charge per click, you need $\text{pCVR}$ on the clicked distribution, which naive training estimates directly; the SSB issue is then about ranking unclicked-but-would-click candidates. Know which one your auction consumes.
+- On non-clicked impressions, the CTCVR loss pushes the product toward zero. The gradient is split between towers, so the CVR tower can be pushed down on unclicked impressions even though their counterfactual CVR may be high. ESCM2 (Wang et al., 2022) argues ESMM's CVR estimate is biased in expectation ("inherent estimation bias") and that the CVR tower is not constrained to represent the causal post-click effect ("potential independence priority").
+- Division is ill-posed: you cannot recover pCVR by dividing pCTCVR by a near-zero pCTR, which is why the towers must be explicit. For example, if pCTCVR is 0.0002 and the true pCTR is 0.001, pCVR is 0.2; but if pCTR is estimated as 0.0005, the division gives 0.4, and a slightly smaller pCTR estimate gives a "probability" above 1.
+- Know which quantity your auction consumes. When the product's goal is $\text{pCTCVR}$ (oCPM), what you actually need is the product, and ESMM is natural. When you charge per click, you need $\text{pCVR}$ on the clicked distribution, which naive training estimates directly; the SSB issue is then about ranking unclicked-but-would-click candidates.
 
-### ESCM2: counterfactual regularisation
+### 4. ESCM2: counterfactual regularisation
 
-ESCM2 keeps the ESMM structure and adds a counterfactual risk term for CVR, using pCTR as the propensity of being observed (clicked). The IPS version:
+**The idea in one sentence.** ESCM2 keeps ESMM's structure but adds a CVR loss on clicked impressions that is reweighted by the inverse of the click probability, so that the clicked examples stand in for the whole impression population.
+
+**Building intuition.** Think of a survey where only some people answer. If people who rarely answer do respond, each of their answers should count more, because they represent many similar people who stayed silent. Inverse propensity scoring (IPS) does exactly this. The "propensity" is the probability that an example is observed; here, an impression's conversion label is observed only if it is clicked, so the propensity is pCTR.
+
+Take three clicked impressions with predicted pCTR of 0.5, 0.05 and 0.01. Their IPS weights are $1/0.5 = 2$, $1/0.05 = 20$ and $1/0.01 = 100$. The click on the 1%-CTR impression represents about 100 similar impressions that were shown, mostly not clicked, and whose conversion behaviour we never saw.
+
+**The formula.** ESCM2 adds a counterfactual risk term for CVR, using pCTR as the propensity of being observed (clicked). The IPS version:
 
 $$
 \mathcal{L}_{\text{cvr}}^{\text{IPS}} = \frac{1}{N}\sum_{i=1}^{N} \frac{y_i}{\hat p_{\text{ctr}}(x_i)}\ \ell\big(z_i, f_{\text{cvr}}(x_i)\big).
 $$
 
-If $\hat p_{\text{ctr}}$ is the true click propensity and clicking is ignorable given $x$, its expectation equals the CVR loss over all impressions as if every impression had been clicked. The doubly robust version adds an imputation model for the error on unclicked impressions and corrects it on clicked ones, unbiased if either the propensity or the imputation is correct. Total loss: $\mathcal{L}_{\text{ctr}} + \lambda_c\mathcal{L}_{\text{cvr}}^{\text{IPS or DR}} + \lambda_g\mathcal{L}_{\text{ctcvr}}$.
+Here $N$ is the number of impressions, $y_i$ is 1 only for clicked impressions (so unclicked ones contribute nothing), $\hat p_{\text{ctr}}(x_i)$ is the estimated click propensity, and $\ell(z_i, f_{\text{cvr}}(x_i))$ is the CVR cross-entropy on the conversion label.
 
-Practical caveat: $1/\hat p_{\text{ctr}}$ with CTR around 1% gives weights of 100 and tails to 1000s. Clip propensities (e.g. at 0.01 to 0.05 quantile), self-normalise, and accept some bias for variance.
+**Why it is unbiased, step by step.** If $\hat p_{\text{ctr}}$ is the true click propensity and clicking is ignorable given $x$ (no hidden confounders), then for each impression the expected value of $y_i / \hat p_{\text{ctr}}(x_i)$ is $p_{\text{ctr}}(x_i)/p_{\text{ctr}}(x_i) = 1$. So the expectation of the IPS loss equals the CVR loss over all impressions *as if every impression had been clicked*. That is the entire-space CVR risk we wanted.
 
-### Conversion labels: attribution windows and delay
+**The doubly robust version.** The doubly robust (DR) estimator adds an imputation model that predicts the CVR error on every impression, including unclicked ones, and then uses IPS only to correct the imputation's mistakes on clicked ones. A standard form is
 
-A conversion label is a policy, not a fact. Choices include:
+$$
+\mathcal{L}_{\text{cvr}}^{\text{DR}} = \frac{1}{N}\sum_{i=1}^{N}\left[\hat e_i + \frac{y_i\,(e_i - \hat e_i)}{\hat p_{\text{ctr}}(x_i)}\right],
+$$
+
+where $e_i = \ell(z_i, f_{\text{cvr}}(x_i))$ is the actual CVR loss (known only when clicked) and $\hat e_i$ is the imputed loss. It is unbiased if either the propensity or the imputation is correct, hence "doubly robust".
+
+**Total loss.**
+
+$$
+\mathcal{L} = \mathcal{L}_{\text{ctr}} + \lambda_c\mathcal{L}_{\text{cvr}}^{\text{IPS or DR}} + \lambda_g\mathcal{L}_{\text{ctcvr}}
+$$
+
+Here $\lambda_c$ weights the counterfactual CVR term and $\lambda_g$ weights the ESMM-style global CTCVR term.
+
+**Practical caveat.** $1/\hat p_{\text{ctr}}$ with CTR around 1% gives weights of 100, with tails to the 1000s. A handful of tiny-propensity examples can dominate a batch and make training noisy. The standard remedies:
+
+- **Clip propensities**, for example at the 0.01 to 0.05 quantile. Clipping at 0.05 caps the largest weight at 20 instead of 100 in the example above.
+- **Self-normalise**: divide by the sum of weights in the batch instead of by $N$, so the weights average to 1.
+- **Accept some bias for variance.** Both tricks introduce a small bias but greatly reduce variance; in practice that trade is almost always worth it.
+
+### 5. Conversion labels: attribution windows and delay
+
+**The idea in one sentence.** A conversion label is a policy, not a fact: someone decides which events count, for how long after a click, and which touch gets credit, and conversions arrive late, so recent clicks look like negatives.
+
+**Building intuition.** A user clicks a shoe ad on Monday, adds the shoes to the cart, and buys on Thursday after seeing two more ads. Did the Monday click convert? Under a 1-day window, no. Under a 7-day last-click window, credit goes to whichever ad was clicked last. Under a linear multi-touch model, the credit is split. The same behaviour yields different labels depending on the policy.
+
+The choices include:
 
 - **Attribution window**: count a conversion if it occurs within $W$ days of the click (common choices are 1, 7, 28 days for click-through) and possibly within 1 day of a view (view-through).
 - **Attribution model**: last touch, last click, first touch, multi-touch (linear, time-decay, data-driven Shapley-style). In practice ad platforms mostly do last-click within their own surfaces, and the advertiser's measurement may disagree.
 - **Deduplication and event types**: purchase versus add-to-cart; multiple purchases per click; value per conversion.
 
-Delay is heavy-tailed. In e-commerce, a large share of conversions occur within the first hour after click, but a long tail extends over days; app installs are fast, subscriptions and high-consideration purchases are slow. If you train at time $t$ on clicks from $t-\Delta$, any click whose conversion has not happened yet is labelled negative. These are **fake negatives**.
+**Delay is heavy-tailed.** In e-commerce, a large share of conversions occur within the first hour after click, but a long tail extends over days. App installs are fast; subscriptions and high-consideration purchases are slow. As an illustrative profile, suppose 60% of eventual conversions arrive within one hour, 85% within one day, and essentially all within seven days.
 
-The basic trade-off: wait the full window $W$ before labelling (correct labels, model $W$ days stale; terrible for new ads and campaigns) versus label immediately (fresh but biased toward under-prediction, worse for slow-converting advertisers). Everything in delayed-feedback modelling is about having both.
+**Fake negatives.** If you train at time $t$ on clicks from $t-\Delta$, any click whose conversion has not happened yet is labelled negative. These are **fake negatives**. With the profile above and a true CVR of 5%, training on clicks that are one day old observes only $0.85 \times 5\% = 4.25\%$, so the model under-predicts by 15%. For a slow-converting advertiser the gap is larger.
 
-### Delayed feedback: DFM
+The diagram shows how the same click's label changes depending on when you look.
 
-Chapelle (2014) models eventual conversion $C$ and delay $D$ jointly:
+```mermaid
+flowchart LR
+    A[Click at time 0] --> B[Label read after 1 hour: negative]
+    A --> C[Label read after 1 day: negative]
+    A --> D[Conversion at day 3]
+    D --> E[Label read after 7 days: positive]
+    B -.->|fake negative| F[Model under-predicts]
+    C -.->|fake negative| F
+```
+
+**The basic trade-off.**
+
+| Strategy | Labels | Freshness | Who suffers |
+| --- | --- | --- | --- |
+| Wait the full window $W$ before labelling | Correct | Model is $W$ days stale | New ads and campaigns, which the model has never seen |
+| Label immediately | Biased toward under-prediction | Fresh | Slow-converting advertisers |
+
+Everything in delayed-feedback modelling, covered in the next two sections, is about having both: fresh models and unbiased labels.
+
+### 6. Delayed feedback: DFM
+
+**The idea in one sentence.** The delayed feedback model (DFM) predicts two things jointly, whether a click will *eventually* convert and how long the conversion takes, so that an unconverted recent click counts as weak evidence rather than a hard negative.
+
+**Building intuition.** Suppose a click's eventual conversion probability is $p=0.05$ and conversions arrive on average one day after the click (rate $\lambda = 1$ per day). Now look at a click that has not converted yet.
+
+- After $e = 0.1$ day: the chance a would-be converter has *not yet* converted is $e^{-0.1} = 0.905$. The probability of seeing "no conversion yet" is $0.95 + 0.05 \times 0.905 = 0.9952$, and the probability this click will still convert is $0.05 \times 0.905 / 0.9952 \approx 0.045$. Almost no information: the click is still nearly as likely to convert as any other.
+- After $e = 5$ days: $e^{-5} = 0.0067$, so the probability of seeing "no conversion yet" is $0.95 + 0.05 \times 0.0067 = 0.9503$, and the chance it will still convert is $0.000337 / 0.9503 \approx 0.00035$. It is nearly a true negative.
+
+The model makes this reasoning part of the likelihood.
+
+**The formulas.** Chapelle (2014) models eventual conversion $C$ and delay $D$ jointly:
 
 $$
 p(C=1\mid x) = \sigma(w_c^\top x),\qquad p(D=d\mid x, C=1) = \lambda(x)e^{-\lambda(x)d},\quad \lambda(x)=\exp(w_d^\top x).
 $$
 
-At training time, each click has elapsed time $e$ since the click. If a conversion has been observed with delay $d\le e$, the likelihood is
+Here $C$ is 1 if the click will eventually convert, $D$ is the delay from click to conversion, $\sigma$ is the logistic sigmoid, $w_c$ and $w_d$ are learned weights for the conversion and delay models, and $\lambda(x)$ is the rate of an exponential delay distribution (mean delay $1/\lambda(x)$). The exponential keeps $\lambda$ positive.
+
+At training time, each click has elapsed time $e$ since the click. There are two cases.
+
+If a conversion has been observed with delay $d\le e$, the likelihood is
 
 $$
 p(C=1\mid x)\,\lambda(x)e^{-\lambda(x)d}.
 $$
 
-If no conversion is observed yet,
+That is: it converts, and it does so at exactly delay $d$.
+
+If no conversion is observed yet, either it will never convert, or it will convert later than $e$:
 
 $$
 p(C=0\mid x) + p(C=1\mid x)\,P(D>e\mid x, C=1) = 1 - p(x) + p(x)\,e^{-\lambda(x)e}.
 $$
 
-Maximise the sum of log-likelihoods. Interpretation: an unconverted click with small elapsed time is barely evidence of non-conversion; one with elapsed time far exceeding typical delays is nearly a true negative. Serve $p(C=1\mid x)$. Real delay distributions are not exponential (mixtures, Weibull, or non-parametric hazards with time buckets work better), and the model is a survival model with a cure fraction, which is exactly what it is.
+Here $p(x)$ is shorthand for $p(C=1\mid x)$, and $e^{-\lambda(x)e}$ is the exponential survival function, the probability that the delay exceeds $e$. (Note that the $e$ in the exponent's base is Euler's number, while the $e$ in $\lambda(x)e$ is elapsed time.)
 
-### Importance weighting for streaming: fake negatives, FNW, FSIW, ES-DFM
+Maximise the sum of log-likelihoods over all clicks. Then serve $p(C=1\mid x)$, the eventual conversion probability.
 
-In continuous training the observed label distribution $b(y\mid x)$ differs from the true $p(y\mid x)$. The general identity behind most methods:
+The diagram shows how DFM treats each training click.
+
+```mermaid
+flowchart TD
+    A[Click with elapsed time e] --> B[Conversion observed so far]
+    B -->|yes, delay d| C[Likelihood: converts and delay equals d]
+    B -->|not yet| D[Likelihood: never converts or delay exceeds e]
+    C --> E[Joint training of conversion and delay models]
+    D --> E
+    E --> F[Serve eventual conversion probability]
+```
+
+**Interpretation.** An unconverted click with small elapsed time is barely evidence of non-conversion; one with elapsed time far exceeding typical delays is nearly a true negative.
+
+**Caveats.** Real delay distributions are not exponential; mixtures, Weibull, or non-parametric hazards with time buckets work better. Conceptually, DFM is a survival model with a cure fraction (a share of subjects who never experience the event), which is exactly what it is.
+
+### 7. Importance weighting for streaming: fake negatives, FNW, FSIW, ES-DFM
+
+**The idea in one sentence.** In a streaming pipeline the labels you see follow a distorted distribution, and you can still learn the true one by giving each example a weight equal to "true probability of this label" divided by "observed probability of this label".
+
+**Building intuition.** In continuous (streaming) training, examples are sent to the trainer as soon as possible, and late conversions arrive later as corrections. The stream therefore contains too many negatives. Importance weighting fixes this the same way a pollster fixes an over-sampled group: down-weight what is over-represented, up-weight what is under-represented.
+
+**The general identity.** In continuous training the observed label distribution $b(y\mid x)$ differs from the true $p(y\mid x)$. The identity behind most methods:
 
 $$
 \mathbb{E}_{p}\big[\ell(y,f(x))\big] = \sum_y p(y\mid x)\ell(y,f) = \sum_y b(y\mid x)\,\frac{p(y\mid x)}{b(y\mid x)}\,\ell(y,f) = \mathbb{E}_{b}\big[w(x,y)\,\ell(y,f(x))\big].
 $$
 
-So weight each observed example by $w(x,y)=p(y\mid x)/b(y\mid x)$. Different streaming protocols give different $b$:
+Here $\mathbb{E}_p$ is the expectation under the true label distribution, $\mathbb{E}_b$ the expectation under the observed (biased) stream, $\ell$ the loss, $f(x)$ the model's prediction, and $w(x,y)$ the importance weight. The middle step multiplies and divides by $b(y\mid x)$, which changes nothing but lets us read the sum as an expectation under $b$.
 
-- **Fake negative weighting (FNW)** (Ktena et al., 2019): every click enters the stream immediately as a negative; when the conversion arrives, the same example is inserted again as a positive. With true rate $p$, per $x$ the stream contains $1$ negative copy and $p$ positive copies on average, so $b(1\mid x)=p/(1+p)$ and $b(0\mid x)=1/(1+p)$. Weights: positives $p/b(1\mid x) = 1+p$; negatives $(1-p)/b(0\mid x) = (1-p)(1+p)$. Use the model's own (stop-gradient) estimate for $p$.
-- **Fake negative calibration (FNC)**: train naively on the duplicated stream, which estimates $b=p/(1+p)$, then invert: $p=b/(1-b)$.
-- **ES-DFM** (Yang et al., 2021): wait a short elapsed window (e.g. one hour) before emitting a negative, emit late conversions as duplicated positives, and derive weights using an auxiliary model of the probability that a conversion falls beyond the waiting window. Trades a little freshness for much smaller label noise.
-- **DEFER** (Gu et al., 2021): also duplicates real negatives after the attribution window closes, keeping the feature distribution equal to the true one, so weights are simpler and the model eventually sees every example with its true label.
-- **FSIW** (Yasui et al., 2020): importance weights based on elapsed time, estimated by auxiliary classifiers of whether an observed label is final.
+So weight each observed example by $w(x,y)=p(y\mid x)/b(y\mid x)$. Different streaming protocols give different $b$.
 
-All of these rely on an estimate of something you cannot observe directly (eventual CVR or delay distribution). The weights inherit its errors, so you still need calibration on matured labels as a backstop.
+**Fake negative weighting (FNW)** (Ktena et al., 2019). Every click enters the stream immediately as a negative; when the conversion arrives, the same example is inserted again as a positive. With true rate $p$, per $x$ the stream contains $1$ negative copy and $p$ positive copies on average, so
 
-### Multi-task architectures
+$$
+b(1\mid x)=\frac{p}{1+p},\qquad b(0\mid x)=\frac{1}{1+p}.
+$$
+
+The weights follow directly:
+
+- Positives: $p/b(1\mid x) = 1+p$.
+- Negatives: $(1-p)/b(0\mid x) = (1-p)(1+p)$.
+
+Use the model's own (stop-gradient) estimate for $p$, meaning the weight is computed from the current prediction but no gradient flows through it.
+
+*Worked example.* With $p = 0.05$: $b(1\mid x) = 0.05/1.05 \approx 0.0476$ and $b(0\mid x) \approx 0.9524$. Positives get weight $1.05$; negatives get weight $0.95 \times 1.05 = 0.9975$. Check: $0.0476 \times 1.05 = 0.05$ and $0.9524 \times 0.9975 = 0.95$, which recovers the true distribution.
+
+**Fake negative calibration (FNC).** Train naively on the duplicated stream, which estimates $b=p/(1+p)$, then invert: $p=b/(1-b)$. With $b = 0.0476$, $p = 0.0476/0.9524 = 0.05$.
+
+**ES-DFM** (Yang et al., 2021). Wait a short elapsed window (for example one hour) before emitting a negative, emit late conversions as duplicated positives, and derive weights using an auxiliary model of the probability that a conversion falls beyond the waiting window. It trades a little freshness for much smaller label noise, because most conversions (often the majority, per Section 5) land inside that first hour.
+
+**DEFER** (Gu et al., 2021). Also duplicates real negatives after the attribution window closes, keeping the feature distribution equal to the true one, so weights are simpler and the model eventually sees every example with its true label.
+
+**FSIW** (Yasui et al., 2020). Importance weights based on elapsed time, estimated by auxiliary classifiers of whether an observed label is final.
+
+The diagram compares when each protocol emits examples.
+
+```mermaid
+flowchart LR
+    A[Click] --> B[FNW: emit negative now]
+    A --> C[ES-DFM: wait short window]
+    A --> D[DEFER: emit now, re-emit real negatives after window]
+    B --> E[Late conversion: emit duplicate positive]
+    C --> E
+    D --> E
+    E --> F[Trainer applies importance weights]
+```
+
+| Method | When negatives are emitted | What is estimated for the weights |
+| --- | --- | --- |
+| FNW | Immediately | Eventual CVR from the model itself |
+| FNC | Immediately | None during training; calibrate after |
+| ES-DFM | After a short waiting window | Probability conversion falls beyond the window |
+| DEFER | Immediately, plus real negatives re-emitted after the window | Simpler weights, true feature distribution |
+| FSIW | Depends on elapsed time | Probability an observed label is final |
+
+**A caveat that applies to all of them.** All of these rely on an estimate of something you cannot observe directly (eventual CVR or delay distribution). The weights inherit its errors, so you still need calibration on matured labels as a backstop.
+
+### 8. Multi-task architectures
+
+**The idea in one sentence.** Multi-task models share some parameters across related predictions (click, conversion, like, watch time) to pool data, and the architecture decides how much is shared and how each task chooses what to use.
+
+**Building intuition.** Think of a hospital. A shared-bottom model is one general doctor who sees every patient and passes notes to specialists. MMoE is a team of doctors, where each specialist decides how much to listen to each doctor. PLE gives each specialist a personal assistant as well, so their private concerns are not drowned out by the shared team.
+
+**Shared-bottom.** One shared network feeds per-task towers. It is the cheapest option and gives the strongest regularisation (each task acts as a constraint on the others), but it suffers the most negative transfer when tasks conflict, because every task must use the same representation.
+
+**MMoE** (Ma et al., 2018, KDD). The multi-gate mixture-of-experts model has $E$ experts $f_e(x)$, per-task gates $g^t(x)=\text{softmax}(W_tx)$, and task input
+
+$$
+h^t=\sum_{e=1}^{E} g^t_e(x)\,f_e(x).
+$$
+
+Here $f_e(x)$ is the output of expert $e$ (a small network), $W_t$ is the gate weight matrix for task $t$, $g^t_e(x)$ is the weight task $t$ assigns to expert $e$ (the gate weights sum to 1), and $h^t$ is the mixed representation fed to task $t$'s tower. Tasks choose their own expert mixtures: correlated tasks share experts, uncorrelated ones separate.
+
+The diagram shows MMoE with three experts and two tasks.
 
 ```mermaid
 flowchart LR
@@ -171,69 +378,318 @@ flowchart LR
   M2 --> T2[Tower B]
 ```
 
-- **Shared-bottom**: one shared network, per-task towers. Cheapest, strongest regularisation, most negative transfer when tasks conflict.
-- **MMoE** (Ma et al., 2018, KDD): $E$ experts $f_e(x)$, per-task gates $g^t(x)=\text{softmax}(W_tx)$, task input $h^t=\sum_e g^t_e(x)f_e(x)$. Tasks choose their own expert mixtures; correlated tasks share experts, uncorrelated ones separate. Known failure: gate collapse, where all tasks put nearly all weight on one expert (monitor gate entropy; use expert dropout or balancing).
-- **PLE** (Tang et al., 2020): Customized Gate Control layers with explicit task-specific experts plus shared experts; each task's gate mixes its own and shared experts; stacked for progressive extraction. Designed against the seesaw phenomenon (improving one task degrades another) observed at Tencent.
-- **Task towers and task-specific features**: sometimes the right fix for conflict is simply task-specific inputs (e.g. watch-time features into the watch-time tower only).
-- **Cascade structures**: ESMM-style products for funnel tasks; and conditional heads (e.g. predict purchase given add-to-cart).
+*Worked example.* Simplify each expert's output to one number: $f_1 = 1.0$, $f_2 = 2.0$, $f_3 = -1.0$. Task A's gate outputs $(0.7, 0.2, 0.1)$, so $h^A = 0.7 + 0.4 - 0.1 = 1.0$. Task B's gate outputs $(0.1, 0.3, 0.6)$, so $h^B = 0.1 + 0.6 - 0.6 = 0.1$. The same experts give the two tasks very different inputs.
 
-### Negative transfer and the seesaw
+**Known failure: gate collapse.** All tasks put nearly all weight on one expert, and MMoE degenerates into shared-bottom. Monitor **gate entropy**, $-\sum_e g_e \log g_e$. For three experts, a uniform gate has entropy $\ln 3 \approx 1.10$; task A's gate above has $0.25 + 0.32 + 0.23 \approx 0.80$; a collapsed gate approaches 0. Remedies include expert dropout or load-balancing losses.
 
-Negative transfer: joint training makes a task worse than training it alone. Causes: conflicting gradients on shared parameters, imbalanced loss scales (a regression loss in squared seconds swamping binary cross-entropy), different data distributions (tasks defined on different subsets, e.g. a purchase head trained only on clicks), different optimal learning dynamics (sparse task overfits while dense task is still learning). Diagnostics: compare to single-task baselines; measure cosine similarity between task gradients on the shared layers over training; check MMoE gate distributions; look at per-task loss curves for one task diverging when another improves.
+**PLE** (Tang et al., 2020). Progressive Layered Extraction uses Customized Gate Control (CGC) layers with explicit task-specific experts plus shared experts. Each task's gate mixes its own experts and the shared experts, never another task's private experts. The layers are stacked for progressive extraction. PLE was designed against the **seesaw phenomenon** (improving one task degrades another) observed at Tencent.
 
-### Loss weighting
+The diagram shows one CGC layer for two tasks.
 
-The total loss $\sum_t w_t\mathcal{L}_t$. Approaches:
+```mermaid
+flowchart LR
+    A[Input] --> SA[Experts private to task A]
+    A --> SS[Shared experts]
+    A --> SB[Experts private to task B]
+    SA --> GA[Gate A]
+    SS --> GA
+    SS --> GB[Gate B]
+    SB --> GB
+    GA --> TA[Tower A]
+    GB --> TB[Tower B]
+```
 
-- **Manual weights** tuned by validation and online value. Still the most common in production, because the weights encode business priority, not just optimisation convenience.
-- **Uncertainty weighting** (Kendall et al., 2018): treat each task's noise as a learnable homoscedastic variance. For regression, $\mathcal{L} = \sum_t \frac{1}{2\sigma_t^2}\mathcal{L}_t + \log\sigma_t$. With $s_t=\log\sigma_t^2$: $\sum_t \tfrac12 e^{-s_t}\mathcal{L}_t + \tfrac12 s_t$. Setting the derivative in $s_t$ to zero gives $e^{s_t}=\mathcal{L}_t$, so the effective weight is $1/\mathcal{L}_t$: it equalises the tasks' losses' scales. Useful when tasks have arbitrary units; less useful when a rare-event task has tiny loss for good reasons (it gets upweighted a lot).
-- **GradNorm** (Chen et al., 2018): adjust $w_t$ so the gradient norm of each weighted task on the last shared layer, $G_t=\|\nabla_W w_t\mathcal{L}_t\|$, tracks $\bar G\cdot r_t^{\alpha}$, where $r_t$ is the task's relative inverse training rate (loss ratio to its initial loss, normalised). Tasks that train slowly get more gradient.
-- **PCGrad** (Yu et al., 2020): for each pair with conflicting gradients ($g_i^\top g_j<0$), project $g_i \leftarrow g_i - \frac{g_i^\top g_j}{\|g_j\|^2}g_j$. Removes destructive interference. Requires per-task gradients on shared parameters: $T$ backward passes or per-task gradient hooks; at billion-parameter scale restrict it to the shared dense layers.
-- **MGDA** (Sener and Koltun, 2018): find the minimum-norm convex combination of task gradients, a Pareto-stationary direction.
+**Task towers and task-specific features.** Sometimes the right fix for conflict is simply task-specific inputs, for example feeding watch-time features into the watch-time tower only.
 
-In my experience at scale: these methods give modest offline gains and can interact badly with business-weighted value models. Fix loss scale and data-definition problems first; use PLE-style architectures for real conflicts; use gradient surgery when you can measure persistent conflict on shared layers.
+**Cascade structures.** ESMM-style products for funnel tasks (Section 3), and conditional heads, for example predicting purchase given add-to-cart.
 
-### From predictions to a value: multi-objective fusion
+| Architecture | What is shared | Strength | Main risk |
+| --- | --- | --- | --- |
+| Shared-bottom | Entire lower network | Cheap, strong regularisation | Most negative transfer under conflict |
+| MMoE | Expert pool, per-task gates | Tasks pick their own mixture | Gate collapse |
+| PLE | Shared experts plus private experts | Resists seesaw | More parameters and tuning |
+| Task-specific features | Backbone, with private inputs | Simple, targeted | Needs domain knowledge |
+| Cascade | Funnel structure via products | Matches probability chain | Errors propagate down the chain |
 
-The ranking score is a function of task predictions. Two dominant forms:
+### 9. Negative transfer and the seesaw
+
+**The idea in one sentence.** Negative transfer is when training tasks together makes a task worse than training it alone, and the seesaw is its most visible form: one task goes up exactly when another goes down.
+
+**Building intuition.** Two people share one steering wheel. If they want to go to nearby places, sharing saves fuel. If they want to go in opposite directions, the car zigzags and neither arrives. Shared parameters are the steering wheel; task gradients are the hands.
+
+You can measure the "opposite directions" directly. Suppose on a shared layer the click task's gradient is $g_1 = (1, 2)$ and the watch-time task's is $g_2 = (-2, 0.5)$. Their dot product is $1 \times (-2) + 2 \times 0.5 = -1$, which is negative: a step that helps one task hurts the other. Their cosine similarity is $-1 / (\sqrt{5} \times \sqrt{4.25}) \approx -1/4.61 \approx -0.22$.
+
+**Causes.**
+
+- **Conflicting gradients** on shared parameters, as in the example above.
+- **Imbalanced loss scales**: a regression loss in squared seconds swamping binary cross-entropy. A 30-second watch-time error gives a squared loss of 900, while a typical click cross-entropy is around 0.1, so the shared layers learn almost only watch time.
+- **Different data distributions**: tasks defined on different subsets, for example a purchase head trained only on clicks.
+- **Different optimal learning dynamics**: a sparse task overfits while a dense task is still learning.
+
+**Diagnostics.**
+
+- Compare each task to a single-task baseline.
+- Measure the cosine similarity between task gradients on the shared layers over training.
+- Check MMoE gate distributions (Section 8).
+- Look at per-task loss curves for one task diverging when another improves.
+
+The diagram below is a simple triage path from symptom to fix, which the next section expands on.
+
+```mermaid
+flowchart TD
+    A[Task worse than single-task baseline] --> B[Check loss scales]
+    B -->|very different| C[Normalise units or reweight losses]
+    B -->|similar| D[Check data definitions per task]
+    D -->|different subsets| E[Fix task definitions or use cascades]
+    D -->|same| F[Measure gradient cosine on shared layers]
+    F -->|persistently negative| G[PLE style experts or gradient surgery]
+    F -->|near zero or positive| H[Tune capacity and learning rates]
+```
+
+### 10. Loss weighting
+
+**The idea in one sentence.** The multi-task loss is a weighted sum of per-task losses, and the weights can be set by hand, learned from each task's noise level, adjusted to balance gradient sizes, or replaced by direct surgery on conflicting gradients.
+
+**Building intuition.** The total loss is
+
+$$
+\mathcal{L} = \sum_t w_t\mathcal{L}_t
+$$
+
+where $\mathcal{L}_t$ is the loss of task $t$ and $w_t$ its weight. The weights decide which task the shared layers listen to. Each method below answers "how should the weights be chosen?" differently.
+
+**Manual weights.** Tuned by validation and online value. This is still the most common choice in production, because the weights encode business priority, not just optimisation convenience.
+
+**Uncertainty weighting** (Kendall et al., 2018). Treat each task's noise as a learnable homoscedastic variance $\sigma_t^2$ (homoscedastic means the same for every example of the task). For regression:
+
+$$
+\mathcal{L} = \sum_t \frac{1}{2\sigma_t^2}\mathcal{L}_t + \log\sigma_t .
+$$
+
+The first term down-weights noisy tasks; the $\log\sigma_t$ term stops the model from making every $\sigma_t$ infinite. Substitute $s_t=\log\sigma_t^2$ for numerical stability:
+
+$$
+\mathcal{L} = \sum_t \tfrac12 e^{-s_t}\mathcal{L}_t + \tfrac12 s_t .
+$$
+
+Now set the derivative in $s_t$ to zero, step by step:
+
+$$
+\frac{\partial \mathcal{L}}{\partial s_t} = -\tfrac12 e^{-s_t}\mathcal{L}_t + \tfrac12 = 0 \quad\Rightarrow\quad e^{s_t}=\mathcal{L}_t .
+$$
+
+So at the optimum the effective weight $\tfrac12 e^{-s_t}$ is proportional to $1/\mathcal{L}_t$: **it equalises the scales of the tasks' losses.** For example, with a watch-time loss of 0.5 and a purchase loss of 0.01, the effective weights are proportional to 2 and 100, so the purchase task is upweighted 50 times relative to watch time. This is useful when tasks have arbitrary units, and less useful when a rare-event task has a tiny loss for good reasons, because it then gets upweighted a lot.
+
+**GradNorm** (Chen et al., 2018). Adjust $w_t$ so the gradient norm of each weighted task on the last shared layer,
+
+$$
+G_t=\lVert\nabla_W w_t\mathcal{L}_t\rVert ,
+$$
+
+tracks $\bar G\cdot r_t^{\alpha}$. Here $W$ is the last shared layer's weights, $\bar G$ is the average gradient norm across tasks, $r_t$ is the task's relative inverse training rate (its loss ratio to its initial loss, normalised by the average across tasks), and $\alpha$ is a hyperparameter controlling how strongly to rebalance. Tasks that train slowly get more gradient.
+
+**PCGrad** (Yu et al., 2020). For each pair with conflicting gradients ($g_i^\top g_j<0$), project $g_i$ onto the plane orthogonal to $g_j$:
+
+$$
+g_i \leftarrow g_i - \frac{g_i^\top g_j}{\lVert g_j\rVert^2}\,g_j .
+$$
+
+Here $g_i$ and $g_j$ are the gradients of tasks $i$ and $j$ on the shared parameters. This removes destructive interference. Using the example from Section 9, $g_1 = (1, 2)$, $g_2 = (-2, 0.5)$, $g_1^\top g_2 = -1$ and $\lVert g_2\rVert^2 = 4.25$. Then $g_1 \leftarrow (1,2) + 0.235 \times (-2, 0.5) = (0.53, 2.12)$, and the new dot product with $g_2$ is $-1.06 + 1.06 = 0$: the conflict is gone. PCGrad requires per-task gradients on shared parameters, meaning $T$ backward passes (one per task) or per-task gradient hooks; at billion-parameter scale, restrict it to the shared dense layers.
+
+**MGDA** (Sener and Koltun, 2018). Find the minimum-norm convex combination of task gradients, which is a Pareto-stationary direction (no task can be improved without hurting another). For two tasks, the combination $\alpha g_1 + (1-\alpha) g_2$ has the closed form $\alpha = \frac{(g_2 - g_1)^\top g_2}{\lVert g_1 - g_2\rVert^2}$, clipped to $[0,1]$. With the same gradients, $\alpha = 5.25 / 11.25 \approx 0.47$, giving the direction $(-0.6, 1.2)$. Its dot product with both $g_1$ and $g_2$ is $1.8$, so a step along it helps both tasks.
+
+The diagram places the methods by what they act on.
+
+```mermaid
+flowchart TD
+    A[Multi-task loss] --> B[Act on loss weights]
+    A --> C[Act on gradients]
+    B --> D[Manual: business priority]
+    B --> E[Uncertainty: equalise loss scale]
+    B --> F[GradNorm: balance gradient norms]
+    C --> G[PCGrad: project out conflicts]
+    C --> H[MGDA: min-norm common direction]
+```
+
+| Method | What it balances | Cost | Watch out for |
+| --- | --- | --- | --- |
+| Manual | Business priority | Online experiments | Slow to tune |
+| Uncertainty weighting | Loss scales | Negligible | Over-boosts rare-event tasks |
+| GradNorm | Gradient norms and training speed | Extra gradient norms per step | Extra hyperparameter $\alpha$ |
+| PCGrad | Gradient direction conflicts | One backward pass per task | Expensive at scale |
+| MGDA | Pareto-stationary direction | Small optimisation per step | Ignores business priority |
+
+**In my experience at scale.** These methods give modest offline gains and can interact badly with business-weighted value models. Fix loss scale and data-definition problems first; use PLE-style architectures for real conflicts; use gradient surgery when you can measure persistent conflict on shared layers.
+
+### 11. From predictions to a value: multi-objective fusion
+
+**The idea in one sentence.** A ranker has many heads (click, like, share, watch time, conversion), and fusion is the formula that turns their predictions into one number to sort by.
+
+**Building intuition.** Two candidate posts, with two heads, pClick and pShare:
+
+| Item | pClick | pShare |
+| --- | --- | --- |
+| A | 0.10 | 0.002 |
+| B | 0.06 | 0.004 |
+
+With an additive rule that values one share at 20 clicks, $V_A = 0.10 + 20 \times 0.002 = 0.14$ and $V_B = 0.06 + 20 \times 0.004 = 0.14$. A tie. Now suppose the share head is over-predicted by 20% for every item. Then $V_A = 0.10 + 0.048 = 0.148$ and $V_B = 0.06 + 0.096 = 0.156$, and B now wins. Nothing about the items changed; only a calibration error did.
+
+With a multiplicative rule and exponents of 1, $V_A = 0.10 \times 0.002 = 0.00020$ and $V_B = 0.06 \times 0.004 = 0.00024$. Scaling every pShare by 1.2 multiplies both scores by 1.2, so the order does not change.
+
+**The two dominant forms.**
 
 $$
 \text{additive: } V = \sum_t w_t\,\hat p_t, \qquad \text{multiplicative: } V = \prod_t \hat p_t^{\alpha_t}\ \Leftrightarrow\ \log V = \sum_t \alpha_t\log\hat p_t .
 $$
 
-Properties to know:
+Here $\hat p_t$ is the prediction of head $t$, $w_t$ is an additive weight (an exchange rate), and $\alpha_t$ is a multiplicative exponent. Taking logs shows that multiplicative fusion is just additive fusion in log space.
 
-- Additive fusion is in units (expected likes, expected seconds); weights have interpretations as exchange rates ("one share is worth 20 likes"). It is sensitive to calibration of every head: a head 20% over-predicted silently increases its weight by 20%.
-- Multiplicative fusion is invariant to a constant per-head miscalibration (a factor $c$ multiplies every candidate's score by $c^{\alpha_t}$, so ranking is unchanged) but not to slice-dependent miscalibration. It behaves like a soft AND: a near-zero prediction on any task kills the item.
-- Ads blend: $\text{score} = \text{eCPM} + \text{quality terms}$ (user value, negative-feedback penalties), all in money-equivalent units.
-- Weight search: online, via A/B sweeps, Bayesian optimisation over weights with multiple online metrics, or offline counterfactual estimation with logged propensities. The goal is a point on the Pareto frontier of business metrics chosen by product leadership, not by the model team alone.
+**Properties to know.**
 
-### LTV and regression targets: ZILN
+- **Additive fusion is in units** (expected likes, expected seconds), and the weights have interpretations as exchange rates ("one share is worth 20 likes"). It is sensitive to calibration of every head: a head 20% over-predicted silently increases its weight by 20%, as in the example.
+- **Multiplicative fusion is invariant to a constant per-head miscalibration.** A factor $c$ multiplies every candidate's score by $c^{\alpha_t}$, so the ranking is unchanged. It is not invariant to slice-dependent miscalibration (for example, over-prediction only for new users). It behaves like a soft AND: a near-zero prediction on any task kills the item. If item B's pShare were 0.00001, its multiplicative score would collapse to $6\times 10^{-7}$ regardless of a high pClick.
+- **Ads blend**: $\text{score} = \text{eCPM} + \text{quality terms}$ (user value, negative-feedback penalties), all in money-equivalent units.
+- **Weight search**: online, via A/B sweeps, Bayesian optimisation over weights with multiple online metrics, or offline counterfactual estimation with logged propensities. The goal is a point on the Pareto frontier of business metrics chosen by product leadership, not by the model team alone. [Chapter 21](./21_evaluation_metrics_and_the_online_offline_gap.md) discusses why offline and online metrics can disagree here.
 
-Purchase value and LTV are zero-inflated and heavy-tailed. MSE on raw values is dominated by whales; MSE on $\log(1+y)$ underestimates the mean. ZILN (Wang et al., 2019) models
+The diagram shows the fusion stage and the outer loop that tunes it.
+
+```mermaid
+flowchart LR
+    A[Click head] --> D[Fusion formula]
+    B[Share head] --> D
+    C[Watch time head] --> D
+    D --> E[Ranked list]
+    E --> F[A/B tests on business metrics]
+    F -->|weight search| G[Pareto point chosen by product leadership]
+    G -->|new weights| D
+```
+
+| Fusion | Units | Constant miscalibration | Behaviour |
+| --- | --- | --- | --- |
+| Additive | Interpretable exchange rates | Changes ranking | Soft OR: strong head can carry the item |
+| Multiplicative | Log-space, unitless | Ranking unchanged | Soft AND: one near-zero head kills the item |
+
+### 12. LTV and regression targets: ZILN
+
+**The idea in one sentence.** Purchase value and lifetime value (LTV) are mostly zeros plus a few very large numbers, so ZILN models them as "probability of buying at all" times "a log-normal distribution of how much, if they buy".
+
+**Building intuition.** Out of 1,000 users, perhaps 900 spend nothing, 95 spend 10 to 100 dollars, and 5 "whales" spend thousands. Two naive regressions both fail:
+
+- **MSE on raw values is dominated by whales.** One user with a 5,000-dollar error contributes as much squared loss as 2,500 users with 100-dollar errors.
+- **MSE on $\log(1+y)$ underestimates the mean.** It predicts something like a typical (median-like) spend, but for skewed data the mean is much larger than the median, and bidding and budgeting need the mean.
+
+ZILN (zero-inflated log-normal) handles both by splitting the problem.
+
+**The model.** ZILN (Wang et al., 2019) models
 
 $$
 p(y) = (1-q)\,\mathbb{1}[y=0] + q\,\text{LogNormal}(y;\mu,\sigma),
 $$
 
-with $q,\mu,\sigma$ outputs of a network. Negative log-likelihood per example:
+with $q,\mu,\sigma$ outputs of a network. Here $y$ is the spend, $q$ is the probability of spending anything, $\mathbb{1}[y=0]$ is 1 when $y=0$ and 0 otherwise, and $\text{LogNormal}(y;\mu,\sigma)$ means $\log y$ is normally distributed with mean $\mu$ and standard deviation $\sigma$.
+
+**The loss.** The negative log-likelihood per example is
 
 $$
 -\mathbb{1}[y=0]\log(1-q) - \mathbb{1}[y>0]\left[\log q - \log\!\big(y\sigma\sqrt{2\pi}\big) - \frac{(\log y-\mu)^2}{2\sigma^2}\right].
 $$
 
-Point prediction for ranking or bidding: $\mathbb{E}[y]=q\,\exp(\mu+\sigma^2/2)$. Evaluate with normalized Gini and decile calibration charts, not just MSE.
+The first term is a classification loss on "spends or not". The bracket is $\log q$ plus the log-normal log-density, which only applies to spenders.
 
-### Uplift modeling basics
+*Worked example.* Let the network output $q = 0.1$, $\mu = 3$, $\sigma = 1$.
 
-A conversion model predicts $P(\text{convert}\mid x, \text{shown})$. What the advertiser should pay for is the incremental effect $\tau(x)=\mathbb{E}[Y\mid T=1,x]-\mathbb{E}[Y\mid T=0,x]$: many converters would have converted anyway. Estimators:
+- For a non-spender ($y = 0$), the loss is $-\log 0.9 \approx 0.105$.
+- For a spender with $y = 20$: $\log 20 \approx 3.00$, so the squared term is nearly 0; $\log(20 \times 1 \times 2.507) \approx 3.91$; $\log q \approx -2.30$. The loss is $2.30 + 3.91 \approx 6.22$.
 
-- **S-learner**: one model with treatment as a feature; $\hat\tau = f(x,1)-f(x,0)$. Can ignore $T$ if it is weak relative to $x$.
-- **T-learner**: separate models per arm; noisy difference of two noisy estimates.
-- **X-learner** (Künzel et al., 2019): impute individual effects using the other arm's model and combine with propensity weights; good with unbalanced arms.
-- **Transformed outcome**: with randomisation probability $e$, $Z=Y\left(\frac{T}{e}-\frac{1-T}{1-e}\right)$ has $\mathbb{E}[Z\mid x]=\tau(x)$; regress $Z$ on $x$.
+**Point prediction for ranking or bidding.**
 
-Requirements: randomised treatment data (holdouts, ghost ads or PSA controls), evaluation with uplift or Qini curves (there is no individual-level ground truth). Uplift effects are small relative to outcome variance, so you need much more data than for response models.
+$$
+\mathbb{E}[y]=q\,\exp(\mu+\sigma^2/2)
+$$
+
+With the numbers above, $\mathbb{E}[y] = 0.1 \times e^{3.5} \approx 0.1 \times 33.1 = 3.31$. Compare the spender median $e^{\mu} = e^3 \approx 20.1$ with the spender mean $e^{3.5} \approx 33.1$: the $\sigma^2/2$ term is exactly what a log-space regression forgets, which is why it underestimates the mean.
+
+The diagram shows the two-part structure.
+
+```mermaid
+flowchart LR
+    A[User features] --> B[Shared network]
+    B --> C[q: probability of any spend]
+    B --> D[mu and sigma: log-normal spend]
+    C --> E[Expected value: q times exp of mu plus half sigma squared]
+    D --> E
+    E --> F[Ranking or bidding]
+```
+
+**How to evaluate.** Evaluate with normalized Gini (how well the model ranks high-value users above low-value ones) and decile calibration charts (predicted versus actual mean value in each decile of prediction), not just MSE, which is again dominated by a few whales.
+
+### 13. Uplift modeling basics
+
+**The idea in one sentence.** A conversion model predicts who will convert after seeing an ad, but what the advertiser really pays for is who converts *because of* the ad, and uplift models estimate that difference.
+
+**Building intuition.** Run a randomised test: half of eligible users see the ad (treatment), half do not (control). Treated users convert at 3.0%, control users at 2.5%. A conversion model would happily predict "3% will convert" for the treated group, but only $3.0 - 2.5 = 0.5$ percentage points are caused by the ad. In other words, $2.5/3.0 \approx 83\%$ of the treated conversions would have happened anyway. Many converters would have converted anyway, and an ad system that targets them wastes budget.
+
+**The formula.** A conversion model predicts $P(\text{convert}\mid x, \text{shown})$. What the advertiser should pay for is the incremental effect
+
+$$
+\tau(x)=\mathbb{E}[Y\mid T=1,x]-\mathbb{E}[Y\mid T=0,x]
+$$
+
+Here $Y$ is the outcome (conversion), $T$ is the treatment indicator (1 if shown the ad, 0 if not), $x$ is the user's features, and $\tau(x)$ is the conditional average treatment effect for users like $x$.
+
+**Estimators.**
+
+- **S-learner** ("single"): one model with treatment as a feature; $\hat\tau = f(x,1)-f(x,0)$. It can ignore $T$ if $T$ is weak relative to $x$, since a tree or network may simply never split on it, giving an estimated uplift near zero.
+- **T-learner** ("two"): separate models per arm; the estimate is a noisy difference of two noisy estimates.
+- **X-learner** (Künzel et al., 2019): impute individual effects using the other arm's model and combine with propensity weights; good with unbalanced arms (for example a 90/10 split).
+- **Transformed outcome**: with randomisation probability $e$, define
+
+$$
+Z=Y\left(\frac{T}{e}-\frac{1-T}{1-e}\right),
+$$
+
+which has $\mathbb{E}[Z\mid x]=\tau(x)$, so you regress $Z$ on $x$ with any ordinary regression model. Here $e$ is the probability of being assigned to treatment (not Euler's number). *Check with the example:* with $e = 0.5$, treated converters get $Z = 2$ and control converters get $Z = -2$. The expected $Z$ is $0.5 \times 2 \times 0.030 - 0.5 \times 2 \times 0.025 = 0.030 - 0.025 = 0.005$, exactly the 0.5-point uplift.
+
+The diagram shows the uplift workflow from data to evaluation.
+
+```mermaid
+flowchart LR
+    A[Randomised treatment data] --> B[S-learner]
+    A --> C[T-learner]
+    A --> D[X-learner]
+    A --> E[Transformed outcome regression]
+    B --> F[Estimated uplift per user]
+    C --> F
+    D --> F
+    E --> F
+    F --> G[Uplift or Qini curves on holdout]
+```
+
+| Estimator | Models trained | Strength | Weakness |
+| --- | --- | --- | --- |
+| S-learner | One, with $T$ as a feature | Simple, shares data | May ignore a weak $T$ |
+| T-learner | One per arm | Simple, flexible | Noisy difference of two noisy estimates |
+| X-learner | Per-arm plus imputed effects | Good with unbalanced arms | More moving parts |
+| Transformed outcome | One regression on $Z$ | Directly targets $\tau(x)$ | High variance of $Z$ |
+
+**Requirements.**
+
+- **Randomised treatment data**: holdouts, ghost ads or PSA controls (public service announcement ads shown to the control group in place of the real ad).
+- **Evaluation with uplift or Qini curves**: there is no individual-level ground truth, because no user is both treated and untreated. These curves rank users by predicted uplift and measure the cumulative incremental conversions in randomised groups.
+- **Much more data than for response models**: uplift effects are small relative to outcome variance. In the example, the signal is 0.5 points on top of a 2.5 to 3% base rate.
+
+[Chapter 30](./30_causal_inference_beyond_ab_tests.md) covers heterogeneous treatment effects in more depth.
+
+### Key takeaways
+
+- Funnel rates have different denominators: pCTR and pCTCVR live on all impressions, pCVR on clicks only. eCPM multiplies bid, pCTR and pCVR, so pCVR errors become pricing errors.
+- Training pCVR on clicks only causes sample selection bias and data sparsity; SSB becomes a true bias when hidden confounders make the data missing-not-at-random.
+- ESMM trains pCTR and pCTCVR on the entire space and learns pCVR through the product; ESCM2 adds IPS or doubly robust CVR losses with pCTR as the propensity, which need clipping and self-normalisation.
+- Conversion labels are policies (window, attribution model, event type), and delay creates fake negatives. DFM models eventual conversion and delay jointly as a survival model with a cure fraction.
+- Streaming methods (FNW, FNC, ES-DFM, DEFER, FSIW) reweight examples by $p(y\mid x)/b(y\mid x)$; all depend on estimates, so keep calibration on matured labels as a backstop.
+- Shared-bottom, MMoE and PLE trade sharing against conflict; diagnose negative transfer with single-task baselines, gradient cosines, gate entropy and per-task loss curves before reaching for loss-weighting or gradient surgery.
+- Additive fusion is interpretable but calibration-sensitive; multiplicative fusion is robust to constant miscalibration but acts as a soft AND. The chosen Pareto point is a product decision.
+- Use ZILN for zero-inflated, heavy-tailed value with $\mathbb{E}[y]=q\exp(\mu+\sigma^2/2)$, and uplift models on randomised data, evaluated with Qini curves, when the goal is incremental conversions.
 
 ## Question bank
 

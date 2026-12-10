@@ -31,19 +31,70 @@ Where senior candidates plateau: they can recite SimCLR, MoCo and BYOL but canno
 
 ## Primer: what you must own
 
-### What makes a representation good
+This primer covers how models learn useful representations without labels, and how those representations are judged, shipped and maintained in search, recommendation and ads systems. It starts with what "good" means for an embedding, then walks through the main families of self-supervised learning (SSL): contrastive, non-contrastive, masked modelling, latent prediction and clustering. The second half turns to practice: SSL as an auxiliary loss in recommenders, shared foundation embeddings, evaluation and diagnostics, scaling, version compatibility, and when SSL is worth it. Each section begins with the idea in one sentence, builds intuition with a small example, and only then introduces formulas, with every symbol defined.
 
-A representation is a map $f: \mathcal{X} \to \mathbb{R}^d$. "Good" only has meaning relative to a family of downstream tasks $\mathcal{T}$. Three working definitions matter in interviews:
+### 1. What makes a representation good
 
-1. **Linear separability.** For tasks of interest, a linear model on $f(x)$ performs well. This is what the linear probe measures. It rewards representations that have already disentangled the relevant factors into directions.
-2. **Invariance and equivariance.** $f$ is invariant to a transformation $t$ if $f(t(x)) = f(x)$; equivariant if $f(t(x)) = \rho(t) f(x)$ for some known action $\rho$ in representation space. Invariance discards information; equivariance keeps it in a structured way. Colour-jitter invariance is great for object classification and fatal for "find me this dress in red". Every SSL objective encodes a choice here, usually implicitly through augmentations.
-3. **Transfer and sample efficiency.** The representation lowers the number of labels needed for a new task. Formally, if $f$ makes the downstream optimal predictor simple (low-norm linear), generalisation bounds scale with that norm rather than with the raw input complexity (Arora et al., 2019, give the contrastive version of this argument under a latent-class model).
+**The idea in one sentence.** A representation is only "good" relative to the tasks that will use it, and the three common definitions of good (linear separability, the right invariances, and label efficiency) pull against each other.
 
-The thing nobody tells you is that these pull against each other. Maximal invariance gives clean clusters and great linear probes on the pretraining-aligned task and destroys information needed by some other task. A foundation embedding for many surfaces must therefore be *less* invariant than a single-task one, which is why masked modelling (which keeps more information) often transfers more broadly while contrastive objectives probe better.
+**Building intuition.** Imagine an embedding for fashion product photos with just three dimensions: one that tracks garment type (dress versus shirt), one that tracks colour, and one that tracks the lighting in the photo. A classifier that predicts "dress or shirt" only needs the first dimension; the other two are noise to it. A visual search feature that answers "find me this dress in red" needs the first two and should ignore the third.
 
-A useful information-theoretic picture: let $V_1, V_2$ be two views. Contrastive objectives maximise a lower bound on $I(f(V_1); f(V_2))$. The ideal representation keeps the information shared by the views (assumed task-relevant) and discards view-specific nuisance. That is only correct if your augmentation design makes the shared information equal the task information (Tian et al., 2020, *What Makes for Good Views for Contrastive Learning*).
+Now suppose SSL training makes the embedding invariant to colour, so the colour dimension is squashed to near zero. Take two red and blue dresses with embeddings $(0.9, 0.8, 0.1)$ and $(0.9, -0.8, 0.3)$ before training. Their cosine similarity is $(0.81 - 0.64 + 0.03) / (\sqrt{1.46} \times \sqrt{1.54}) = 0.20 / 1.50 \approx 0.13$: they look quite different. After colour-invariant training, say they become $(0.9, 0.0, 0.1)$ and $(0.9, 0.0, 0.3)$. Now the cosine is $(0.81 + 0.03) / (\sqrt{0.82} \times \sqrt{0.90}) = 0.84 / 0.859 \approx 0.98$. Garment classification got easier; the colour search became impossible. That is the whole tension of this chapter in two vectors.
 
-### The families at a glance
+**The formal setup.** A representation is a map
+
+$$
+f: \mathcal{X} \to \mathbb{R}^d
+$$
+
+Here $\mathcal{X}$ is the input space (images, item feature records, user histories) and $d$ is the embedding dimension. "Good" only has meaning relative to a family of downstream tasks $\mathcal{T}$. Three working definitions matter in interviews.
+
+1. **Linear separability.** For tasks of interest, a linear model on $f(x)$ performs well. This is what the **linear probe** measures: freeze $f$, train only a linear classifier on top. It rewards representations that have already disentangled the relevant factors into directions.
+2. **Invariance and equivariance.** $f$ is **invariant** to a transformation $t$ if $f(t(x)) = f(x)$, and **equivariant** if $f(t(x)) = \rho(t) f(x)$ for some known action $\rho$ in representation space. Here $t$ is something like "rotate 90 degrees" or "shift hue", and $\rho(t)$ is the matching, predictable change in the embedding (for example a fixed rotation of some coordinates). Invariance discards information; equivariance keeps it in a structured way. Colour-jitter invariance is great for object classification and fatal for "find me this dress in red". Every SSL objective encodes a choice here, usually implicitly through its augmentations.
+3. **Transfer and sample efficiency.** The representation lowers the number of labels needed for a new task. Formally, if $f$ makes the downstream optimal predictor simple (a low-norm linear model), generalisation bounds scale with that norm rather than with the raw input complexity. Arora et al. (2019) give the contrastive version of this argument under a latent-class model.
+
+**The tension nobody tells you about.** These definitions pull against each other. Maximal invariance gives clean clusters and great linear probes on the pretraining-aligned task, and destroys information needed by some other task. A foundation embedding meant for many surfaces must therefore be *less* invariant than a single-task one. This is why masked modelling, which keeps more information, often transfers more broadly, while contrastive objectives score better on linear probes.
+
+**An information-theoretic picture.** Let $V_1$ and $V_2$ be two **views** of the same input, for example two random crops of one photo. Contrastive objectives maximise a lower bound on the mutual information
+
+$$
+I(f(V_1); f(V_2))
+$$
+
+Here $I(\cdot\,;\cdot)$ is mutual information: how much knowing one embedding tells you about the other. The ideal representation keeps the information shared by the views (assumed to be task-relevant) and discards view-specific nuisance (assumed irrelevant). That is only correct if your augmentation design makes the shared information equal to the task information (Tian et al., 2020, *What Makes for Good Views for Contrastive Learning*). If colour is changed between views, colour is not shared, so colour is thrown away.
+
+The diagram below shows how the augmentation choice flows through to what the embedding keeps.
+
+```mermaid
+flowchart LR
+    X[Input item] --> T1[Augmentation 1]
+    X --> T2[Augmentation 2]
+    T1 --> V1[View 1]
+    T2 --> V2[View 2]
+    V1 --> S[Shared information kept]
+    V2 --> S
+    V1 --> N[View-specific detail discarded]
+    V2 --> N
+    S --> G[Good only if shared info equals task info]
+```
+
+**Why it matters in practice.** Before choosing an SSL method, list the downstream consumers and the factors each one needs. Any factor your augmentations vary will be lost. Any factor you need but cannot preserve is an argument for a less invariant objective, such as masked modelling, or for equivariant designs.
+
+### 2. The families at a glance
+
+**The idea in one sentence.** Every SSL method invents a prediction task from unlabelled data and adds some mechanism to stop the model from "cheating" by outputting the same vector for everything, a failure called **collapse**.
+
+**Building intuition.** Take one user's watch history: `[A, B, C, D, E]`. Each family turns it into a training signal differently.
+
+- **Contrastive:** make two noisy copies, say `[A, B, C]` and `[B, _, D, E]`, and train the model so these two copies embed close together, while copies from other users in the batch embed far apart.
+- **Non-contrastive:** same two copies, pull them together, but use no other users at all; something else in the architecture or loss must prevent collapse.
+- **Masked modelling:** hide `C` and ask the model to predict it from `[A, B, _, D, E]`.
+- **Latent prediction:** hide `[D, E]` and predict *the embedding* a slowly updated target network would give them, not the item IDs themselves.
+- **Clustering and distillation:** assign each copy to one of, say, 3000 learned "taste prototypes" and require both copies to land in the same one.
+
+The danger common to all of them: if the model outputs the constant vector $c$ for every input, then "two views agree" is trivially satisfied with zero loss. Each family has its own answer to this, which is the column to remember in the table below.
+
+The tree below groups the named methods by family, and shows which families have been carried over to recommender systems.
 
 ```mermaid
 flowchart TD
@@ -65,106 +116,336 @@ flowchart TD
 | Latent prediction | Predict target embeddings of masked regions | EMA target plus masking | Semantic features without pixel detail |
 | Clustering | Consistent cluster assignment across views | Equipartition or centering | Strong kNN, emergent segmentation |
 
-### Contrastive learning
+**How to read the table.** "EMA" means exponential moving average: a second copy of the network whose weights slowly trail the trained network's weights. "kNN" means k-nearest-neighbour classification, which uses the embedding directly with no training. The rest of the primer takes each row in turn.
 
-**SimCLR** (Chen et al., 2020). For a batch of $N$ examples, create two augmented views each, encode with backbone $h = f(x)$ and projection head $z = g(h)$, L2-normalise, and apply NT-Xent: for positive pair $(i, j)$,
+### 3. Contrastive learning: SimCLR and MoCo
+
+**The idea in one sentence.** Contrastive learning trains an encoder so that two augmented views of the same example score higher with each other than with views of any other example in the batch, turning representation learning into a classification problem: "which of these is my partner?"
+
+**Building intuition.** Picture a party game. Each guest gets two halves of a torn photo; they must find the person holding the matching half among everyone in the room. To succeed, a guest must learn what really identifies their photo (the content) and ignore what the tearing changed (the edges). The other guests are the **negatives**; the matching half is the **positive**.
+
+**SimCLR** (Chen et al., 2020) is the cleanest version. The pipeline below shows one training step.
+
+```mermaid
+flowchart LR
+    X[Batch of N images] --> A1[Augment view 1]
+    X --> A2[Augment view 2]
+    A1 --> F[Backbone f gives h]
+    A2 --> F
+    F --> G[Projection head g gives z]
+    G --> NZ[L2 normalise]
+    NZ --> L[NT-Xent loss over 2N views]
+    F -.->|kept for downstream use| D[Representation h]
+```
+
+For a batch of $N$ examples, create two augmented views of each, encode each with the backbone $h = f(x)$ and projection head $z = g(h)$, L2-normalise $z$, and apply the **NT-Xent** loss (normalised temperature-scaled cross-entropy). For a positive pair $(i, j)$:
 
 $$
-\ell_{i,j} = -\log \frac{\exp(z_i^\top z_j / \tau)}{\sum_{k \ne i}^{2N} \exp(z_i^\top z_k / \tau)}.
+\ell_{i,j} = -\log \frac{\exp(z_i^\top z_j / \tau)}{\sum_{k \ne i}^{2N} \exp(z_i^\top z_k / \tau)}
 $$
 
-Each anchor has $2N-2$ negatives. Findings that still matter: (a) composition of augmentations matters more than any single one; random crop plus colour distortion was essential because without colour jitter the network solves the task with colour histograms; (b) the projection head matters, and the representation *before* the head transfers better, because the head absorbs the invariances the loss forces (it throws away colour, orientation, and so on); (c) large batches (4096-8192) and long training help, because negatives are drawn from the batch. ResNet-50 linear probe on ImageNet reached about 69 percent top-1, versus about 76 percent supervised.
+Here $z_i$ is the normalised embedding of the anchor view, $z_j$ is its partner view, $z_k$ ranges over all other $2N - 1$ views in the batch (the partner plus everyone else), and $\tau$ is the temperature. The numerator rewards the positive; the denominator is a softmax over all candidates. Each anchor therefore has $2N-2$ negatives.
 
-**MoCo** (He et al., 2020) decouples the number of negatives from the batch size: keys come from a momentum encoder $\theta_k \leftarrow m\theta_k + (1-m)\theta_q$ with $m = 0.999$ and are stored in a FIFO queue of 65,536. The momentum encoder keeps keys in the queue approximately consistent; with $m = 0.9$ training is unstable, and with no momentum (copying the query encoder) it fails, because queued keys come from rapidly changing encoders. MoCo v2 added SimCLR's MLP head and augmentations. The same queue trick appears in retrieval as cross-batch memory (see [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md)).
+**A worked example.** Take $N = 2$, so there are 4 views and each anchor has $2N - 2 = 2$ negatives. Suppose the anchor's cosine with its partner is $0.8$, and with the two negatives it is $0.2$ and $-0.1$. With $\tau = 0.5$ the scaled scores are $1.6$, $0.4$ and $-0.2$. Exponentiating gives $4.953$, $1.492$ and $0.819$, which sum to $7.264$. The softmax probability of the positive is $4.953 / 7.264 = 0.682$, and the loss is $-\log 0.682 = 0.383$. Training pushes the positive's cosine up and the negatives' cosines down until that probability nears 1.
 
-**Temperature.** With $p_k$ the softmax weight on negative $k$, the gradient of the loss with respect to anchor $z_i$ is
+**Findings from SimCLR that still matter.**
+
+- **(a) The composition of augmentations matters more than any single one.** Random crop plus colour distortion was essential. Without colour jitter, the network solves the task with colour histograms: two crops of the same photo share a colour distribution, so the model matches on that shortcut instead of learning content.
+- **(b) The projection head matters, and the representation *before* the head transfers better.** The head absorbs the invariances the loss forces (it throws away colour, orientation, and so on), so $h$ retains information that $z$ has discarded.
+- **(c) Large batches (4096-8192) and long training help,** because negatives are drawn from the batch: more batch means more and harder negatives.
+
+The result: a ResNet-50 linear probe on ImageNet reached about 69 percent top-1, versus about 76 percent for supervised training.
+
+**MoCo** (He et al., 2020) decouples the number of negatives from the batch size. Instead of using only the current batch, it keeps a first-in, first-out **queue** of 65,536 keys (encoded negatives) from recent batches. Those keys come from a **momentum encoder**, a slowly moving copy of the query encoder:
 
 $$
-\frac{\partial \ell_i}{\partial z_i} = \frac{1}{\tau}\Big(\sum_{k} p_k z_k - z_j\Big).
+\theta_k \leftarrow m\,\theta_k + (1-m)\,\theta_q, \qquad m = 0.999
 $$
 
-Small $\tau$ sharpens $p_k$ onto the hardest negatives (a hardness-aware loss) and enlarges gradients; large $\tau$ treats negatives uniformly. Too small and you over-penalise false negatives (semantically similar samples that happen to be different instances), breaking semantic clusters; too large and uniformity is weak. Wang and Liu (2021) call this the uniformity-tolerance dilemma. Typical values: 0.1-0.2 for images, 0.05 for sentence embeddings (SimCSE), 0.1-0.3 for recsys auxiliary losses, or learned as in CLIP.
+Here $\theta_q$ are the weights of the query encoder trained by backpropagation, $\theta_k$ are the key encoder's weights, and $m$ is the momentum. With $m = 0.999$, each step moves the key encoder only 0.1 percent of the way toward the query encoder; the half-life of an old weight is about $\ln 0.5 / \ln 0.999 \approx 693$ steps. With a batch of 256, the queue spans the last 256 batches, so the keys in it were produced by encoders that differ only slightly from each other.
 
-### Alignment and uniformity
+That consistency is the whole point. With $m = 0.9$ training is unstable, and with no momentum (copying the query encoder each step) it fails, because queued keys then come from rapidly changing encoders and are not comparable to fresh queries. MoCo v2 added SimCLR's MLP head and augmentations. The same queue trick appears in retrieval as cross-batch memory (see [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md)).
 
-Wang and Isola (2020) decompose contrastive learning into two properties on the unit hypersphere:
+**Trade-offs.**
+
+| | SimCLR | MoCo |
+|---|---|---|
+| Source of negatives | Current batch | Queue of past keys |
+| Negatives per anchor | $2N-2$ | 65,536 |
+| Batch size needed | Very large, 4096-8192 | Ordinary, for example 256 |
+| Extra machinery | None | Momentum encoder and queue |
+| Risk | Memory and compute cost | Stale keys if momentum is too low |
+
+### 4. Temperature in contrastive losses
+
+**The idea in one sentence.** The temperature $\tau$ decides how much of the training signal goes to the hardest negatives, so it trades off pushing apart near-duplicates against keeping semantically similar items together.
+
+**Building intuition.** Suppose an anchor has three negatives with cosine similarities $0.7$, $0.3$ and $0.0$. The first is a hard negative: it looks a lot like the anchor. How hard does training push on each? In the contrastive loss, each negative is pushed away in proportion to its softmax weight. Looking only at how the push is shared among the three negatives:
+
+| Temperature | Share on cosine 0.7 | Share on cosine 0.3 | Share on cosine 0.0 |
+|---|---|---|---|
+| $\tau = 1$ | 0.46 | 0.31 | 0.23 |
+| $\tau = 0.1$ | 0.981 | 0.018 | 0.001 |
+
+At $\tau = 1$ the weights are $e^{0.7} = 2.01$, $e^{0.3} = 1.35$ and $e^{0} = 1$, so the push is spread fairly evenly. At $\tau = 0.1$ the weights are $e^{7} = 1097$, $e^{3} = 20.1$ and $e^{0} = 1$, so almost all of the push lands on the single hardest negative. That is the right behaviour if that negative really is a different thing, and the wrong one if it is actually the same product photographed differently, or a near-identical song.
+
+**The gradient.** Let $p_k$ be the softmax weight that the loss gives to candidate $k$ (the sum below runs over all candidates in the denominator, so the positive $z_j$ also appears with its own weight $p_j$). The gradient of the loss with respect to the anchor embedding $z_i$ is
+
+$$
+\frac{\partial \ell_i}{\partial z_i} = \frac{1}{\tau}\Big(\sum_{k} p_k z_k - z_j\Big)
+$$
+
+Here $\sum_k p_k z_k$ is the probability-weighted average of the candidates the model currently confuses with the positive, and $z_j$ is the positive. Gradient descent moves $z_i$ toward $z_j$ and away from that weighted average. Two effects come from $\tau$:
+
+- **Small $\tau$** sharpens $p_k$ onto the hardest negatives, making the loss **hardness-aware**, and the $1/\tau$ factor enlarges gradients.
+- **Large $\tau$** treats negatives nearly uniformly.
+
+**The uniformity-tolerance dilemma.** Too small a temperature over-penalises **false negatives**: semantically similar samples that happen to be different instances, such as two photos of the same breed of dog. Pushing them apart breaks semantic clusters. Too large a temperature and **uniformity** (spreading embeddings over the sphere, Section 5) is weak. Wang and Liu (2021) call this the uniformity-tolerance dilemma: you want uniformity, but also tolerance for semantically close neighbours.
+
+**Typical values.**
+
+| Setting | Typical $\tau$ |
+|---|---|
+| Images | 0.1-0.2 |
+| Sentence embeddings, SimCSE | 0.05 |
+| Recsys auxiliary losses | 0.1-0.3 |
+| CLIP | Learned |
+
+**A common confusion.** Lowering $\tau$ is not the same as "training harder" in a uniformly good sense. In recommendation, where many in-batch "negatives" are items the user would also like, a very low $\tau$ teaches the model to separate items that should be neighbours. If retrieval recall drops while the training loss looks great, check the temperature and the false-negative rate.
+
+### 5. Alignment and uniformity
+
+**The idea in one sentence.** Contrastive learning does two jobs at once: it pulls positive pairs together (**alignment**) and spreads all embeddings evenly over the unit sphere (**uniformity**), and the second job is exactly what negatives are for.
+
+**Building intuition.** Think of seating guests at a round table. Alignment says couples should sit next to each other. Uniformity says the guests as a whole should use the whole table, not crowd into one corner. If you only enforced alignment, the easiest solution would be to put everyone in the same chair: every couple is together, and the table is useless. That "everyone in one chair" outcome is collapse.
+
+**The two losses.** Wang and Isola (2020) decompose contrastive learning into two properties on the unit hypersphere:
 
 $$
 \mathcal{L}_{\text{align}} = \mathbb{E}_{(x,y)\sim p_{\text{pos}}} \lVert f(x) - f(y) \rVert_2^{\alpha}, \qquad
-\mathcal{L}_{\text{uniform}} = \log \mathbb{E}_{x,y \sim p_{\text{data}}} e^{-t\lVert f(x) - f(y) \rVert_2^2},
+\mathcal{L}_{\text{uniform}} = \log \mathbb{E}_{x,y \sim p_{\text{data}}} e^{-t\lVert f(x) - f(y) \rVert_2^2}
 $$
 
-usually with $\alpha = 2$, $t = 2$. Alignment says positives are close; uniformity says the embedding distribution spreads over the sphere and preserves as much information as possible. The key result: as the number of negatives $M \to \infty$, the normalised InfoNCE loss satisfies
+Here $f(x)$ is the unit-normalised embedding, $p_{\text{pos}}$ is the distribution of positive pairs, $p_{\text{data}}$ draws two independent examples, $\alpha$ is an exponent and $t$ a scale; usually $\alpha = 2$ and $t = 2$. Lower is better for both. Alignment says positives are close; uniformity says the embedding distribution spreads over the sphere and so preserves as much information as possible.
+
+**A worked example.** For alignment, if a positive pair has cosine $0.9$, its squared distance is $2 - 2 \times 0.9 = 0.2$, so it contributes $0.2$ to $\mathcal{L}_{\text{align}}$ with $\alpha = 2$. For uniformity, compare two toy embedding tables:
+
+- **Collapsed:** every item maps to the same point. Every distance is 0, so $\mathbb{E}\,e^{0} = 1$ and $\mathcal{L}_{\text{uniform}} = \log 1 = 0$, the worst possible value.
+- **Two opposite points, half the items at each:** a random pair lands on the same point half the time (distance 0, term $e^0 = 1$) and on opposite points half the time (squared distance 4, term $e^{-8} \approx 0.0003$). The expectation is about $0.5002$ and $\mathcal{L}_{\text{uniform}} \approx \log 0.5 = -0.69$. Spreading over more of the sphere pushes this lower still.
+
+**The key result.** As the number of negatives $M \to \infty$, the normalised InfoNCE loss satisfies
 
 $$
-\mathcal{L}_{\text{NCE}} - \log M \;\to\; -\frac{1}{\tau}\mathbb{E}_{\text{pos}}\big[f(x)^\top f(y)\big] + \mathbb{E}_{x}\Big[\log \mathbb{E}_{y^-}\, e^{f(x)^\top f(y^-)/\tau}\Big].
+\mathcal{L}_{\text{NCE}} - \log M \;\to\; -\frac{1}{\tau}\mathbb{E}_{\text{pos}}\big[f(x)^\top f(y)\big] + \mathbb{E}_{x}\Big[\log \mathbb{E}_{y^-}\, e^{f(x)^\top f(y^-)/\tau}\Big]
 $$
 
-The first term is alignment (for unit vectors $\lVert u - v \rVert^2 = 2 - 2u^\top v$). The second is minimised by the uniform distribution on the sphere, a uniformity term. This explains several practical facts in one stroke: why negatives are needed (without the second term, the trivial constant map is optimal), why the number of negatives matters (the second term is estimated better), and why the two metrics are a cheap diagnostic you can compute on any embedding table without labels.
+Here $\mathcal{L}_{\text{NCE}}$ is the InfoNCE loss (the general form of NT-Xent), $(x, y)$ is a positive pair, $y^-$ is a random negative, and $\tau$ is the temperature. Read it term by term:
 
-### Non-contrastive learning: avoiding collapse without negatives
+1. **The first term is alignment.** For unit vectors $\lVert u - v \rVert^2 = 2 - 2u^\top v$, so maximising the positive dot product is the same as minimising the positive distance.
+2. **The second term is uniformity.** It is the log of the average similarity to random negatives, and it is minimised by the uniform distribution on the sphere.
 
-Without negatives, $f(x) = c$ minimises any "two views agree" loss. Four mechanisms prevent it.
+**What this explains in one stroke.**
 
-**BYOL** (Grill et al., 2020). Online network (encoder, projector, *predictor* $q$) and target network (encoder, projector) updated as an EMA of the online weights. Loss: $\lVert \bar{q}(z_\theta) - \bar{z}'_\xi \rVert^2$ on normalised vectors, symmetrised, with no gradient through the target. Reached about 74 percent linear probe on ResNet-50 without negatives, and was more robust to batch size and to removing colour jitter than SimCLR.
+- **Why negatives are needed:** without the second term, the trivial constant map is optimal.
+- **Why the number of negatives matters:** the second term is estimated better with more of them.
+- **Why the two metrics are a cheap diagnostic:** you can compute alignment and uniformity on any embedding table without labels, given only some positive pairs (for example co-engaged items).
 
-**SimSiam** (Chen and He, 2021) showed the EMA is not essential: a shared encoder, a predictor on one branch, and a **stop-gradient** on the other suffice. Remove stop-grad and the output collapses within a few epochs (per-channel std of normalised output goes to zero). Their interpretation is an alternating optimisation, similar to EM or k-means:
+**Why it matters in practice.** When a new embedding version underperforms, compute both numbers for the old and new tables. A model with better alignment but much worse uniformity has drifted toward collapse; a model with great uniformity but poor alignment has stopped encoding which items go together. Section 11 shows a recsys result (SimGCL) that this lens explains.
 
-$$
-\min_{\theta,\eta}\; \mathbb{E}_{x,T}\big\lVert f_\theta(T(x)) - \eta_x \big\rVert^2,
-$$
+### 6. Non-contrastive learning, part 1: BYOL and SimSiam
 
-where $\eta_x$ is a per-image target. Fixing $\theta$, the optimal $\eta_x = \mathbb{E}_T[f_\theta(T(x))]$; fixing $\eta$, update $\theta$. Stop-grad implements the "fix $\eta$" step with a one-sample estimate; the predictor approximates the expectation over augmentations. Tian, Chen and Ganguli (2021) analysed the linear case: the predictor's eigenspace aligns with the correlation matrix of the online representation, and the dynamics have non-collapsed stable fixed points provided the predictor learns faster or is set by the correlation matrix (DirectPred). This remains a partially understood area; say so in interviews.
+**The idea in one sentence.** BYOL and SimSiam learn by making two views agree with no negatives at all, and avoid collapse through architectural asymmetry: a predictor on one branch and no gradient through the other.
 
-**Barlow Twins** (Zbontar et al., 2021). Compute the cross-correlation matrix $\mathcal{C}$ between batch-standardised embeddings of the two views ($d \times d$, averaged over the batch) and push it to identity:
+**Building intuition.** Without negatives, $f(x) = c$ (a constant) minimises any "two views agree" loss. So why does a network trained only to make views agree not immediately collapse? The answer is that the two branches are not treated equally. One branch is the **student**: it has an extra small network, the **predictor**, and receives gradients. The other is the **target**: it receives no gradient, so the student chases a target that it cannot directly drag toward the constant. Think of a student copying the answers of a teacher who is not allowed to look back at the student's work. The teacher drifts slowly, but never purely to match the student's laziness.
 
-$$
-\mathcal{L}_{\text{BT}} = \sum_i (1 - \mathcal{C}_{ii})^2 + \lambda \sum_i \sum_{j \ne i} \mathcal{C}_{ij}^2, \qquad \lambda \approx 5 \times 10^{-3}.
-$$
+Four mechanisms are used across non-contrastive methods to prevent collapse: an EMA target, a predictor with stop-gradient, decorrelation of dimensions (Barlow Twins), and explicit variance and covariance terms (VICReg). This section covers the first two; Section 7 covers the rest.
 
-Diagonal terms give invariance; off-diagonal terms decorrelate dimensions, preventing both complete collapse (standardisation makes a constant output undefined/penalised) and dimensional collapse (redundant dimensions are penalised). Works with modest batches and benefits from very wide projectors (8192).
-
-**VICReg** (Bardes, Ponce and LeCun, 2022) makes the three forces explicit:
+**BYOL** (Grill et al., 2020, Bootstrap Your Own Latent) has an **online network** (encoder, projector, *predictor* $q$) and a **target network** (encoder, projector) whose weights are an EMA of the online weights. The loss is
 
 $$
-\mathcal{L} = \lambda\, s(Z, Z') + \mu\,[v(Z) + v(Z')] + \nu\,[c(Z) + c(Z')],
+\lVert \bar{q}(z_\theta) - \bar{z}'_\xi \rVert^2
+$$
+
+Here $z_\theta$ is the online projection of view 1, $q$ is the predictor, $z'_\xi$ is the target projection of view 2, $\theta$ and $\xi$ are the online and target weights, and the bars mean L2-normalised vectors. The loss is symmetrised (swap the views and add), with no gradient through the target. BYOL reached about 74 percent linear probe on ResNet-50 without negatives, and was more robust to batch size and to removing colour jitter than SimCLR.
+
+The diagram shows the asymmetric structure.
+
+```mermaid
+flowchart LR
+    X[Image] --> V1[View 1]
+    X --> V2[View 2]
+    V1 --> OE[Online encoder and projector]
+    OE --> PR[Predictor]
+    V2 --> TE[Target encoder and projector]
+    OE -->|EMA update| TE
+    PR --> L[Normalised squared error]
+    TE -->|stop gradient| L
+```
+
+**SimSiam** (Chen and He, 2021) showed the EMA is not essential: a shared encoder, a predictor on one branch, and a **stop-gradient** on the other suffice. Remove stop-grad and the output collapses within a few epochs: the per-channel standard deviation of the normalised output goes to zero.
+
+**Why stop-gradient works: an alternating optimisation.** SimSiam's authors interpret the method as something like EM or k-means, solving
+
+$$
+\min_{\theta,\eta}\; \mathbb{E}_{x,T}\big\lVert f_\theta(T(x)) - \eta_x \big\rVert^2
+$$
+
+Here $f_\theta$ is the encoder with weights $\theta$, $T$ is a random augmentation, and $\eta_x$ is a per-image target vector, one free variable per image $x$. The problem is solved by alternating two steps:
+
+1. **Fix $\theta$, solve for $\eta$.** The optimal target is the average embedding over augmentations, $\eta_x = \mathbb{E}_T[f_\theta(T(x))]$.
+2. **Fix $\eta$, update $\theta$.** Move the encoder so each augmented view lands closer to its image's target.
+
+Stop-grad implements the "fix $\eta$" step with a one-sample estimate (the other branch's output stands in for $\eta_x$), and the predictor approximates the expectation over augmentations.
+
+**A worked example.** Use a one-dimensional embedding. Three augmentations of one image currently give $0.2$, $0.4$ and $0.9$. Step 1 sets $\eta_x = (0.2 + 0.4 + 0.9) / 3 = 0.5$. Step 2 updates the encoder so all three move toward $0.5$; the squared error drops from $(0.09 + 0.01 + 0.16)/3 = 0.087$ toward 0. A different image has its own target, say $-0.6$, so images do not all merge: the target for each image is fixed during the update, and nothing in step 2 rewards moving every image to the same place. Without stop-grad, the gradient would also flow into the target and the cheapest way to cut the error would be to move all targets and all views to one point.
+
+**Theory, and its limits.** Tian, Chen and Ganguli (2021) analysed the linear case. The predictor's eigenspace aligns with the correlation matrix of the online representation, and the dynamics have non-collapsed stable fixed points provided the predictor learns faster, or is set directly from the correlation matrix (their method **DirectPred**). This remains a partially understood area; say so in interviews.
+
+### 7. Non-contrastive learning, part 2: Barlow Twins and VICReg
+
+**The idea in one sentence.** Instead of pushing *samples* apart, Barlow Twins and VICReg push embedding *dimensions* apart: every dimension must vary across the batch and carry information that no other dimension already carries.
+
+**Building intuition.** Imagine a survey with 8 questions, where every respondent gives the same answer to every question. The survey is useless (collapse). Now imagine respondents vary, but questions 2 to 8 are just rewordings of question 1, so all answers move together. You collected 8 numbers but only 1 number of information (dimensional redundancy). A good survey needs each question to get varied answers, and different questions to measure different things. Barlow Twins and VICReg write those two requirements directly into the loss.
+
+**Barlow Twins** (Zbontar et al., 2021). Standardise each embedding dimension across the batch (subtract its mean, divide by its standard deviation) for both views. Then compute the cross-correlation matrix $\mathcal{C}$ between the two views' embeddings, a $d \times d$ matrix averaged over the batch, and push it toward the identity matrix:
+
+$$
+\mathcal{L}_{\text{BT}} = \sum_i (1 - \mathcal{C}_{ii})^2 + \lambda \sum_i \sum_{j \ne i} \mathcal{C}_{ij}^2, \qquad \lambda \approx 5 \times 10^{-3}
+$$
+
+Here $\mathcal{C}_{ij}$ is the correlation between dimension $i$ of view 1 and dimension $j$ of view 2, and $\lambda$ weights the off-diagonal penalty.
+
+- **Diagonal terms give invariance:** dimension $i$ should be perfectly correlated across the two views.
+- **Off-diagonal terms decorrelate dimensions.** This prevents both complete collapse (the standardisation makes a constant output undefined or penalised, since its standard deviation is zero) and dimensional collapse (redundant dimensions are penalised).
+
+**A worked example.** With $d = 2$, suppose $\mathcal{C} = \begin{pmatrix} 0.9 & 0.5 \\ 0.5 & 0.8 \end{pmatrix}$. The diagonal part is $(1 - 0.9)^2 + (1 - 0.8)^2 = 0.01 + 0.04 = 0.05$. The off-diagonal part is $0.005 \times (0.5^2 + 0.5^2) = 0.005 \times 0.5 = 0.0025$. Total loss $0.0525$. The tiny $\lambda$ looks like it makes decorrelation negligible, but a real projector has $d = 8192$, so there are about 67 million off-diagonal entries versus 8192 diagonal ones; the small weight balances that count. Barlow Twins works with modest batches and benefits from very wide projectors (8192).
+
+**VICReg** (Bardes, Ponce and LeCun, 2022, Variance-Invariance-Covariance Regularisation) makes the three forces explicit:
+
+$$
+\mathcal{L} = \lambda\, s(Z, Z') + \mu\,[v(Z) + v(Z')] + \nu\,[c(Z) + c(Z')]
 $$
 
 $$
-v(Z) = \frac{1}{d}\sum_{j=1}^{d} \max\!\big(0,\, \gamma - \sqrt{\mathrm{Var}(z^j) + \epsilon}\big), \qquad c(Z) = \frac{1}{d}\sum_{i \ne j} [\mathrm{Cov}(Z)]_{ij}^2,
+v(Z) = \frac{1}{d}\sum_{j=1}^{d} \max\!\big(0,\, \gamma - \sqrt{\mathrm{Var}(z^j) + \epsilon}\big), \qquad c(Z) = \frac{1}{d}\sum_{i \ne j} [\mathrm{Cov}(Z)]_{ij}^2
 $$
 
-with $s$ the mean squared distance between paired embeddings, $\gamma = 1$, and defaults $\lambda = \mu = 25$, $\nu = 1$. The variance hinge forbids collapse directly (each dimension must keep std at least $\gamma$ across the batch); the covariance term forbids redundancy. It needs no stop-grad, EMA, predictor, or weight sharing, which makes it attractive for heterogeneous two-branch setups (user tower versus item tower, text versus image) where symmetry tricks do not apply.
+Here $Z$ and $Z'$ are the batch embedding matrices of the two views, $z^j$ is dimension $j$ across the batch, $s$ is the mean squared distance between paired embeddings (invariance), $v$ is a hinge on each dimension's standard deviation (variance), $c$ sums squared off-diagonal covariances (covariance), $\gamma = 1$ is the target standard deviation, and $\epsilon$ is a small constant for numerical stability. Defaults are $\lambda = \mu = 25$ and $\nu = 1$.
 
-The unifying view: contrastive methods spread *samples* apart (sample-contrastive), Barlow and VICReg spread *dimensions* apart (dimension-contrastive). Garrido et al. (2023) show the two are closely related under appropriate normalisation; the practical differences come from hyperparameters and projector width more than from the principle.
+**A worked example of the variance hinge.** With $d = 2$, if dimension 1 has standard deviation $1.2$ across the batch and dimension 2 has $0.3$, the hinge terms are $\max(0, 1 - 1.2) = 0$ and $\max(0, 1 - 0.3) = 0.7$, so $v(Z) = (0 + 0.7)/2 = 0.35$. Only the shrinking dimension is penalised. The variance hinge forbids collapse directly (each dimension must keep a standard deviation of at least $\gamma$ across the batch); the covariance term forbids redundancy.
 
-### Masked modelling
+**Why VICReg matters for recsys.** It needs no stop-grad, EMA, predictor or weight sharing. That makes it attractive for heterogeneous two-branch setups, such as a user tower versus an item tower, or text versus image, where the symmetry tricks of BYOL and SimSiam do not apply.
 
-**BERT MLM** (Devlin et al., 2019) masks 15 percent of tokens (of which 80 percent become [MASK], 10 percent random, 10 percent unchanged, to reduce pretrain-finetune mismatch) and predicts them with a softmax over the vocabulary. Language is dense in information per token, so a low mask ratio already makes the task hard.
+**The unifying view.** Contrastive methods spread *samples* apart (**sample-contrastive**); Barlow Twins and VICReg spread *dimensions* apart (**dimension-contrastive**). Garrido et al. (2023) show the two are closely related under appropriate normalisation; the practical differences come from hyperparameters and projector width more than from the principle.
 
-**MAE** (He et al., 2022) masks 75 percent of image patches, encodes *only the visible 25 percent* with a ViT encoder, and reconstructs pixels (per-patch normalised) with a lightweight decoder. Two consequences: the task cannot be solved by interpolating neighbouring patches, because images are spatially redundant; and encoder compute drops by roughly 3-4x, which makes huge models affordable. MAE linear probes are mediocre (around 68 percent for ViT-L) but fine-tuning is excellent (ViT-H about 87.8 percent on ImageNet). This gap is a useful interview fact: masked modelling learns rich but not linearly organised features; contrastive learns linearly separable but more invariant features.
+| Method | Collapse prevention | Needs negatives | Needs symmetric branches |
+|---|---|---|---|
+| BYOL | Predictor plus EMA target, stop-grad | No | Yes |
+| SimSiam | Predictor plus stop-grad | No | Yes, shared encoder |
+| Barlow Twins | Cross-correlation to identity | No | No, but usually symmetric |
+| VICReg | Variance hinge plus covariance penalty | No | No |
 
-**BEiT** (Bao et al., 2022) predicts discrete visual tokens from a pretrained tokenizer (dVAE) instead of pixels, making image pretraining look like BERT. Later variants used semantic teacher features as targets, sliding toward the latent-prediction family.
+### 8. Masked modelling
 
-For recsys, masked modelling appears as BERT4Rec (mask items in a user's sequence and predict them) and as masked feature reconstruction for tabular inputs. The same mask-ratio logic applies: interaction sequences are noisy and redundant, so ratios of 20-50 percent are common.
+**The idea in one sentence.** Hide part of the input and train the model to reconstruct it; the right fraction to hide depends on how redundant the data is.
 
-### Latent prediction: JEPA
+**Building intuition.** In a sentence like "The cat sat on the ___", one missing word is already a real puzzle, because each word carries a lot of information. In a photo, hiding one small patch is trivial: the model can copy the colours of the neighbouring patches. To make an image puzzle hard enough to force understanding, you must hide most of the picture. Mask ratio is therefore a statement about **information density**: dense data (text) needs a low ratio, redundant data (pixels) needs a high one.
 
-Joint-Embedding Predictive Architectures (I-JEPA, Assran et al., 2023) take a context block of the input, encode it, and predict the *target encoder's embeddings* of masked target blocks, with the target encoder an EMA of the context encoder. No pixel reconstruction, no hand-crafted augmentation. The argument: reconstructing pixels wastes capacity on unpredictable low-level detail (texture, noise); predicting in latent space lets the model ignore what is unpredictable and focus on semantics. Collapse is prevented by the same EMA-plus-asymmetry mechanism as BYOL, which means it inherits BYOL's partially understood stability. The recsys analogue is predicting the embedding of a future engagement window rather than the exact next item ID, which is closer to what PinnerFormer-style dense all-action objectives do (Pancha et al., 2022).
+**BERT MLM** (Devlin et al., 2019, masked language modelling) masks 15 percent of tokens and predicts them with a softmax over the vocabulary. Of the selected tokens, 80 percent become `[MASK]`, 10 percent are replaced by a random token and 10 percent are left unchanged. The mix reduces the **pretrain-finetune mismatch**: at fine-tuning time there are no `[MASK]` tokens, so the model must not learn to only work when it sees one. For a 512-token sequence, about 77 tokens are selected; roughly 61 become `[MASK]`, 8 become random tokens and 8 stay as they are. Language is dense in information per token, so a low mask ratio already makes the task hard.
 
-### Clustering and self-distillation
+**MAE** (He et al., 2022, Masked Autoencoders) masks 75 percent of image patches, encodes *only the visible 25 percent* with a ViT (Vision Transformer) encoder, and reconstructs pixels with a lightweight decoder. Pixel targets are per-patch normalised (each patch's pixels standardised by that patch's mean and variance), which improves results. The flow is below.
 
-**SwAV** (Caron et al., 2020) computes soft cluster assignments ("codes") of one view against $K$ learnable prototypes (3000 for ImageNet) and predicts them from the other view. Codes are computed with three Sinkhorn-Knopp iterations that enforce **equipartition** (each prototype used equally in the batch), which is exactly what blocks the trivial solution of assigning everything to one cluster. SwAV also introduced **multi-crop**: two 224-pixel global views plus several 96-pixel local views, adding cheap views that enforce local-to-global consistency.
+```mermaid
+flowchart LR
+    I[Image as 196 patches] --> M[Randomly mask 75 percent]
+    M --> V[49 visible patches]
+    V --> E[Large ViT encoder]
+    E --> D[Light decoder plus mask tokens]
+    D --> R[Reconstruct masked pixels]
+    E -.->|kept after pretraining| F[Fine-tune for tasks]
+```
 
-**DINO** (Caron et al., 2021) is self-distillation: student and EMA teacher both output a $K$-dimensional softmax; the student matches the teacher's output via cross-entropy, with the teacher seeing only global crops. Collapse avoidance uses two opposing forces: **centering** (subtract an EMA of the batch mean from teacher logits, which discourages one dimension dominating but pushes toward uniform output) and **sharpening** (low teacher temperature, about 0.04-0.07 versus student 0.1, which pushes toward one-hot). Each alone collapses, in different ways; together they balance. DINO ViTs produced strong kNN classifiers and attention maps that segment objects without supervision. DINOv2 (Oquab et al., 2023) scaled this with curated data (about 142M images selected by retrieval against curated sets) and became a de facto off-the-shelf visual feature.
+**A worked example of the compute saving.** A 224-pixel image with 16-pixel patches has $14 \times 14 = 196$ patches. Masking 75 percent leaves 49 for the encoder. The per-token layers (MLPs, projections) do a quarter of the work, and self-attention, which scales with the square of the token count, does $49^2 / 196^2 = 1/16$ of the work. Overall, encoder compute drops by roughly 3-4x, which makes huge models affordable.
 
-### SSL for recommendation
+**Two consequences of the high ratio.**
 
-Recsys inputs are IDs, sequences, graphs and sparse categorical features, not pixels. SSL here is almost always an **auxiliary loss** added to the supervised objective: $\mathcal{L} = \mathcal{L}_{\text{main}} + \lambda \mathcal{L}_{\text{ssl}}$, with $\lambda$ typically 0.05-0.5.
+- The task cannot be solved by interpolating neighbouring patches, because images are spatially redundant and most neighbours are missing.
+- The encoder is cheap per step, as computed above.
 
-- **CL4SRec** (Xie et al., 2022) applies contrastive learning to user behaviour sequences with three augmentations: **item crop** (keep a contiguous sub-sequence, ratio $\eta$), **item mask** (replace a fraction $\gamma$ with a mask token), **item reorder** (shuffle a sub-sequence of length ratio $\beta$). Two augmented views of the same user are positives; other users in the batch are negatives. It improves SASRec-style models notably on sparse datasets. Follow-ups (CoSeRec) added informative augmentations: substitute or insert correlated items rather than random ones, because random masking of a 5-item sequence destroys most of the signal.
-- **SGL** (Wu et al., 2021) adds a graph contrastive loss to LightGCN with node dropout, edge dropout, or random walk (layer-wise edge dropout) to produce two graph views; the same node in both views is a positive. Its gains concentrate on low-degree (long-tail) users and items, and its InfoNCE term counteracts the popularity bias of plain graph convolution. A later finding (SimGCL, Yu et al., 2022) is uncomfortable and instructive: adding small random noise to embeddings, with no graph augmentation at all, matched or beat SGL, suggesting that much of the benefit came from the **uniformity** term rather than from the augmentation semantics.
-- **Feature-masking SSL for two-tower models** (Yao et al., 2021, *Self-supervised Learning for Large-scale Item Recommendations*). The item tower receives two views of the same item made by masking complementary feature subsets; an InfoNCE loss with in-batch negatives aligns them. Random feature masking lets the model cheat through correlated features (genre and sub-genre), so they propose **Correlated Feature Masking**: compute pairwise mutual information between feature fields, pick a seed feature, and mask it together with its most correlated half, so the two views carry genuinely different information. They also use a different data distribution for the SSL branch (uniform over items) than the main branch (impression-weighted), so tail items get SSL gradient. Gains were largest on tail items and with less training data, which is the canonical "where SSL helps" result.
+**The probe-versus-fine-tune gap.** MAE linear probes are mediocre (around 68 percent for ViT-L) but fine-tuning is excellent (ViT-H about 87.8 percent on ImageNet). This gap is a useful interview fact: masked modelling learns rich but not linearly organised features; contrastive learns linearly separable but more invariant features.
+
+**BEiT** (Bao et al., 2022) predicts discrete visual tokens from a pretrained tokenizer (a dVAE, discrete variational autoencoder) instead of pixels, which makes image pretraining look like BERT. Later variants used semantic teacher features as targets, sliding toward the latent-prediction family of Section 9.
+
+**In recsys.** Masked modelling appears as **BERT4Rec** (mask items in a user's sequence and predict them) and as masked feature reconstruction for tabular inputs. The same mask-ratio logic applies: interaction sequences are noisy and redundant, so ratios of 20-50 percent are common.
+
+| Data | Information per unit | Typical mask ratio |
+|---|---|---|
+| Text tokens, BERT | High | 15 percent |
+| User interaction sequences | Medium, noisy and redundant | 20-50 percent |
+| Image patches, MAE | Low, spatially redundant | 75 percent |
+
+### 9. Latent prediction: JEPA
+
+**The idea in one sentence.** Instead of reconstructing raw pixels, predict the *embedding* of the hidden part, so the model can ignore unpredictable detail and spend its capacity on meaning.
+
+**Building intuition.** Show someone the left half of a photo of a lawn and ask them to paint the right half. They can get "more grass, a fence, sky" right, but they cannot possibly reproduce every blade of grass. A pixel loss punishes them for every blade they miss, so a pixel model wastes effort on texture and noise. If instead you ask "describe the right half", a correct answer is "grass and a fence", and the unpredictable detail simply does not count. JEPA asks for the description, in embedding space.
+
+**How it works.** Joint-Embedding Predictive Architectures (I-JEPA, Assran et al., 2023) take a **context block** of the input, encode it, and predict the **target encoder's embeddings** of masked **target blocks**. The target encoder is an EMA of the context encoder. There is no pixel reconstruction and no hand-crafted augmentation.
+
+**The argument.** Reconstructing pixels wastes capacity on unpredictable low-level detail (texture, noise); predicting in latent space lets the model ignore what is unpredictable and focus on semantics.
+
+**A caveat.** Collapse is prevented by the same EMA-plus-asymmetry mechanism as BYOL, which means JEPA inherits BYOL's partially understood stability.
+
+**The recsys analogue.** Predicting the embedding of a future engagement window, rather than the exact next item ID, is the same idea: the exact next click is noisy, but the general direction of a user's next few days of interest is predictable. This is closer to what PinnerFormer-style dense all-action objectives do (Pancha et al., 2022), covered in Section 12.
+
+### 10. Clustering and self-distillation: SwAV and DINO
+
+**The idea in one sentence.** Make two views of an input agree on *which cluster* they belong to (SwAV) or on a teacher's soft output distribution (DINO), and prevent collapse by forcing the clusters or outputs to be used in a balanced way.
+
+**Building intuition.** Picture a school sorting new students into houses. If the sorting hat may put everyone in one house, it trivially "agrees with itself" for every student. A balance rule, such as "each house gets the same number of students per year", forces the hat to find real differences between students. Both SwAV and DINO add a balance rule of this kind.
+
+**SwAV** (Caron et al., 2020) computes soft cluster assignments, called **codes**, of one view against $K$ learnable **prototypes** ($K = 3000$ for ImageNet), and predicts those codes from the other view. The codes are computed with three **Sinkhorn-Knopp** iterations (alternately rescaling the rows and columns of the view-to-prototype assignment matrix) that enforce **equipartition**: each prototype is used equally often in the batch. Equipartition is exactly what blocks the trivial solution of assigning everything to one cluster.
+
+*A small example.* With a batch of 6 views and 3 prototypes, suppose raw similarities would send all 6 views to prototype 1. Equipartition requires each prototype to receive 6/3 = 2 views' worth of assignment mass, so Sinkhorn moves the 4 views that are least strongly attached to prototype 1 onto prototypes 2 and 3, according to their relative similarities. The model then learns to tell those views apart.
+
+SwAV also introduced **multi-crop**: two 224-pixel global views plus several 96-pixel local views. The small crops are cheap and enforce **local-to-global consistency**: a crop showing only a dog's ear must map to the same code as the whole dog.
+
+**DINO** (Caron et al., 2021) is **self-distillation**. A student and an EMA teacher both output a $K$-dimensional softmax; the student matches the teacher's output via cross-entropy, and the teacher sees only global crops (the student sees global and local crops). Collapse avoidance uses two opposing forces:
+
+- **Centering:** subtract an EMA of the batch mean from the teacher's logits. This discourages one dimension from dominating, but on its own pushes toward a uniform output.
+- **Sharpening:** use a low teacher temperature, about 0.04-0.07 versus 0.1 for the student. This pushes toward a one-hot output.
+
+Each alone collapses, in different ways: centering alone gives the same uniform distribution for every input, and sharpening alone gives the same one-hot output for every input. Together they balance.
+
+*A small example of sharpening.* Teacher logits $(2, 1, 0)$ at temperature 1 give probabilities $(0.67, 0.24, 0.09)$. At temperature 0.04 the scaled logits are $(50, 25, 0)$, and the output is essentially one-hot, $(1.0, 0.0, 0.0)$. Centering then subtracts the running average logit for each dimension, so if dimension 1 wins for every image its advantage is removed.
+
+**Results.** DINO ViTs produced strong kNN classifiers and attention maps that segment objects without supervision. **DINOv2** (Oquab et al., 2023) scaled this with curated data (about 142M images selected by retrieval against curated sets) and became a de facto off-the-shelf visual feature.
+
+### 11. SSL for recommendation
+
+**The idea in one sentence.** In recommenders, SSL is almost always an auxiliary loss added to the supervised objective, with augmentations designed for IDs, sequences, graphs and sparse features, and its gains concentrate on the long tail.
+
+**Building intuition.** Recsys inputs are IDs, sequences, graphs and sparse categorical features, not pixels. There is usually plenty of supervised signal (clicks, watches, purchases) for popular items, and almost none for the long tail. SSL lets tail items and sparse users borrow structure from their own content and context. So rather than pretraining and then fine-tuning, teams add the SSL loss alongside the main one:
+
+$$
+\mathcal{L} = \mathcal{L}_{\text{main}} + \lambda\, \mathcal{L}_{\text{ssl}}
+$$
+
+Here $\mathcal{L}_{\text{main}}$ is the supervised loss (for example a sampled-softmax retrieval loss or CTR log loss), $\mathcal{L}_{\text{ssl}}$ is the self-supervised term, and $\lambda$ is its weight, typically 0.05-0.5. Note that InfoNCE losses are often numerically much larger than a CTR log loss: with a main loss of $0.5$ and an SSL loss of $4.0$, $\lambda = 0.1$ gives a total of $0.5 + 0.4 = 0.9$, so the SSL term already contributes almost half. Tune $\lambda$ while watching the head-item metrics.
+
+**CL4SRec** (Xie et al., 2022) applies contrastive learning to user behaviour sequences with three augmentations:
+
+- **Item crop:** keep a contiguous sub-sequence of length ratio $\eta$.
+- **Item mask:** replace a fraction $\gamma$ of items with a mask token.
+- **Item reorder:** shuffle a sub-sequence of length ratio $\beta$.
+
+*Worked example.* For a 10-item history `[1 2 3 4 5 6 7 8 9 10]`: a crop with $\eta = 0.6$ might keep `[3 4 5 6 7 8]`; a mask with $\gamma = 0.3$ might give `[1 M 3 4 M 6 7 8 M 10]`; a reorder with $\beta = 0.4$ might shuffle a 4-item window to give `[1 2 6 4 3 5 7 8 9 10]`. Two augmented views of the same user are positives; other users in the batch are negatives. CL4SRec improves SASRec-style models notably on sparse datasets. Follow-ups such as **CoSeRec** added *informative* augmentations: substitute or insert correlated items rather than random ones, because random masking of a 5-item sequence destroys most of the signal (masking 30 percent of 5 items removes 1-2 of the only 5 clues you have).
+
+**SGL** (Wu et al., 2021, Self-supervised Graph Learning) adds a graph contrastive loss to LightGCN. It creates two views of the user-item graph with **node dropout**, **edge dropout**, or **random walk** (edge dropout applied independently at each layer); the same node in both views is a positive. Its gains concentrate on low-degree (long-tail) users and items, and its InfoNCE term counteracts the popularity bias of plain graph convolution.
+
+A later finding (**SimGCL**, Yu et al., 2022) is uncomfortable and instructive: adding small random noise to embeddings, with no graph augmentation at all, matched or beat SGL. This suggests that much of SGL's benefit came from the **uniformity** term (Section 5) rather than from the augmentation semantics. The lesson for interviews: always ask which part of an SSL loss is actually doing the work.
+
+**Feature-masking SSL for two-tower models** (Yao et al., 2021, *Self-supervised Learning for Large-scale Item Recommendations*). The item tower receives two views of the same item, made by masking complementary feature subsets; an InfoNCE loss with in-batch negatives aligns them. The diagram shows how the SSL branch sits next to the main retrieval loss.
 
 ```mermaid
 flowchart LR
@@ -178,13 +459,69 @@ flowchart LR
     T1 --> M
 ```
 
-### Foundation embeddings across surfaces
+Three design details make it work:
 
-The industrial pattern: one embedding per entity (user, item, query, creator, ad) learned once, consumed by many models. Pinterest moved from PinSage (graph-based pin embeddings, Ying et al., 2018) to ItemSage (multimodal product embeddings serving several surfaces, Baltescu et al., 2022) and PinnerFormer (a user embedding trained to predict a window of future engagements rather than the next action, Pancha et al., 2022), each used as features by many downstream rankers and retrievers. Meta and others run similar shared user and content embedding platforms.
+1. **Correlated Feature Masking.** Random feature masking lets the model cheat through correlated features: if view A has "genre" and view B has "sub-genre", matching them is trivial. So they compute pairwise mutual information between feature fields, pick a seed feature, and mask it together with its most correlated half. The two views then carry genuinely different information. For example, with fields {genre, sub-genre, language, country, price, brand}, a seed of "genre" might mask {genre, sub-genre, language} in one view and the complementary {country, price, brand} in the other.
+2. **A different data distribution for the SSL branch.** The SSL branch samples items uniformly, while the main branch uses impression-weighted examples, so tail items get SSL gradient they would otherwise never receive.
+3. **Where it helps.** Gains were largest on tail items and with less training data, which is the canonical "where SSL helps" result.
 
-Why it works: entity semantics are mostly task-independent; amortising expensive pretraining across N consumers; cold-start coverage via content features; consistency across surfaces. Why it fails: the shared embedding optimises a proxy, so it is mediocre for each task compared with an end-to-end model; consumers bake in dependence and resist upgrades; one regression propagates everywhere. The usual compromise is **foundation embedding as a feature** (frozen or slowly refreshed) plus **task-specific heads or fine-tuned adapters**, and multi-task pretraining across surface objectives rather than pure SSL. Chapter [User modeling and embeddings](./13_user_modeling_and_embeddings.md) covers the user side in more depth.
+| Method | Input type | Augmentation | Main lesson |
+|---|---|---|---|
+| CL4SRec, CoSeRec | Behaviour sequences | Crop, mask, reorder; correlated substitute or insert | Informative augmentations beat random ones on short sequences |
+| SGL | User-item graph | Node or edge dropout, random walk | Helps tail, counters popularity bias |
+| SimGCL | User-item graph | Embedding noise only | Uniformity, not augmentation, did much of the work |
+| Feature masking, Yao et al. | Item features in two-tower | Correlated complementary masks | Tail items gain most, separate SSL sampling |
 
-### Evaluating representations
+### 12. Foundation embeddings across surfaces
+
+**The idea in one sentence.** Learn one embedding per entity (user, item, query, creator, ad) once, and let many downstream models consume it as a feature, accepting that it will be good for everyone and best for no one.
+
+**Building intuition.** A company with a home feed, search, related items, notifications and ads could train five separate item embeddings, each with its own pipeline, cold-start logic and bugs. Or it could train one strong item embedding and hand it to all five teams. Suppose a rich multimodal item embedding costs 10,000 GPU-hours to train and refresh per quarter, and each of 20 consuming models would otherwise spend 2,000 GPU-hours learning a weaker version of its own. Sharing replaces 40,000 GPU-hours with 10,000, and every consumer gets the expensive content understanding, including for brand-new items. The price is that no consumer gets an embedding tuned exactly to its objective, and a bug in the shared embedding reaches all 20 at once.
+
+**The industrial pattern.** Pinterest moved from **PinSage** (graph-based pin embeddings, Ying et al., 2018) to **ItemSage** (multimodal product embeddings serving several surfaces, Baltescu et al., 2022) and **PinnerFormer** (a user embedding trained to predict a window of future engagements rather than the next action, Pancha et al., 2022). Each is used as a feature by many downstream rankers and retrievers. Meta and others run similar shared user and content embedding platforms.
+
+The diagram below shows the shape of such a platform: one pretrained table, many consumers with their own heads.
+
+```mermaid
+flowchart LR
+    D[Engagement and content data] --> P[Pretraining, multi-task or SSL]
+    P --> E[Shared entity embeddings]
+    E --> H1[Home feed ranker head]
+    E --> H2[Search retrieval adapter]
+    E --> H3[Ads ranker head]
+    E --> H4[Notifications model]
+    H1 --> O[Per-surface objectives]
+    H2 --> O
+    H3 --> O
+    H4 --> O
+```
+
+**Why it works.**
+
+- Entity semantics are mostly task-independent: what an item *is* does not change between surfaces.
+- Expensive pretraining is amortised across N consumers.
+- Cold-start coverage comes via content features, so new items get a usable embedding before they have engagement.
+- Consistency across surfaces: the same item looks the same everywhere.
+
+**Why it fails.**
+
+- The shared embedding optimises a proxy, so it is mediocre for each task compared with an end-to-end model.
+- Consumers bake in dependence and resist upgrades (Section 15 covers why upgrades are hard).
+- One regression propagates everywhere.
+
+**The usual compromise.** Use the **foundation embedding as a feature** (frozen or slowly refreshed) plus **task-specific heads or fine-tuned adapters**, and pretrain with multi-task objectives across surfaces rather than pure SSL. Chapter [User modeling and embeddings](./13_user_modeling_and_embeddings.md) covers the user side in more depth.
+
+| Option | Quality per task | Cost | Cold start | Upgrade risk |
+|---|---|---|---|---|
+| Per-task end-to-end embeddings | Best | High, N pipelines | Each team solves it | Local |
+| Shared frozen foundation embedding | Mediocre | Low | Solved once | Global |
+| Foundation embedding plus task heads or adapters | Close to best | Moderate | Solved once | Global but buffered |
+
+### 13. Evaluating representations: protocols and anisotropy
+
+**The idea in one sentence.** No single offline protocol tells you whether an embedding is good; each one measures a different property, and you also need label-free health checks for geometry problems such as anisotropy.
+
+**Building intuition.** Evaluating an embedding is like evaluating a new hire. A written test (linear probe) shows what they know in a fixed format. Asking colleagues who sit nearby (kNN) shows how they fit in locally. Training them for a specific role (fine-tuning) shows potential, but enough training can make almost anyone look fine. A trial period with very little guidance (few-shot) shows how fast they learn, but one trial is noisy. Only real performance on the job (online) is the truth, and it is slow to observe.
 
 | Protocol | What it measures | Caveat |
 |---|---|---|
@@ -194,33 +531,166 @@ Why it works: entity semantics are mostly task-independent; amortising expensive
 | Few-shot probe | Sample efficiency | High variance; use many seeds |
 | Downstream online | The only truth | Slow, confounded by ranker re-tuning |
 
-**Anisotropy.** Embeddings occupy a narrow cone: average cosine similarity between random pairs is far from zero (Ethayarajh, 2019, found values above 0.9 in upper layers of GPT-2). Cosine similarity then mostly reflects the shared mean direction. Diagnose by mean pairwise cosine and by the variance explained by the first principal component. Remedies: mean-centring and whitening post hoc, contrastive fine-tuning (SimCSE dramatically improves uniformity), or a uniformity regulariser.
+"Hubness" means a few embeddings appear as the nearest neighbour of a disproportionate number of points, which distorts kNN and retrieval. Recall from Section 8 that MAE looks weak on a linear probe and strong after fine-tuning; picking the protocol that matches how the embedding will actually be used is the first decision.
 
-**Dimensional collapse.** Embeddings do not collapse to a point but to a low-dimensional subspace. Jing et al. (2022) show contrastive learning itself can cause this: strong augmentation plus the implicit low-rank bias of deep linear networks shrinks some singular values to zero, and the projector hides it. Diagnose with the singular value spectrum of the centred embedding matrix $Z \in \mathbb{R}^{n \times d}$ and the **effective rank** (Roy and Vetterli, 2007), used as the label-free RankMe metric by Garrido et al. (2023):
+**Anisotropy.** Embeddings often occupy a narrow cone: the average cosine similarity between random pairs is far from zero. Ethayarajh (2019) found values above 0.9 in upper layers of GPT-2. Cosine similarity then mostly reflects the shared mean direction instead of meaningful differences.
+
+*Worked example.* Take two unrelated items with embeddings $(1, 0.3)$ and $(1, -0.3)$. Both are dominated by the shared first coordinate. Their cosine is $(1 - 0.09) / (1 + 0.09) = 0.91 / 1.09 \approx 0.83$, so they look similar. Subtract the mean $(1, 0)$ and they become $(0, 0.3)$ and $(0, -0.3)$, with cosine $-1$: they are in fact opposites on the only dimension that distinguishes them.
+
+**Diagnosing anisotropy:** compute the mean pairwise cosine on random pairs, and the variance explained by the first principal component.
+
+**Remedies:**
+
+- Mean-centring and whitening post hoc (whitening also rescales directions to unit variance).
+- Contrastive fine-tuning; SimCSE dramatically improves uniformity.
+- A uniformity regulariser (Section 5).
+
+### 14. Evaluating representations: dimensional collapse and effective rank
+
+**The idea in one sentence.** An embedding can avoid collapsing to a single point and still collapse into a low-dimensional subspace, wasting most of its dimensions; effective rank is the label-free number that catches this.
+
+**Building intuition.** Imagine buying a 256-colour paint set and discovering that 236 of the tubes are slightly different shades of the same 20 colours. You can still paint, but you have far less range than you paid for, and the subtle distinctions you need for fine detail are exactly the ones you are missing. A 256-dimensional embedding whose variance lives in 20 directions is that paint set.
+
+**Why it happens.** Jing et al. (2022) show that contrastive learning itself can cause dimensional collapse: strong augmentation plus the implicit low-rank bias of deep linear networks shrinks some singular values to zero, and the projection head hides it (the problem sits in the backbone representation, while the loss is computed after the projector).
+
+**How to measure it.** Take the centred embedding matrix $Z \in \mathbb{R}^{n \times d}$ ($n$ examples, $d$ dimensions, column means subtracted) and compute its singular values $\sigma_1 \ge \sigma_2 \ge \dots$. Plot the singular value spectrum on a log scale; a sharp cliff means collapse. Summarise it with the **effective rank** (Roy and Vetterli, 2007), used as the label-free **RankMe** metric by Garrido et al. (2023):
 
 $$
-p_k = \frac{\sigma_k}{\sum_j \sigma_j}, \qquad \operatorname{erank}(Z) = \exp\Big(-\sum_k p_k \log p_k\Big).
+p_k = \frac{\sigma_k}{\sum_j \sigma_j}, \qquad \operatorname{erank}(Z) = \exp\Big(-\sum_k p_k \log p_k\Big)
 $$
 
-A 256-dimensional embedding with effective rank 20 is wasting capacity and usually hurting tail retrieval, because tail distinctions live in the small directions. Track it per training run alongside alignment and uniformity.
+Here $\sigma_k$ is the $k$-th singular value, $p_k$ is its share of the total, so the $p_k$ form a probability distribution, and the exponent is the entropy of that distribution. The effective rank is "how many equally used dimensions would give the same entropy".
 
-### Scaling SSL
+**A worked example.** Take a 4-dimensional embedding.
 
-Early evidence (Goyal et al., 2019; Kolesnikov et al., 2019) showed SSL quality depends strongly on model capacity: pretext tasks that look useless on small ResNets become competitive with wider networks. Masked modelling and self-distillation scale with model and data much as supervised learning does, with data curation (DINOv2) mattering as much as raw quantity; SSL on uncurated web data underperforms SSL on curated data of a tenth the size. In recsys, the analogous evidence is that generative sequential pretraining on user histories (next-action prediction, which is self-supervised) shows power-law-like scaling in compute when the model is large enough (Zhai et al., 2024, *Actions Speak Louder than Words*, on HSTU). Treat specific exponents as setting-dependent.
+- Singular values $(1, 1, 1, 1)$: each $p_k = 0.25$, the entropy is $\log 4$, and $\operatorname{erank} = 4$. All dimensions are used.
+- Singular values $(3, 1, 0, 0)$: $p = (0.75, 0.25, 0, 0)$. The entropy is $-(0.75 \log 0.75 + 0.25 \log 0.25) = 0.216 + 0.347 = 0.562$ (natural log), so $\operatorname{erank} = e^{0.562} \approx 1.75$. Two dimensions are dead and one dominates.
 
-### Compatibility across versions
+**Why it matters in practice.** A 256-dimensional embedding with effective rank 20 is wasting capacity and usually hurting tail retrieval, because tail distinctions live in the small directions. Track effective rank per training run alongside alignment and uniformity.
 
-When the encoder changes, every stored embedding (gallery, item index, cached user vectors, downstream features) is invalid. Full backfill of 2 billion items at 0.5 ms each on GPU is about 280 GPU-hours, plus index rebuild, plus every consumer retraining. **Backward-compatible training** (BCT, Shen et al., 2020) trains the new model with an extra loss that makes new embeddings work with the *old* classifier or old embedding space:
+The flow below summarises the label-free health checks from Sections 5, 13 and 14.
+
+```mermaid
+flowchart TD
+    E[New embedding table] --> A[Alignment on co-engaged pairs]
+    E --> U[Uniformity on random pairs]
+    E --> C[Mean pairwise cosine and top PC variance]
+    E --> R[Singular spectrum and effective rank]
+    A --> D[Healthy]
+    U --> D
+    C --> D
+    R --> D
+    D -->|yes| P[Run probes, kNN, then online test]
+    D -->|no| F[Fix: temperature, whitening, uniformity term, projector]
+```
+
+### 15. Scaling SSL
+
+**The idea in one sentence.** SSL gets much better with bigger models and more (well-chosen) data, much as supervised learning does, and data curation matters as much as raw quantity.
+
+**Building intuition.** A small model given a self-supervised puzzle often learns shortcuts, because it lacks the capacity to learn anything richer. A large model can afford to learn the deeper structure the puzzle was meant to teach. That is why early SSL results looked weak: the methods were being judged on models too small to benefit.
+
+**The evidence.**
+
+- **Capacity matters.** Early evidence (Goyal et al., 2019; Kolesnikov et al., 2019) showed SSL quality depends strongly on model capacity: pretext tasks that look useless on small ResNets become competitive with wider networks.
+- **Masked modelling and self-distillation scale** with model and data much as supervised learning does.
+- **Curation matters as much as quantity.** In DINOv2, SSL on uncurated web data underperforms SSL on curated data of a tenth the size. DINOv2's own pretraining set (about 142M images) was built this way, by retrieving web images similar to curated sets rather than taking everything.
+- **In recsys,** the analogous evidence is that generative sequential pretraining on user histories (next-action prediction, which is self-supervised) shows power-law-like scaling in compute when the model is large enough (Zhai et al., 2024, *Actions Speak Louder than Words*, on HSTU).
+
+**Reading a power law.** "Power-law-like scaling" means the loss falls as compute $C$ grows following roughly
 
 $$
-\mathcal{L}(\phi_{\text{new}}) = \mathcal{L}_{\text{task}}(\phi_{\text{new}}, w_{\text{new}}) + \lambda\, \mathcal{L}_{\text{task}}(\phi_{\text{new}}, w_{\text{old}}),
+L(C) \approx a\, C^{-\alpha}
 $$
 
-with $w_{\text{old}}$ frozen. Compatibility criterion: cross-model retrieval (new query against old gallery) must beat old-old retrieval, so that you can switch queries immediately and backfill the gallery lazily. In two-tower retrieval the analogue is training the new query tower against the frozen old item tower as an auxiliary objective, or learning a lightweight transformation $\psi: \text{old} \to \text{new}$ applied to stored vectors. The cost is a ceiling: the new space is tethered to the old one, and successive compatible versions accumulate the old geometry's limitations, so plan periodic "breaking" versions with full backfills.
+Here $L$ is the loss, $C$ the training compute, $a$ a constant and $\alpha$ the scaling exponent. As an illustration only, with $\alpha = 0.05$, ten times more compute multiplies the loss by $10^{-0.05} \approx 0.89$, an 11 percent reduction. Treat specific exponents as setting-dependent: they change with data, architecture and objective, so do not quote one paper's number as a law of nature.
 
-### When SSL helps and when it does not
+**Why it matters in practice.** Before concluding that "SSL does not help for us", check whether the model was large enough and whether the pretraining data was curated toward the domains you care about.
 
-SSL pays when labels are scarce relative to input complexity (tail items, new markets, new surfaces), when the downstream tasks are many and share structure, and when content features exist that carry signal beyond IDs (cold start). It adds little when the supervised signal is abundant and aligned with the target (head items in a mature CTR model with billions of daily impressions), when the augmentations encode invariances the task does not have, or when the SSL objective competes for capacity with the main loss. The most common production result is "tail metrics up, head flat or slightly down"; whether that ships is a product decision about the value of the tail.
+### 16. Compatibility across versions
+
+**The idea in one sentence.** When you change the encoder, every stored embedding becomes invalid, so you either pay for a full backfill or train the new model to stay compatible with the old embedding space.
+
+**Building intuition.** Changing an embedding model is like a city renumbering all its houses. Every address book, map and delivery route becomes wrong at once. Either you reprint everything in one go (a backfill), or you design the new numbering so that old addresses still get letters to the right street while you update the books gradually.
+
+**The cost of a full backfill.** When the encoder changes, every stored embedding (gallery, item index, cached user vectors, downstream features) is invalid. Re-encoding 2 billion items at 0.5 ms each on GPU takes $2 \times 10^9 \times 0.5 \times 10^{-3} = 10^6$ GPU-seconds, about 280 GPU-hours. On top of that comes the index rebuild, and every consumer model that uses the embedding as a feature must retrain.
+
+**Backward-compatible training** (BCT, Shen et al., 2020) trains the new model with an extra loss that makes new embeddings work with the *old* classifier or old embedding space:
+
+$$
+\mathcal{L}(\phi_{\text{new}}) = \mathcal{L}_{\text{task}}(\phi_{\text{new}}, w_{\text{new}}) + \lambda\, \mathcal{L}_{\text{task}}(\phi_{\text{new}}, w_{\text{old}})
+$$
+
+Here $\phi_{\text{new}}$ is the new embedding model, $w_{\text{new}}$ is the new classifier head trained jointly with it, $w_{\text{old}}$ is the old model's classifier, kept frozen, $\mathcal{L}_{\text{task}}$ is the task loss, and $\lambda$ weights the compatibility term. The second term forces new embeddings to still make sense to the old classifier, and therefore to live in a space compatible with old embeddings.
+
+**The compatibility criterion.** Cross-model retrieval (new query embeddings against the old gallery) must beat old-old retrieval. If it does, you can switch queries to the new model immediately and backfill the gallery lazily, gaining quality from day one.
+
+The decision flow for a compatible launch looks like this.
+
+```mermaid
+flowchart LR
+    NQ[New model encodes queries] --> X[Search old gallery]
+    OG[Old gallery embeddings] --> X
+    X --> T[Cross-model beats old-old]
+    T -->|yes| S[Ship queries now, backfill lazily]
+    T -->|no| B[Full backfill before launch]
+    S --> P[Plan periodic breaking version]
+```
+
+**In two-tower retrieval,** the analogue is training the new query tower against the frozen old item tower as an auxiliary objective, or learning a lightweight transformation $\psi: \text{old} \to \text{new}$ applied to stored vectors, so the old index can be mapped instead of re-encoded.
+
+**Trade-offs.** The cost is a ceiling: the new space is tethered to the old one, and successive compatible versions accumulate the old geometry's limitations. Plan periodic "breaking" versions with full backfills.
+
+| Strategy | Launch speed | Quality ceiling | Cost |
+|---|---|---|---|
+| Full backfill | Slow | None | Re-encode everything, rebuild index, retrain consumers |
+| BCT or frozen old item tower | Fast | Tethered to old space | Extra loss term |
+| Learned mapping old to new | Fast | Limited by mapping quality | Small model on stored vectors |
+
+### 17. When SSL helps and when it does not
+
+**The idea in one sentence.** SSL pays off where labels are scarce relative to input complexity, and adds little where supervised signal is already abundant and aligned with the goal.
+
+**Building intuition.** Consider a CTR model with billions of daily impressions. A head item seen 10 million times a day has more labelled signal than any auxiliary loss could add. A tail item seen 50 times a day has almost none, and an SSL loss that ties it to its content features or to items with similar features is the main thing standing between it and a random embedding. So the same SSL term can be useless for the head and decisive for the tail of the same model.
+
+**SSL pays when:**
+
+- Labels are scarce relative to input complexity: tail items, new markets, new surfaces.
+- The downstream tasks are many and share structure (Section 12).
+- Content features exist that carry signal beyond IDs, which helps cold start.
+
+**SSL adds little when:**
+
+- The supervised signal is abundant and aligned with the target, for example head items in a mature CTR model with billions of daily impressions.
+- The augmentations encode invariances the task does not have (Section 1).
+- The SSL objective competes for capacity with the main loss.
+
+The decision flow below captures this.
+
+```mermaid
+flowchart TD
+    S[Consider adding SSL] --> L[Are labels scarce for important segments]
+    L -->|no, head only| N[Expect little gain]
+    L -->|yes| F[Are there content features or shared structure]
+    F -->|no| W[Weak gains, check augmentations]
+    F -->|yes| A[Do augmentations match task invariances]
+    A -->|no| R[Redesign augmentations]
+    A -->|yes| G[Expect tail gains, test online]
+    G --> D[Product decision on value of tail]
+```
+
+**The most common production result** is "tail metrics up, head flat or slightly down". Whether that ships is a product decision about the value of the tail, not a modelling decision. Come to the review with the segment breakdown and an estimate of what the tail is worth (catalogue health, creator retention, new-market growth).
+
+### Key takeaways
+
+- "Good representation" is relative to tasks; linear separability, invariance and transfer pull against each other, and augmentations silently decide which information is thrown away.
+- Contrastive learning (SimCLR, MoCo) works through alignment plus uniformity; negatives exist to provide uniformity, and temperature controls how hard the push on near-neighbours is, with a uniformity-tolerance dilemma.
+- Non-contrastive methods avoid collapse by asymmetry (BYOL, SimSiam stop-grad), by decorrelation (Barlow Twins), or by explicit variance and covariance terms (VICReg); VICReg suits heterogeneous towers.
+- Masked modelling (BERT, MAE) keeps more information and fine-tunes and transfers better; contrastive features probe better. Mask ratio tracks information density: 15, 20-50 and 75 percent for text, interactions and images.
+- JEPA and DINO move prediction into embedding space with EMA teachers; DINO balances centering against sharpening, SwAV uses equipartition.
+- In recsys, SSL is an auxiliary loss with weight 0.05-0.5; gains concentrate on the tail, and SimGCL shows much of the benefit can come from uniformity alone.
+- Monitor embeddings with label-free checks (alignment, uniformity, anisotropy, effective rank), pick evaluation protocols that match real use, and treat online results as the only truth.
+- Foundation embeddings amortise cost but create global dependence; plan compatibility (BCT, frozen old towers, mappings) and periodic breaking versions with full backfills.
 
 ## Question bank
 

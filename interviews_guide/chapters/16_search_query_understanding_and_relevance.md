@@ -29,7 +29,15 @@ A good interviewer uses this chapter to test whether the candidate has lived wit
 
 ## Primer: what you must own
 
-### The query understanding pipeline
+This primer covers how a search engine understands what a user typed and how it decides, measures and protects relevance. It follows a query on its journey: first through query understanding (cleaning, spelling, entities, intent, rewriting, autocomplete), then through the questions of what "relevant" means and how humans and LLMs judge it, and finally through the system-level concerns of semantic matching, personalization, empty results, traffic segments, e-commerce and vertical search, and metrics. Each section starts with the idea in one sentence, builds intuition with a small example, and only then introduces formulas, with every symbol defined where it appears.
+
+### 1. The query understanding pipeline
+
+**The idea in one sentence.** Query understanding (QU) is a chain of small steps that turns a messy typed string into a structured query plus a set of confidence-scored features that retrieval and ranking can use.
+
+**Building intuition.** Imagine a user types "Aple  wach band 41mm". Before any document is fetched, the system has to lower-case it and fix the spacing, notice that "aple" probably means "apple" and "wach" means "watch", recognise that "apple" here is a brand and "41mm" is a size, decide that this is a shopping query in the watch-accessories category, and perhaps add "strap" as an alternative to "band". Each of those steps is a separate component, and each one can be wrong.
+
+The diagram below shows the standard order of stages.
 
 ```mermaid
 flowchart LR
@@ -42,129 +50,557 @@ flowchart LR
   G --> H[Ranking uses QU features]
 ```
 
-Every stage emits both a transformed query and **features with confidences**. The key architectural principle: downstream stages should be able to *see* upstream confidence, and any hard decision (auto-correct, category filter) must be reversible by the ranker or by fallback. Most QU incidents come from a hard decision made with high confidence on the wrong segment.
+**Every stage emits two things.** Each stage outputs both a transformed query and **features with confidences**. For our example, the spelling stage might emit "apple watch band 41mm" with confidence 0.93, and the tagger might emit brand = Apple with confidence 0.88 and size = 41mm with confidence 0.97.
 
-Latency: QU typically gets 10-30 ms of a 100-300 ms search budget. Head queries can be served from a precomputed QU cache (the head covers a large share of traffic with relatively few distinct queries), leaving the expensive models for the torso and tail.
+**The key architectural principle.** Downstream stages should be able to *see* upstream confidence, and any hard decision (for example auto-correcting the spelling, or filtering results to one category) must be reversible by the ranker or by a fallback. A hard decision is one that throws information away: if you replace the query or filter out a category, later stages can no longer recover the original intent. Most QU incidents come from a hard decision made with high confidence on the wrong segment. A typical example is a spelling corrector that confidently "fixes" a new brand name into a common word, after which no later stage can find the brand's products.
 
-### Normalization
+The diagram below contrasts a brittle pipeline with a robust one.
 
-Unicode normalization (NFKC), case folding, diacritic handling (locale-aware: removing accents is fine in English, harmful in some languages), whitespace and punctuation, unit normalization ("16 oz", "16oz", "1 lb"), number and size canonicalization, script transliteration, and tokenization consistent with the index. Lemmatization versus stemming: stemming increases recall at precision cost ("universal" and "university" collide under aggressive stemmers). The most common bug in this layer is **inconsistency between query-time and index-time normalization**.
+```mermaid
+flowchart TD
+  subgraph Brittle
+    A1[Spell corrector rewrites query] --> B1[Original query discarded]
+    B1 --> C1[Wrong rewrite cannot be undone]
+  end
+  subgraph Robust
+    A2[Spell corrector proposes rewrite with confidence] --> B2[Retrieve for original and rewrite]
+    B2 --> C2[Ranker sees confidence as a feature]
+    C2 --> D2[Bad rewrite is outranked]
+  end
+```
 
-### Spelling correction: the noisy channel
+**Latency budget.** QU typically gets 10-30 ms of a 100-300 ms total search budget. That is tight for anything model-heavy. The standard trick exploits the shape of query traffic. Query frequency is highly skewed, so the **head** (the most frequent queries) covers a large share of traffic with relatively few distinct queries. Those head queries can be served from a precomputed QU cache, leaving the expensive models for the **torso** (medium-frequency queries) and the **tail** (rare queries). Section 14 covers these segments in detail.
 
-Given observed query $q$, find intended query $c$:
+**A worked example of the budget.** Suppose the search budget is 200 ms and QU gets 20 ms. If a cache of the top one million queries covers 60% of traffic, then 60% of requests pay roughly 1 ms for a cache lookup. Only the remaining 40% run the full model stack. The average QU cost becomes about $0.6 \times 1 + 0.4 \times 20 = 8.6$ ms, and the expensive models only need to handle 40% of the query volume, which cuts their serving fleet by more than half.
+
+**Why it matters in practice.** When debugging a bad search result, the first question is often "what did QU do to this query?" A system that logs every stage's output and confidence makes that question easy to answer; a system that only logs the final structured query does not.
+
+### 2. Normalization
+
+**The idea in one sentence.** Normalization rewrites the query into a canonical form so that strings that mean the same thing look the same, and it must do this exactly the way the index did.
+
+**Building intuition.** Users type the same thing in many ways. "Café", "cafe", "CAFE" and "ｃａｆｅ" (full-width characters from a Japanese keyboard) should usually all match the same documents. "16 oz", "16oz" and "1 lb" describe the same quantity. If the query is not cleaned up, a document indexed under "16 oz" will be missed by a user who typed "16oz".
+
+**The standard operations.** A normalization layer typically does the following:
+
+- **Unicode normalization (NFKC).** Unicode allows the same visible character to be encoded in several ways. NFKC ("Normalization Form Compatibility Composition") maps them to one form, for example turning full-width "ｃａｆｅ" into "cafe".
+- **Case folding.** Lower-casing, done in a Unicode-aware way.
+- **Diacritic handling, which must be locale-aware.** Removing accents is fine in English ("café" to "cafe") but harmful in some languages, where an accent changes the word entirely.
+- **Whitespace and punctuation.** Collapsing repeated spaces, handling hyphens and apostrophes consistently.
+- **Unit normalization.** "16 oz", "16oz" and "1 lb" mapped to a canonical quantity.
+- **Number and size canonicalization.** For example "XL" and "extra large", or "1,000" and "1000".
+- **Script transliteration.** Mapping between scripts, for example a Hindi word typed in Latin letters.
+- **Tokenization consistent with the index.** The query must be split into tokens the same way documents were.
+
+**Lemmatization versus stemming.** Both reduce words to a base form so that "running" can match "run". **Stemming** chops suffixes by rule. **Lemmatization** uses a dictionary and grammar to find the true base word. Stemming increases recall at a cost in precision, because aggressive stemmers make unrelated words collide. The classic example is "universal" and "university", which some stemmers reduce to the same stem "univers", so a query for "universal remote" can match pages about universities.
+
+**The most common bug.** The most common bug in this layer is **inconsistency between query-time and index-time normalization**. If the indexer strips accents but the query side does not, then "café" never matches anything. If the indexer splits "16oz" into "16" and "oz" but the query side keeps it whole, then unit queries fail. These bugs are silent: nothing crashes, a slice of queries simply gets worse results.
+
+**Why it matters in practice.** Treat normalization as part of the index contract. Version it, test it with a fixed set of tricky strings, and roll query-side and index-side changes out together.
+
+### 3. Spelling correction: the noisy channel
+
+**The idea in one sentence.** Spelling correction asks "which intended query is most likely, given what the user typed?", and splits that into how common the intended query is and how likely the user was to mistype it this way.
+
+**Building intuition.** Think of the keyboard as a noisy telephone line. The user meant to send a clean message $c$, but the channel (fast typing, unfamiliar words, phone keyboards) corrupted it into the observed $q$. To recover $c$, we weigh two things: how plausible $c$ is as a search query on its own, and how plausible it is that $c$ got corrupted into $q$.
+
+**The formula.** Given observed query $q$, find the intended query $c$:
 
 $$
 \hat c = \arg\max_c P(c \mid q) = \arg\max_c P(q \mid c)\, P(c)
 $$
 
-- **Language model $P(c)$:** from query logs (better than generic text, because it captures what people search for), typically an n-gram or neural LM over queries, smoothed; for e-commerce, also weight by successful sessions so a popular-but-failing misspelling does not become the "correct" form.
-- **Error model $P(q \mid c)$:** edit-based with learned substitution costs (Brill and Moore, 2000, generalized edits on substrings, e.g. "ph" to "f"), keyboard adjacency, phonetic similarity; best learned from **reformulation pairs** in logs (a user types $q$, gets poor results, immediately retypes $c$ and clicks).
-- **Candidate generation:** all candidates within edit distance 2 via a deletion index (SymSpell-style: precompute deletions of dictionary terms, look up deletions of the query term) or BK-trees; multi-word candidates via beam search over token-level corrections with the LM scoring context ("aple watch" to "apple watch", not "ample watch").
-- **Decision policy:** compare $\log P(c \mid q) - \log P(q \mid q)$ against thresholds: high margin and good results for $c$ means auto-correct (with "search instead for $q$"); medium margin means "did you mean"; low margin means leave alone. Also blend: retrieve for both and merge. Protect entities: brand names, model numbers, and new product names look like misspellings to a lexicon built from yesterday's logs ("Pixel" was once rare). Use an entity allowlist fed by the catalog.
+Here $\hat c$ is the chosen correction, $P(c)$ is the **language model**: the prior probability that someone searches for $c$, and $P(q \mid c)$ is the **error model**: the probability that a user intending $c$ types $q$. The second equality is Bayes' rule, $P(c \mid q) = P(q \mid c) P(c) / P(q)$, with the denominator $P(q)$ dropped because it is the same for every candidate.
 
-Modern systems add a seq2seq or LLM corrector trained on reformulation pairs, but keep the noisy-channel framing for decisions and confidence.
+**A worked example.** The user types "aple". Consider three candidates, including leaving it alone:
 
-### Segmentation, tagging, entity linking
+| Candidate $c$ | $P(c)$ | $P(q \mid c)$ | Product |
+| --- | --- | --- | --- |
+| apple | $10^{-3}$ | 0.01 | $10^{-5}$ |
+| ample | $10^{-5}$ | 0.02 | $2 \times 10^{-7}$ |
+| aple (no change) | $10^{-7}$ | 0.95 | $9.5 \times 10^{-8}$ |
 
-- **Segmentation:** "new york times square hotels" into [new york] [times square] [hotels]; methods range from mutual information on query logs to supervised sequence labeling. In CJK languages, word segmentation is prerequisite to everything.
-- **Query tagging (NER):** in e-commerce, the important entities are brand, product type, color, size, material, gender, model. Sequence taggers (BiLSTM-CRF historically, now transformer encoders) trained on labels derived from catalog matches plus human annotation. Distant supervision from the catalog is cheap and noisy: "apple" in "apple juice" is not the brand.
-- **Entity linking:** map mentions to knowledge-base entities. Pipeline: candidate generation via an alias table with **commonness** priors $P(e \mid \text{mention})$ estimated from anchor text or clicks, then disambiguation using context (other query tokens, user locale), and a NIL option. Commonness alone is a strong baseline; context fixes the rest.
+"ample" has a slightly higher error-model score (one deleted letter in a less common spot), but "apple" is searched one hundred times more often, so it wins by a factor of 50. The no-change option has a very high $P(q \mid q)$, because most typed queries are typed correctly, but "aple" is almost never a real query, so its prior is tiny. The margin between the best correction and leaving the query alone is $\log(10^{-5}) - \log(9.5 \times 10^{-8}) = \ln(105) \approx 4.7$ in natural log, a large margin.
 
-### Intent classification and query categorization
+**The language model $P(c)$.** It is built from query logs, which is better than generic text because it captures what people actually search for. It is typically an n-gram or neural language model over queries, smoothed so unseen queries do not get zero probability. For e-commerce, also weight by successful sessions, so a popular-but-failing misspelling does not become the "correct" form. If thousands of people type "iphone chager" and all of them then retype, raw frequency would make "chager" look legitimate; success weighting prevents that.
 
-Broder (2002) separated web queries into navigational, informational, and transactional. Modern engines classify into vertical intents (shopping, local, news, images, video), freshness need, question-answering need, and sensitive categories (medical, adult, self-harm), each triggering different retrieval or presentation.
+**The error model $P(q \mid c)$.** It is edit-based with learned substitution costs. Brill and Moore (2000) generalized edits to substrings, so "ph" to "f" is a single cheap edit rather than a deletion plus a substitution. Other signals are keyboard adjacency ("s" next to "a") and phonetic similarity. The error model is best learned from **reformulation pairs** in logs: a user types $q$, gets poor results, immediately retypes $c$ and clicks. Those pairs are free, plentiful, labelled examples of real typos.
 
-**E-commerce query categorization** maps a query to nodes in a product taxonomy (thousands of leaf categories). Labels come mainly from behavior: the distribution of categories of clicked and purchased items for that query, smoothed and thresholded; humans label the tail and audit. It is multi-label ("charger" spans many categories) and hierarchical (predict at multiple levels; back off to a parent when leaf confidence is low). Use it as a **boost or soft filter** with confidence-dependent strength, rarely as a hard filter; the classic failure is "iphone case" categorized as Phones because "iphone" dominates, filtering out cases entirely. Measure with precision/recall per level, and more importantly by the downstream effect on relevance of results.
+**Candidate generation.** Scoring every dictionary word is too slow, so first generate a short list:
 
-### Query rewriting and expansion
+- **Single terms:** all candidates within edit distance 2 via a deletion index (SymSpell-style: precompute deletions of dictionary terms, then look up deletions of the query term; two strings within the edit distance share a common deletion) or via BK-trees, a tree structure that prunes the search using the triangle inequality of edit distance.
+- **Multi-word queries:** beam search over token-level corrections, with the language model scoring the context. This is how "aple watch" becomes "apple watch" and not "ample watch": "apple watch" is a far more likely pair of words.
 
-Goal: close the vocabulary gap between queries and documents without drifting off intent.
+**The decision policy.** Finding the best candidate is half the job; deciding what to do with it is the other half. Compare $\log P(c \mid q) - \log P(q \mid q)$ against thresholds. Here $\log P(q \mid q)$ stands for the score of leaving the query unchanged.
 
-- **Synonyms and rewrites mined from logs:** co-click (two queries clicking the same items), session reformulations, and translation-style models trained on query to clicked-title pairs. Context-sensitive: "cheap" to "inexpensive" is safe; "apple" to "fruit" is not; "tv" to "television" is safe but "tv stand" to "television stand" is redundant. Precision guard: accept a rewrite only if results overlap or offline relevance holds on labeled data.
-- **Pseudo-relevance feedback:** Rocchio for vector space,
+The diagram below shows the decision tree.
+
+```mermaid
+flowchart TD
+  A[Best candidate and margin over original] --> B[Compare margin]
+  B -->|high and results for correction are good| C[Auto-correct, offer search instead for original]
+  B -->|medium| D[Show did you mean suggestion]
+  B -->|low| E[Leave query alone]
+  A --> F[Entity allowlist check]
+  F -->|query is a known brand or model| E
+```
+
+A further option is to **blend**: retrieve for both the original and the correction, and merge the results.
+
+**Protect entities.** Brand names, model numbers and new product names look like misspellings to a lexicon built from yesterday's logs. "Pixel" was once a rare word. Use an **entity allowlist fed by the catalog**, so anything the catalog knows about is never "corrected" away.
+
+**Modern systems.** Modern systems add a sequence-to-sequence (seq2seq) or LLM corrector trained on reformulation pairs, which handles context and odd errors well. They still keep the noisy-channel framing for the decision and its confidence, because a calibrated margin is what drives the auto-correct versus "did you mean" choice.
+
+### 4. Segmentation, tagging and entity linking
+
+**The idea in one sentence.** After spelling is fixed, the system splits the query into meaningful phrases, labels what each phrase is (brand, size, place), and links each phrase to a specific known entity.
+
+**Building intuition.** Take "new york times square hotels". Read word by word, it is ambiguous: is it about the newspaper "New York Times"? Splitting it correctly, as [new york] [times square] [hotels], immediately tells the system that this is a hotel search in a particular part of New York.
+
+**Segmentation.** Segmentation groups words into phrases. Methods range from **mutual information on query logs** (if "times" and "square" appear together far more often than chance, they form a phrase) to **supervised sequence labeling**, where a model labels each token as beginning or continuing a segment. In CJK languages (Chinese, Japanese, Korean), text has no spaces between words, so word segmentation is a prerequisite to everything else.
+
+**Query tagging (named entity recognition, NER).** Tagging assigns a type to each segment. In e-commerce, the important entity types are brand, product type, color, size, material, gender and model. For "nike air max mens black size 10", a tagger should output brand = nike, model = air max, gender = mens, color = black, size = 10.
+
+Taggers are sequence models: historically BiLSTM-CRF (a bidirectional recurrent network with a conditional random field on top to enforce consistent label sequences), and now transformer encoders. They are trained on labels derived from **catalog matches** plus human annotation. Catalog matching is a form of **distant supervision**: if a query word matches a brand name in the catalog, label it as a brand. Distant supervision is cheap but noisy: "apple" in "apple juice" is not the brand.
+
+**Entity linking.** Tagging says "this is a brand"; linking says "this is *that* brand, entity number 4711 in our knowledge base". The pipeline has three steps.
+
+1. **Candidate generation** via an **alias table**: a map from surface strings to entities. Each candidate gets a **commonness** prior $P(e \mid \text{mention})$, the fraction of times this mention refers to entity $e$, estimated from anchor text (the words people use when linking to the entity's page) or from clicks.
+2. **Disambiguation** using context: the other query tokens and the user's locale.
+3. A **NIL option**, meaning "this mention refers to nothing in our knowledge base", so the system does not force a wrong link.
+
+**A worked example.** Suppose for the mention "jaguar" the alias table gives commonness: car brand 0.6, animal 0.3, a band 0.1. With no context, link to the car brand. For "jaguar xf price", the token "xf" (a car model) pushes strongly to the car brand. For "jaguar habitat rainforest", the context pushes to the animal despite its lower prior. Commonness alone is a strong baseline, often right most of the time; context fixes the rest.
+
+### 5. Intent classification and query categorization
+
+**The idea in one sentence.** Intent classification decides what *kind* of need a query expresses, and categorization decides *where in the product taxonomy* it belongs, so that retrieval and presentation can adapt.
+
+**Building intuition.** "facebook" means "take me to a site". "how do vaccines work" means "teach me something". "buy running shoes" means "I want to complete a purchase". These need different result pages. Broder (2002) captured this with three classes of web queries: **navigational** (reach a specific site), **informational** (learn something) and **transactional** (do something, such as buy or download).
+
+**Modern intents.** Modern engines classify into many more dimensions, each triggering different retrieval or presentation:
+
+- **Vertical intents:** shopping, local, news, images, video.
+- **Freshness need:** does the query want recent content ("election results")?
+- **Question-answering need:** should a direct answer be shown?
+- **Sensitive categories:** medical, adult, self-harm, which trigger safety policies.
+
+**E-commerce query categorization.** This maps a query to nodes in a product taxonomy, often with thousands of leaf categories.
+
+- **Labels come mainly from behavior.** For each query, take the distribution of categories of clicked and purchased items, smooth it, and threshold it. Humans label the tail and audit the results.
+- **It is multi-label.** "charger" spans many categories (phone, laptop, camera, car).
+- **It is hierarchical.** Predict at multiple levels (Electronics, then Phone accessories, then Phone cases), and **back off to a parent** when leaf confidence is low.
+
+**A worked example.** For "iphone case", suppose purchases fall into Phone cases 70%, Phones 20% and Screen protectors 10%. A behavior-trained classifier would correctly put Phone cases first. A text-only classifier may instead see "iphone", which dominates its training data, and output Phones. If that prediction is used as a **hard filter**, every case disappears from the results. This is the classic failure.
+
+**How to use it.** Use categorization as a **boost or soft filter** whose strength depends on confidence, and rarely as a hard filter. In practice, high leaf confidence gives a strong boost to the leaf category; low leaf confidence but high parent confidence backs off to boosting the parent; and low confidence everywhere sends no category signal, leaving the decision to the ranker.
+
+**How to measure it.** Measure precision and recall per taxonomy level, and, more importantly, by the downstream effect on the relevance of results. A classifier with slightly higher accuracy can still hurt search if its mistakes land on high-traffic queries.
+
+### 6. Query rewriting and expansion
+
+**The idea in one sentence.** Rewriting and expansion add alternative words or whole alternative queries so that documents written in different vocabulary can still be found, without drifting away from what the user meant.
+
+**Building intuition.** A user searches "cheap laptop bag". A great product is titled "inexpensive notebook sleeve". Lexical matching finds no overlap. This is the **vocabulary gap** between queries and documents. Rewriting closes it by adding "inexpensive" and "notebook" as alternatives. The danger is **drift**: if the system also adds "fruit" because "apple" sometimes co-occurs with it, the results stop matching the intent.
+
+**Synonyms and rewrites mined from logs.** Three common sources:
+
+- **Co-click:** two queries whose users click the same items are probably related.
+- **Session reformulations:** a user who searches "tv stand" and then "television stand" in the same session is telling you they are interchangeable.
+- **Translation-style models** trained on (query, clicked title) pairs, which learn to "translate" query words into document words.
+
+Rewrites are **context-sensitive**:
+
+| Rewrite | Verdict | Why |
+| --- | --- | --- |
+| "cheap" to "inexpensive" | Safe | Same meaning almost everywhere |
+| "apple" to "fruit" | Unsafe | Breaks the brand meaning |
+| "tv" to "television" | Safe | Same meaning |
+| "tv stand" to "television stand" | Redundant | Adds cost, little recall |
+
+**The precision guard.** Accept a rewrite only if the results overlap with the original query's results, or if offline relevance holds on labeled data.
+
+**Pseudo-relevance feedback (PRF).** PRF assumes the top few results of the original query are relevant, learns from them which other words matter, and searches again. In the vector space model this is **Rocchio's formula**:
 
 $$
 \vec q' = \alpha\,\vec q + \frac{\beta}{|D_r|}\sum_{d \in D_r} \vec d - \frac{\gamma}{|D_n|}\sum_{d \in D_n} \vec d
 $$
 
-with top-$k$ results assumed relevant ($D_r$) in PRF; RM3 in the language modeling framework mixes the original query with a relevance model estimated from top documents. PRF helps recall on average but hurts when the top results are already off-topic (query drift); it is mostly used in lexical first-stage retrieval and less often in modern dense pipelines.
+Here $\vec q$ is the original query vector (one weight per term), $\vec q'$ is the expanded query, $D_r$ is the set of documents treated as relevant and $D_n$ the set treated as non-relevant, $|D_r|$ and $|D_n|$ are their sizes, $\vec d$ is a document vector, and $\alpha$, $\beta$, $\gamma$ are weights controlling how much the original query, the relevant centroid and the non-relevant centroid count. In PRF, the top-$k$ results are assumed relevant and form $D_r$; there are usually no explicit negatives, so $\gamma$ is often 0.
 
-- **LLM rewriting:** generate reformulations, expansions, or a pseudo-document to embed (as in query2doc and HyDE-style approaches). Powerful for the tail and for natural-language queries; costs are latency (tens to hundreds of ms) and hallucinated constraints. Production pattern: run LLM rewriting **offline** for the head and torso (cache the result), online only for the tail with a small distilled model, and keep the original query in the retrieval mix so rewriting can only add candidates, not remove them. See [LLMs for search and recommendation](./19_llms_for_search_and_recommendation.md).
+**A worked example.** Use three terms in the order (laptop, notebook, bag). The query is "laptop", so $\vec q = (1, 0, 0)$. The top two results are $d_1 = (1, 1, 0)$ and $d_2 = (0, 1, 1)$. With $\alpha = 1$, $\beta = 0.75$, $\gamma = 0$:
 
-### Autocomplete and typeahead
+- The relevant centroid is $\frac{1}{2}(d_1 + d_2) = (0.5, 1, 0.5)$.
+- Scaled by $\beta$: $(0.375, 0.75, 0.375)$.
+- The new query is $\vec q' = (1.375, 0.75, 0.375)$.
 
-Requirements: suggestions within ~50 ms per keystroke at very high QPS (several requests per search), relevant, fresh (trending queries within minutes), safe (no offensive completions), and personalized where useful.
+"notebook" now has a strong weight, which helps recall. But "bag" also crept in, only because $d_2$ happened to mention it. If the top results had been off-topic, the expansion would amplify the error. This is **query drift**.
 
-- **Candidate generation:** a trie (or FST) over normalized historical queries with **top-k completions precomputed per node**, so lookup is $O(|\text{prefix}|)$ and returns cached top-k without traversing the subtree. Space trade-off: storing top-k per node multiplies memory, so store only for nodes above a frequency threshold, or store pointers. Add fuzzy prefix matching (edit distance 1 on the prefix) for typos, and infix matching for multi-word.
-- **Ranking:** the baseline is most popular completion (MPC) with time decay. A learned ranker adds features: prefix-completion match quality, freshness/trending velocity, user history and session context, locale, and the probability that the completion leads to a successful search. Metrics: mean reciprocal rank of the eventually issued query, keystrokes saved, and downstream search success.
-- **Safety and quality:** blocklists plus classifiers for offensive, defamatory, or dangerous completions; suppression of completions that lead to null results; manipulation detection (coordinated query injection to push completions).
+**RM3.** In the language modeling framework, RM3 does the same job: it mixes the original query with a **relevance model** (a word distribution) estimated from the top documents.
 
-### Relevance versus engagement
+**When PRF helps.** PRF helps recall on average but hurts when the top results are already off-topic. It is mostly used in lexical first-stage retrieval and less often in modern dense pipelines, where the embedding already captures much of the vocabulary gap.
 
-Relevance is whether a result satisfies the information need as judged by a careful human; engagement is what users click, buy, or dwell on. They correlate but diverge systematically: clickbait titles, attractive images, popular items, price-sorted bargains, and position bias all raise engagement without raising relevance, and engagement labels are biased by what was shown (see [Learning to rank](./10_learning_to_rank.md)). Mature engines use **relevance as a constraint or a strong component** (human-label-trained relevance model as a feature and a guardrail) and **engagement as the optimization target within relevant results**. A ranker trained purely on clicks will drift toward attractive irrelevance; the fix is a relevance floor and offline human-judged metrics in launch criteria.
+**LLM rewriting.** A large language model can generate reformulations, expansions, or even a **pseudo-document** to embed instead of the query (as in query2doc and HyDE-style approaches: write a plausible answer, then search for documents similar to it). This is powerful for the tail and for natural-language queries such as "something to keep my coffee hot on my desk". The costs are latency (tens to hundreds of ms) and **hallucinated constraints**, where the LLM invents a brand, size or feature the user never asked for.
 
-### Human relevance labeling
+**The production pattern.** The diagram below shows how teams get the benefit without paying the latency or the hallucination risk on every query.
 
-**Scales:** graded relevance, typically 4-5 levels (e.g. Perfect, Excellent, Good, Fair, Bad for web; for e-commerce the ESCI scheme from Reddy et al., 2022, *Shopping Queries Dataset*: Exact, Substitute, Complement, Irrelevant). Guidelines must define edge cases with examples: wrong size, wrong color, a different but compatible model, accessories for the queried product, out-of-stock items, and locale.
+```mermaid
+flowchart LR
+  A[Incoming query] --> B[Head or torso]
+  A --> C[Tail]
+  B --> D[Offline LLM rewrite, cached]
+  C --> E[Online small distilled model]
+  D --> F[Retrieve with rewrites]
+  E --> F
+  A --> G[Retrieve with original query]
+  F --> H[Union of candidates to ranker]
+  G --> H
+```
 
-**Process:** trained raters, qualification tests, gold questions mixed in for quality control, overlapping assignments to measure agreement, calibration sessions, and an adjudication path. Sampling: stratify queries by segment (head/torso/tail, category, locale) and results by position and source, with known sampling weights so metrics can be reweighted to traffic.
+Run LLM rewriting **offline** for the head and torso and cache the results; run it online only for the tail, with a small distilled model; and keep the original query in the retrieval mix so that rewriting can only *add* candidates, never remove them. See [LLMs for search and recommendation](./19_llms_for_search_and_recommendation.md).
 
-**Agreement.** Cohen's kappa for two raters:
+### 7. Autocomplete and typeahead
+
+**The idea in one sentence.** Autocomplete predicts the full query from a prefix on every keystroke, so it must be extremely fast, fresh and safe, and its ranking decides which queries users end up issuing.
+
+**Building intuition.** Every keystroke is a request. If a typical search involves five keystroke requests and the engine serves 10,000 searches per second, autocomplete faces roughly 50,000 requests per second, each needing an answer within about 50 ms or the suggestions appear after the user has already typed past them.
+
+**Requirements.** Suggestions must arrive within ~50 ms per keystroke at very high QPS (queries per second; several requests per search), and must be relevant, fresh (trending queries surface within minutes), safe (no offensive completions), and personalized where useful.
+
+**Candidate generation.** The core data structure is a **trie** (a prefix tree, where each node is a prefix and its children extend it by one character) or an **FST** (finite-state transducer, a compressed relative of the trie) built over normalized historical queries. The key trick is to store **top-k completions precomputed per node**. Lookup then walks down the prefix in $O(|\text{prefix}|)$ steps, where $|\text{prefix}|$ is the number of characters typed, and returns the cached top-k list without traversing the subtree below.
+
+**The space trade-off.** Storing top-k at every node multiplies memory. As a rough illustration, 10 million nodes, each holding 10 completions as 8-byte pointers, need about $10^7 \times 10 \times 8 = 800$ MB. Storing lists only at the 1 million nodes above a frequency threshold cuts that to 80 MB; rarer prefixes compute their list on the fly. Storing pointers instead of full strings is the other standard saving.
+
+**Robustness.** Add **fuzzy prefix matching** (edit distance 1 on the prefix) so "iphoen" still suggests iPhone queries, and **infix matching** for multi-word queries, so typing "case" can surface "iphone case".
+
+**Ranking.** The baseline is **most popular completion (MPC)**: show the completions most frequently issued, with time decay so recent popularity counts more. A learned ranker adds features:
+
+- prefix-completion match quality,
+- freshness and trending velocity (how fast a query's frequency is growing),
+- user history and session context,
+- locale,
+- the probability that the completion leads to a successful search.
+
+**Metrics.** Mean reciprocal rank (MRR) of the eventually issued query (if the query the user finally ran was suggested at position 2, that keystroke scores $1/2$), keystrokes saved, and downstream search success.
+
+**Safety and quality.** Autocomplete *puts words in the user's mouth*, so its mistakes are especially damaging. Use blocklists plus classifiers for offensive, defamatory or dangerous completions; suppress completions that lead to null results; and run manipulation detection against coordinated query injection, where groups issue a query repeatedly to push it into completions.
+
+### 8. Relevance versus engagement
+
+**The idea in one sentence.** Relevance is whether a result truly satisfies the need; engagement is what users click or buy; they are related but not the same, and optimizing only engagement drifts toward attractive irrelevance.
+
+**Building intuition.** For the query "laptop charger for dell xps", a cheap phone charger with a dramatic photo and a "70% off" badge may get many clicks. It is not relevant: it does not fit the laptop. A careful human judge would mark it Irrelevant; a click log would mark it a success.
+
+**Definitions.** **Relevance** is whether a result satisfies the information need as judged by a careful human. **Engagement** is what users click, buy or dwell on. They correlate but diverge systematically. Clickbait titles, attractive images, popular items, price-sorted bargains and position bias all raise engagement without raising relevance. **Position bias** means items shown higher get more clicks simply because they are seen first. Engagement labels are also biased by what was shown: you can only click what the system displayed (see [Learning to rank](./10_learning_to_rank.md)).
+
+**How mature engines combine them.** They use **relevance as a constraint or a strong component**: a relevance model trained on human labels serves both as a ranking feature and as a guardrail. They use **engagement as the optimization target within relevant results**.
+
+The diagram below shows the cause-and-effect chain of click-only training and the fix.
+
+```mermaid
+flowchart TD
+  A[Ranker trained only on clicks] --> B[Attractive but irrelevant items rise]
+  B --> C[They get more exposure and more clicks]
+  C --> A
+  D[Relevance model from human labels] --> E[Relevance floor removes irrelevant items]
+  E --> F[Engagement optimized among relevant items]
+  G[Human-judged metrics in launch criteria] --> F
+```
+
+A ranker trained purely on clicks will drift toward attractive irrelevance, and the feedback loop makes it worse over time. The fix is a **relevance floor** plus **offline human-judged metrics in launch criteria**, so no launch can trade relevance away for clicks unnoticed.
+
+### 9. Human relevance labeling
+
+**The idea in one sentence.** Human relevance labels are the ground truth for search quality, and they are only trustworthy if the scale, the guidelines, the rater process and the sampling are all designed carefully.
+
+**Building intuition.** Show the query "iphone 15 case" and the result "iphone 14 case" to two raters. One says "Bad, wrong model"; the other says "Fair, it is close". Neither is careless: the guideline simply never said what to do with a different but similar model. Most labeling quality problems look like this.
+
+**Scales.** Relevance is usually graded, typically on 4-5 levels. For web search a common scale is Perfect, Excellent, Good, Fair, Bad. For e-commerce, the **ESCI** scheme from Reddy et al. (2022), *Shopping Queries Dataset*, uses four classes:
+
+| Label | Meaning | Example for "iphone 15 case" |
+| --- | --- | --- |
+| Exact | Matches all requirements | An iPhone 15 case |
+| Substitute | Not exact but could serve instead | A universal phone pouch |
+| Complement | Goes with the product, not the product | An iPhone 15 screen protector |
+| Irrelevant | Does not fit | A laptop sleeve |
+
+**Guidelines must define edge cases with examples.** Common edge cases: wrong size, wrong color, a different but compatible model, accessories for the queried product, out-of-stock items, and locale.
+
+**Process.** A reliable labeling operation has:
+
+- trained raters and qualification tests before they start;
+- **gold questions** (items with known answers) mixed in for quality control;
+- overlapping assignments, so several raters see the same item and agreement can be measured;
+- calibration sessions where raters discuss disagreements;
+- an adjudication path for hard cases.
+
+**Sampling.** Stratify queries by segment (head/torso/tail, category, locale) and results by position and source, with **known sampling weights**, so metrics can be reweighted back to real traffic. Without known weights, an oversampled tail would make overall quality look worse than users experience it.
+
+**Agreement: Cohen's kappa.** Raw agreement overstates quality, because raters agree sometimes by pure chance. Cohen's kappa for two raters corrects for this:
 
 $$
 \kappa = \frac{p_o - p_e}{1 - p_e}
 $$
 
-with $p_o$ observed agreement and $p_e$ chance agreement from marginals. For ordinal scales use weighted kappa (quadratic weights penalize distant disagreements more). For many raters, missing data, and different measurement levels, **Krippendorff's alpha**: $\alpha = 1 - D_o/D_e$ (observed over expected disagreement). Rough conventions place 0.6-0.8 as substantial and above 0.8 as strong, but conventions vary and relevance tasks often achieve 0.4-0.7; low agreement usually means guideline ambiguity, not bad raters.
+Here $p_o$ is the observed agreement (fraction of items where the two raters gave the same label) and $p_e$ is the chance agreement expected from each rater's marginal label frequencies. $\kappa = 1$ is perfect agreement, $\kappa = 0$ is no better than chance.
 
-### LLM-as-judge for relevance
+**A worked example.** Two raters label 100 items as relevant or not. Both say relevant on 40 items, both say irrelevant on 30, rater A says relevant and B irrelevant on 20, and the reverse on 10.
 
-LLM judges can label at a fraction of human cost and latency; Thomas et al. (2023), *Large language models can accurately predict searcher preferences*, reported LLM labels comparable to or better than crowd labels against gold labels for a web search task when prompts were carefully engineered. Known biases: **position bias** in pairwise comparisons (prefers first or second), **verbosity bias** (longer documents judged more relevant), **self-preference** (favoring outputs from similar models, relevant when judging LLM-generated results), **leniency** (grade inflation), **prompt sensitivity**, and **knowledge gaps** (new products, local context, niche domains). Mitigations: swap orders and average; calibrate the LLM's grade distribution to human gold per segment; use rubric-structured prompts with explicit criteria; measure agreement with expert gold sets (kappa or alpha against experts, not against crowd); periodically re-validate; and never evaluate a system with a judge that shares its model or training data without flagging the conflict. The emerging consensus (debated) is that LLM judges are good enough for *relative* comparisons at scale and for triage, while human experts remain the calibration anchor.
+- Observed agreement: $p_o = (40 + 30)/100 = 0.70$.
+- Rater A says relevant 60% of the time, rater B 50%.
+- Chance agreement: $p_e = 0.6 \times 0.5 + 0.4 \times 0.5 = 0.30 + 0.20 = 0.50$.
+- Kappa: $\kappa = (0.70 - 0.50)/(1 - 0.50) = 0.40$.
 
-### Semantic matching
+Seventy percent raw agreement sounds good, but kappa reveals that only 40% of the possible above-chance agreement was achieved.
 
-Lexical matching fails on vocabulary mismatch; dense and learned sparse retrieval close the gap ([Lexical and learned sparse retrieval](./05_lexical_and_learned_sparse_retrieval.md), [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md), [Cross-encoders, late interaction and distillation](./08_cross_encoders_late_interaction_and_distillation.md)). The QU angle: semantic models are weakest exactly where QU is strongest — exact constraints (model numbers, sizes, negations, "without", price ranges). Best systems combine: QU extracts hard constraints and entities; semantic retrieval handles fuzzy intent; the ranker reconciles.
+**Ordinal scales and many raters.** For ordinal scales, use **weighted kappa**: quadratic weights penalize distant disagreements (Perfect versus Bad) more than adjacent ones (Good versus Fair). For many raters, missing data and different measurement levels, use **Krippendorff's alpha**:
 
-### Personalization in search
+$$
+\alpha = 1 - \frac{D_o}{D_e}
+$$
 
-Personalization helps most on **ambiguous** queries ("jaguar", "python", "running shoes" with known size and brand preference) and least on specific navigational ones. Features: user's past category and brand affinities, size, price sensitivity, location, recent session queries. Risks: over-personalization on precise queries, privacy expectations (users are more sensitive about search personalization), and evaluation (human relevance labels do not see the user; use online metrics and personalized judgments where raters get user context). A good pattern: gate personalization strength by a query ambiguity score (e.g. entropy of click distribution across categories for the query).
+Here $D_o$ is the observed disagreement and $D_e$ is the disagreement expected by chance.
 
-### Null and low results recovery
+**Interpreting the numbers.** Rough conventions place 0.6-0.8 as substantial and above 0.8 as strong, but conventions vary, and relevance tasks often achieve only 0.4-0.7. Low agreement usually means **guideline ambiguity, not bad raters**: fix the guideline before replacing people.
 
-Null rate is a first-class metric. Recovery ladder: spelling correction; relax constraints by dropping the least important terms (term importance from a learned model or IDF with QU tags; never drop the product type); semantic retrieval fallback; category-level fallback ("no exact matches, showing results in Headphones"); finally suggest related queries. Communicate honestly in UI: users tolerate "no exact match, here are close alternatives" far better than silently irrelevant results. Low-results (one to five results) queries often need the same treatment, since the few results may be poor.
+### 10. LLM-as-judge for relevance
 
-### Head, torso, tail
+**The idea in one sentence.** Large language models can grade relevance far more cheaply and quickly than humans, but they have systematic biases that must be measured and corrected against human experts.
 
-Query frequency is Zipfian: a small number of head queries covers a large share of traffic; the tail has enormous numbers of unique queries each seen rarely. Strategy differs:
+**Building intuition.** A human labeling program might produce tens of thousands of judgments a week at considerable cost. An LLM judge can produce millions overnight. That changes what you can afford to measure: every experiment, every segment, every day. The question is whether those labels can be trusted.
 
-- **Head:** behavioral signals are rich; precompute QU, cache results, allow editorial curation and merchandising rules, monitor each top query individually. Mistakes are visible and costly.
-- **Torso:** enough behavior for learned models but not memorization; this is where most ranking-model gains show up.
-- **Tail:** little or no behavior; rely on semantic retrieval, QU generalization, LLM rewriting, and relaxation. Measured mainly by human or LLM-judged relevance since engagement is sparse.
+**Evidence.** LLM judges can label at a fraction of human cost and latency. Thomas et al. (2023), *Large language models can accurately predict searcher preferences*, reported LLM labels comparable to or better than crowd labels, measured against gold labels, for a web search task, when prompts were carefully engineered.
 
-Evaluate and report metrics **per segment**; traffic-weighted averages hide tail quality because the head dominates.
+**Known biases.**
 
-### E-commerce search specifics
+| Bias | What happens |
+| --- | --- |
+| Position bias | In pairwise comparisons, prefers the first or the second option regardless of content |
+| Verbosity bias | Judges longer documents as more relevant |
+| Self-preference | Favors outputs from similar models; matters when judging LLM-generated results |
+| Leniency | Grade inflation: too many high grades |
+| Prompt sensitivity | Small wording changes shift grades |
+| Knowledge gaps | New products, local context, niche domains |
 
-Products have structured attributes (brand, size, color, material, price), many of which are missing or inconsistent in seller-provided data. Attribute extraction from titles and descriptions (sequence tagging or LLM extraction) fills the catalog. Query attributes extracted by QU are matched against item attributes: hard constraints (size, compatibility) versus soft preferences (color "blue" may accept navy). Facets: choose which facets to show per query (those with high information gain over the result set and high user engagement), order values sensibly, and keep counts accurate. Other specifics: inventory and availability, price and promotions, seller quality, variants (group size/color variants of the same product), and the business layer (sponsored products and merchandising rules) that must not override relevance floors.
+**A worked example of swapping order.** A judge compares results A and B. Shown in order A then B, it prefers A 70% of the time. Shown in order B then A, it prefers A only 35% of the time (it prefers the first item, now B, 65% of the time). Averaging the two orders gives $(0.70 + 0.35)/2 = 0.525$: almost a tie. Without swapping, you would have reported a strong preference for A that was mostly position bias.
 
-### Federated and vertical search
+**Mitigations.**
 
-When the engine has verticals (web, images, news, products, local, video), the system must decide **which verticals to show and where** (Arguello et al., 2009, *Sources of Evidence for Vertical Selection*). Signals: query intent classifiers, vertical-specific query logs, vertical result quality, and historical click-through on vertical blocks. Blending requires **comparable scores across verticals** — raw scores from different rankers are incomparable, so calibrate each vertical's score to a common utility (probability of satisfaction) and then solve a whole-page placement problem with constraints. Evaluate with whole-page metrics and interleaving designed for aggregated results; position bias differs by block type (images attract attention).
+- Swap orders and average.
+- Calibrate the LLM's grade distribution to human gold labels per segment, which counters leniency.
+- Use rubric-structured prompts with explicit criteria.
+- Measure agreement with **expert** gold sets (kappa or alpha against experts, not against crowd raters).
+- Periodically re-validate, because models and content change.
+- Never evaluate a system with a judge that shares its model or training data without flagging the conflict.
 
-### Search quality metrics and dashboards
+**The current view.** The emerging consensus, still debated, is that LLM judges are good enough for *relative* comparisons at scale and for triage, while human experts remain the calibration anchor.
 
-Offline: NDCG@k from graded labels,
+### 11. Semantic matching
+
+**The idea in one sentence.** Semantic (embedding-based) retrieval fixes vocabulary mismatch but is weak on exact constraints, so the best systems let QU handle the hard constraints and semantic models handle the fuzzy intent.
+
+**Building intuition.** Lexical matching fails on vocabulary mismatch: "sofa" will not match "couch". Dense retrieval and learned sparse retrieval close that gap; see [Lexical and learned sparse retrieval](./05_lexical_and_learned_sparse_retrieval.md), [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md) and [Cross-encoders, late interaction and distillation](./08_cross_encoders_late_interaction_and_distillation.md).
+
+Now try "samsung tv 55 inch without stand under 500 dollars". An embedding model knows this is about Samsung televisions, but its vector for "55 inch" sits very close to "65 inch", it barely registers "without", and it has no notion of a price range. It may happily return a 65-inch TV with a stand for 700 dollars.
+
+**The QU angle.** Semantic models are weakest exactly where QU is strongest: exact constraints such as model numbers, sizes, negations ("without"), and price ranges.
+
+| Need | Semantic retrieval | QU and structured matching |
+| --- | --- | --- |
+| Synonyms, paraphrase | Strong | Weak |
+| Vague natural-language intent | Strong | Weak |
+| Model numbers, sizes | Weak | Strong |
+| Negation, "without" | Weak | Strong |
+| Price ranges | Weak | Strong |
+
+**The combination.** The best systems combine them.
+
+QU extracts hard constraints and entities; semantic retrieval handles fuzzy intent; the ranker reconciles the two.
+
+### 12. Personalization in search
+
+**The idea in one sentence.** Personalization uses what you know about the user to resolve ambiguity, so its strength should depend on how ambiguous the query is.
+
+**Building intuition.** "jaguar" from a user who browses car reviews should show cars; from a user who reads about wildlife it should show the animal. "python" splits between the language and the snake. "running shoes" from a user whose past purchases are size 10 and a particular brand can lean toward those. But "iphone 15 pro max 256gb" means the same thing for everyone; personalizing it can only hurt.
+
+Personalization helps most on **ambiguous** queries and least on specific navigational ones.
+
+**Features.** The user's past category and brand affinities, size, price sensitivity, location, and recent session queries.
+
+**Risks.**
+
+- **Over-personalization** on precise queries, where the user's history overrides what they explicitly asked for.
+- **Privacy expectations.** Users are more sensitive about search personalization than about, say, a recommended-for-you feed, because queries can be very personal.
+- **Evaluation.** Human relevance labels do not see the user, so a personalized improvement looks like noise to raters. Use online metrics, and personalized judgments where raters are given user context.
+
+**Gating by ambiguity.** A good pattern is to gate personalization strength by a **query ambiguity score**, for example the entropy of the query's click distribution across categories:
+
+$$
+H(q) = -\sum_{k} p_k \log_2 p_k
+$$
+
+Here $p_k$ is the share of the query's clicks that land in category $k$, and $H(q)$ is measured in bits. Higher entropy means clicks are spread across categories, so the query is more ambiguous.
+
+**A worked example.** For "jaguar", suppose clicks split cars 0.5, animals 0.3, sports team 0.2:
+
+$$
+H = -(0.5 \log_2 0.5 + 0.3 \log_2 0.3 + 0.2 \log_2 0.2) \approx 0.500 + 0.521 + 0.464 = 1.49 \text{ bits}
+$$
+
+For "iphone 15 case", with clicks 0.95 phone accessories and 0.05 phones:
+
+$$
+H = -(0.95 \log_2 0.95 + 0.05 \log_2 0.05) \approx 0.070 + 0.216 = 0.29 \text{ bits}
+$$
+
+So "jaguar" should get strong personalization and "iphone 15 case" very little.
+
+### 13. Null and low results recovery
+
+**The idea in one sentence.** When a query returns nothing or almost nothing, the system should walk down a recovery ladder of increasingly loose strategies and tell the user honestly what it did.
+
+**Building intuition.** A user searches "sony wireless noise cancelling headphones red xm3". The catalog has no red XM3. A blank page loses the user. Showing random headphones without explanation loses their trust. Showing "No exact match for red; here are Sony XM3 headphones in other colors" keeps both.
+
+**Null rate is a first-class metric.** The null rate (share of queries with zero results) should sit on the main dashboard.
+
+**The recovery ladder.** The diagram below shows the steps in order; each runs only if the previous one still leaves too few results.
+
+```mermaid
+flowchart TD
+  A[Null or low results] --> B[Spelling correction]
+  B --> C[Relax constraints: drop least important terms]
+  C --> D[Semantic retrieval fallback]
+  D --> E[Category-level fallback]
+  E --> F[Suggest related queries]
+```
+
+1. **Spelling correction.**
+2. **Relax constraints** by dropping the least important terms. Term importance comes from a learned model, or from IDF (inverse document frequency, how rare a term is) combined with QU tags. **Never drop the product type**: dropping "headphones" from the example would be absurd, while dropping "red" is reasonable.
+3. **Semantic retrieval fallback.**
+4. **Category-level fallback**, for example "no exact matches, showing results in Headphones".
+5. Finally, **suggest related queries**.
+
+**Communicate honestly in the UI.** Users tolerate "no exact match, here are close alternatives" far better than silently irrelevant results.
+
+**Low results too.** Queries with low results (one to five) often need the same treatment, since the few results may be poor.
+
+### 14. Head, torso and tail
+
+**The idea in one sentence.** Query frequency is extremely skewed, so the frequent, medium and rare queries need different strategies and must be measured separately.
+
+**Building intuition.** Query frequency is **Zipfian**: the $r$-th most common query has frequency roughly proportional to $1/r$. A small number of **head** queries covers a large share of traffic, while the **tail** has an enormous number of unique queries, each seen rarely. As an illustration, the top 10,000 queries might cover 30% of traffic, while 40% of traffic comes from queries seen only a handful of times a month, many seen once ever.
+
+**Strategy by segment.**
+
+| Segment | Behavioral data | Strategy | How it is measured |
+| --- | --- | --- | --- |
+| Head | Rich | Precompute QU, cache results, allow editorial curation and merchandising rules, monitor each top query individually | Engagement plus per-query monitoring |
+| Torso | Enough for learned models, not for memorization | Learned ranking models; most ranking-model gains show up here | Online and offline metrics |
+| Tail | Little or none | Semantic retrieval, QU generalization, LLM rewriting, relaxation | Mainly human or LLM-judged relevance, since engagement is sparse |
+
+In the head, mistakes are visible and costly: a broken result for a top query is seen by millions and screenshotted.
+
+**Report per segment.** Evaluate and report metrics **per segment**. Traffic-weighted averages hide tail quality because the head dominates. For example, if the head is 50% of traffic with NDCG 0.90 and the tail is 20% with NDCG 0.60, a 0.10 drop in tail NDCG moves the traffic-weighted average by only 0.02, which is easy to dismiss as noise.
+
+### 15. E-commerce search specifics
+
+**The idea in one sentence.** Product search matches structured query attributes against structured but messy item attributes, under business constraints that must never override relevance floors.
+
+**Building intuition.** A query for "blue cotton shirt men size L" carries four attributes. The catalog listing might have color "navy", material missing, gender in the title only, and size as one of several variants. Good e-commerce search is largely about making those two structures meet.
+
+**Attributes.** Products have structured attributes (brand, size, color, material, price), many of which are missing or inconsistent in seller-provided data. **Attribute extraction** from titles and descriptions, using sequence tagging or LLM extraction, fills the catalog.
+
+**Matching.** Query attributes extracted by QU are matched against item attributes. Some are **hard constraints** (size, compatibility: a size M shirt is wrong for a size L query; a charger for the wrong phone is useless). Others are **soft preferences** (color "blue" may accept navy).
+
+**Facets.** Facets are the filters on the side of the results page (brand, price band, size). Choose which facets to show per query: those with high **information gain** over the result set (they split the results into useful groups) and high user engagement. Order the values sensibly and keep the counts accurate.
+
+**Other specifics.**
+
+- Inventory and availability.
+- Price and promotions.
+- Seller quality.
+- **Variants:** group size and color variants of the same product into one result.
+- **The business layer:** sponsored products and merchandising rules, which must not override relevance floors.
+
+### 16. Federated and vertical search
+
+**The idea in one sentence.** When an engine has several verticals, it must decide which ones to show and where, which requires putting scores from different rankers on a common scale.
+
+**Building intuition.** For the query "eiffel tower", a web engine might show web results, an image block, a map, and a news item. For "eiffel tower height" it should show a direct answer and web results, and images matter less. Each vertical has its own ranker producing its own scores.
+
+**Vertical selection.** The system must decide **which verticals to show and where** (Arguello et al., 2009, *Sources of Evidence for Vertical Selection*). Signals include query intent classifiers, vertical-specific query logs (is this query common in the image search box?), vertical result quality, and historical click-through on vertical blocks.
+
+**Comparable scores.** Blending requires **comparable scores across verticals**. Raw scores from different rankers are incomparable: a web BM25-plus-model score of 12.3 and an image model score of 0.8 cannot be ordered meaningfully. The fix is to calibrate each vertical's score to a common utility, such as the probability of satisfaction. After calibration the web block might be 0.40 and the image block 0.55, and now the image block can rightly be placed higher. Then solve a **whole-page placement problem** with constraints (for example, at most one image block, news only near the top if fresh).
+
+The diagram below shows the architecture.
+
+```mermaid
+flowchart LR
+  A[Query] --> B[Vertical selection]
+  B --> C[Web ranker]
+  B --> D[Images ranker]
+  B --> E[News ranker]
+  C --> F[Calibrate to probability of satisfaction]
+  D --> F
+  E --> F
+  F --> G[Whole-page placement with constraints]
+```
+
+**Evaluation.** Evaluate with whole-page metrics and with interleaving designed for aggregated results. Remember that position bias differs by block type: images attract attention, so an image block at position 3 can draw more eyes than a text result at position 1.
+
+### 17. Search quality metrics and dashboards
+
+**The idea in one sentence.** Search quality is tracked with offline metrics from human labels, online metrics from user behavior, and segmented dashboards that someone actually acts on.
+
+**Building intuition.** Offline metrics answer "did we rank relevant things high?" using labeled data, before launch. Online metrics answer "did users succeed?" from live traffic. Neither is enough alone: offline labels miss personalization and context, and online metrics are noisy and confounded by engagement bias. See [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md).
+
+**Offline: NDCG.** Normalized discounted cumulative gain at cutoff $k$ is computed from graded labels:
 
 $$
 \mathrm{DCG}@k = \sum_{i=1}^{k} \frac{2^{g_i} - 1}{\log_2(i+1)}, \qquad \mathrm{NDCG}@k = \frac{\mathrm{DCG}@k}{\mathrm{IDCG}@k}
 $$
 
-plus precision of relevant (e.g. share of top-10 labeled Exact or Substitute), and defect rates (share of top-k labeled Irrelevant, which leadership understands better than NDCG).
+Here $g_i$ is the relevance grade of the result at position $i$, the numerator $2^{g_i} - 1$ gives high grades much more credit than low ones, the denominator $\log_2(i+1)$ discounts lower positions, and $\mathrm{IDCG}@k$ is the DCG of the ideal ordering of the same results, so NDCG lies between 0 and 1.
 
-Online: click-through and **successful session rate** (a click with long dwell or a purchase), **abandonment** (distinguish good abandonment, where the answer was on the page, from bad), **reformulation rate**, time to first meaningful click, null rate, conversion and revenue per search, and **interleaving** for sensitive ranker comparisons. See [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md).
+**A worked example.** The top three results have grades $(2, 3, 0)$.
 
-Dashboards: slice by segment (head/torso/tail, category, locale, device, new vs returning users), track human-judged relevance weekly on a fixed sample plus a fresh sample, and alert on top-query regressions individually. A metric is useful only if someone acts on its regressions; keep the leadership dashboard to a handful of metrics with clear owners.
+- DCG@3 $= \frac{2^2 - 1}{\log_2 2} + \frac{2^3 - 1}{\log_2 3} + 0 = \frac{3}{1} + \frac{7}{1.585} = 3 + 4.42 = 7.42$.
+- The ideal order is $(3, 2, 0)$: IDCG@3 $= \frac{7}{1} + \frac{3}{1.585} = 7 + 1.89 = 8.89$.
+- NDCG@3 $= 7.42 / 8.89 \approx 0.83$.
+
+Swapping the first two results would give the perfect score of 1.
+
+**Other offline metrics.**
+
+- **Precision of relevant**, for example the share of the top 10 labeled Exact or Substitute.
+- **Defect rates**: the share of top-k labeled Irrelevant. Leadership understands "3% of top results are irrelevant" far better than "NDCG went from 0.81 to 0.83".
+
+**Online metrics.**
+
+| Metric | What it captures |
+| --- | --- |
+| Click-through rate | Whether users click anything |
+| Successful session rate | A click with long dwell, or a purchase |
+| Abandonment | No click; distinguish good abandonment, where the answer was on the page, from bad |
+| Reformulation rate | User had to retype, a sign of failure |
+| Time to first meaningful click | Effort to find something useful |
+| Null rate | Queries with no results |
+| Conversion and revenue per search | Business outcome |
+| Interleaving | Sensitive ranker comparisons by mixing two rankers' results in one list |
+
+**Dashboards.** Slice by segment: head/torso/tail, category, locale, device, and new versus returning users. Track human-judged relevance weekly on a **fixed sample** (so week-over-week changes reflect the system, not the sample) plus a **fresh sample** (so new queries and products are covered). Alert on regressions of top queries individually.
+
+**The organizational point.** A metric is useful only if someone acts on its regressions. Keep the leadership dashboard to a handful of metrics with clear owners.
+
+### Key takeaways
+
+- QU is a pipeline where every stage emits a transformed query *and* confidence-scored features; hard decisions must stay reversible by the ranker or a fallback, because most QU incidents are confident mistakes on the wrong segment.
+- Keep query-time and index-time normalization identical; that mismatch is the most common silent bug.
+- Spelling correction is a noisy channel, $P(q \mid c) P(c)$, learned from query logs and reformulation pairs; the margin over the original drives auto-correct, "did you mean" or no action, and a catalog-fed entity allowlist protects brands and new products.
+- Categorization and rewriting should boost or add candidates, rarely filter or replace; keep the original query in the retrieval mix, and run expensive LLM rewriting offline for head and torso.
+- Relevance (human-judged) is a constraint and guardrail; engagement is the target within relevant results. Click-only rankers drift toward attractive irrelevance.
+- Human labels need clear guidelines, gold questions, agreement measures (kappa, Krippendorff's alpha) and known sampling weights; LLM judges scale labeling but must be debiased and calibrated against expert gold.
+- Semantic retrieval handles fuzzy intent while QU handles exact constraints; personalization should be gated by query ambiguity; null results need an honest recovery ladder.
+- Report everything per segment (head, torso, tail, category, locale): traffic-weighted averages hide the tail, and a metric matters only if an owner acts on it.
 
 ## Question bank
 

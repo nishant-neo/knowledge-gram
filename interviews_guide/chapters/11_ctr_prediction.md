@@ -31,55 +31,218 @@ The interviewer should use this chapter to probe three layers in order: mechanis
 
 ## Primer: what you must own
 
-### The problem and the loss
+This primer covers click-through-rate (CTR) prediction: estimating the probability that a user clicks an item or ad, accurately enough that the number itself can be trusted by an auction or a feed blender. It moves from the loss and the metrics, through the classic sparse models (logistic regression, hashing, factorization machines), to deep interaction layers, user-behaviour attention, and the infrastructure that makes billion-row embedding tables trainable and fresh. It closes with the production concerns that separate a paper model from a launched one: calibration, downsampling correction, position bias, freshness and scaling. Each section starts with the idea in one sentence, builds intuition with a small numeric example, and only then introduces the formulas.
 
-For an impression with features $x$ (user, item, context, cross features), predict $p(y=1 \mid x)$ where $y$ is a click. The model emits a logit $z = f_\theta(x)$, $\hat p = \sigma(z)$, and is trained with log-loss:
+### 1. The problem and the loss
+
+**The idea in one sentence.** CTR prediction outputs a *probability* of a click, and we train it with log-loss because log-loss is minimised only when the predicted probability equals the true one.
+
+**Building intuition.** Every time an ad or item is shown, that is an **impression**. Each impression comes with features $x$: who the user is, what the item is, the context (time, device, surface), and **cross features** that combine two of these (for example "user country paired with ad language"). The label $y$ is 1 if the user clicked and 0 if not. The model must output $p(y=1 \mid x)$, the probability of a click given those features.
+
+The model first produces a raw score called a **logit**, $z = f_\theta(x)$, where $f_\theta$ is the network with parameters $\theta$. The sigmoid function squashes the logit into a probability:
+
+$$
+\hat p = \sigma(z) = \frac{1}{1 + e^{-z}}
+$$
+
+Here $\hat p$ is the predicted click probability and $e$ is Euler's number. A logit of 0 gives 0.5; a logit of $-3.89$ gives about 0.02.
+
+Training uses **log-loss** (binary cross-entropy), averaged over $N$ impressions:
 
 $$
 \mathcal{L} = -\frac{1}{N}\sum_{i=1}^{N} \big[ y_i \log \hat p_i + (1-y_i)\log(1-\hat p_i) \big].
 $$
 
-Log-loss is a strictly proper scoring rule: its expectation is minimised exactly at the true conditional probability. This is the deep reason the industry uses it rather than a ranking loss. Ads auctions compute $\text{eCPM} = \text{bid} \times \hat p_{\text{ctr}} \times 1000$ (or with pCVR for conversion goals), and multi-objective feeds add calibrated probabilities from several heads. A ranking loss would give you correct order within a request and garbage magnitudes across requests.
+Here $y_i \in \{0, 1\}$ is the click label of impression $i$ and $\hat p_i$ is the model's prediction for it. Only one of the two terms is active per row: for a click, the loss is $-\log \hat p_i$; for a non-click, it is $-\log(1-\hat p_i)$.
 
-**Normalized entropy (NE)**, popularised by the Facebook ads paper (He et al., 2014), divides log-loss by the entropy of the background CTR $\bar p$:
+A worked example. Suppose the model predicts $\hat p = 0.02$.
+
+- If the user clicks, the loss is $-\ln 0.02 = 3.91$.
+- If the user does not click, the loss is $-\ln 0.98 = 0.020$.
+
+Clicks are rare, so most rows contribute tiny losses, and the occasional click the model did not expect contributes a large one.
+
+**Why log-loss and not a ranking loss.** Log-loss is a **strictly proper scoring rule**: its expected value is minimised *exactly* at the true conditional probability, and nowhere else. If the true click rate for some $x$ is 3%, predicting 3% gives the lowest expected loss; predicting 2% or 4% does strictly worse. This is the deep reason the industry uses it.
+
+The reason the magnitude matters is that downstream systems use the number directly. Ads auctions rank by **expected cost per mille** (eCPM, expected revenue per thousand impressions):
+
+$$
+\text{eCPM} = \text{bid} \times \hat p_{\text{ctr}} \times 1000
+$$
+
+Here "bid" is what the advertiser pays per click and $\hat p_{\text{ctr}}$ is the predicted CTR. For conversion goals, the formula also multiplies in a predicted conversion rate (pCVR). Take ad A with a bid of USD 2 and pCTR 0.015: eCPM is $2 \times 0.015 \times 1000 = 30$. Ad B bids USD 3 with pCTR 0.008: eCPM is 24. Ad A wins. If the model over-predicted B's CTR by a factor of 1.5 (0.012 instead of 0.008), B's eCPM would be 36 and it would wrongly win, and the advertiser would be charged based on a wrong number. Multi-objective feeds have the same need: they combine calibrated probabilities from several heads (click, like, share), and that blend only makes sense if each head's number means what it says.
+
+A ranking loss would give you correct order within a request and garbage magnitudes across requests.
+
+The diagram below shows how the predicted probability flows into the decisions that consume it.
+
+```mermaid
+flowchart LR
+    A[Impression features] --> B[CTR model]
+    B --> C[Logit]
+    C --> D[Sigmoid gives pCTR]
+    D --> E[Ads auction: bid times pCTR]
+    D --> F[Feed blender: weighted sum of heads]
+    E --> G[Winner and price]
+    F --> H[Final ranking]
+```
+
+**Why it matters in practice.** Because the probability is spent as money in an auction, a CTR model is judged on two separate axes: does it rank well, and is its number correct? The next section introduces the metrics for each.
+
+### 2. Normalized entropy and calibration metrics
+
+**The idea in one sentence.** Normalized entropy (NE) divides log-loss by the log-loss of a model that always predicts the average CTR, so a single number tells you how much better than "just guess the base rate" you are.
+
+**Building intuition.** Raw log-loss depends heavily on the base CTR. A surface with 10% CTR naturally has a much higher log-loss than one with 1% CTR, even for an equally good model. So if Monday's log-loss is 0.08 and Tuesday's is 0.09, you cannot tell whether the model got worse or the traffic changed. The fix is to compare against the dumbest sensible baseline: always predict the average CTR $\bar p$.
+
+**Normalized entropy**, popularised by the Facebook ads paper (He et al., 2014), divides the model's log-loss by the entropy of the background CTR $\bar p$:
 
 $$
 \text{NE} = \frac{-\frac{1}{N}\sum_i \big[y_i\log\hat p_i + (1-y_i)\log(1-\hat p_i)\big]}{-\big[\bar p\log\bar p + (1-\bar p)\log(1-\bar p)\big]}.
 $$
 
-NE $=1$ means "no better than predicting the base rate". It makes numbers comparable across days and surfaces whose base CTR differs, which raw log-loss does not. Typical mature ads models sit at NE 0.75 to 0.85; a 0.1% relative NE improvement is often launch-worthy in large ads systems because it translates into revenue at the auction. Calibration is measured separately, e.g. the ratio $\sum_i \hat p_i / \sum_i y_i$ overall and per slice, plus expected calibration error on bucketed predictions.
+The numerator is the log-loss from Section 1. The denominator is the log-loss you would get by predicting $\bar p$ for every impression, where $\bar p$ is the empirical CTR of the evaluation data.
 
-**AUC** measures ranking quality across all pairs of positives and negatives in the evaluation set and is invariant to any monotone transform of the scores. It is blind to calibration, and it rewards ranking user A's items against user B's items, which the system never does. **GAUC** (group AUC, introduced in Taobao's display-ads work by Zhu et al., 2017, and used in DIN) averages per-user (or per-request) AUC weighted by impressions or clicks, dropping groups with only one class:
+A worked example. The base CTR is $\bar p = 0.02$. The denominator is
+
+$$
+-\big[0.02 \ln 0.02 + 0.98 \ln 0.98\big] = 0.02 \times 3.912 + 0.98 \times 0.0202 = 0.0782 + 0.0198 = 0.0980.
+$$
+
+If the model's log-loss on the same data is 0.0784, then $\text{NE} = 0.0784 / 0.0980 = 0.80$. The model removes about 20% of the uncertainty that the base rate leaves.
+
+**How to read NE.**
+
+- NE $=1$ means "no better than predicting the base rate". Lower is better.
+- It makes numbers comparable across days and surfaces whose base CTR differs, which raw log-loss does not.
+- Typical mature ads models sit at NE 0.75 to 0.85.
+- A 0.1% *relative* NE improvement (for example 0.8000 to 0.7992) is often launch-worthy in large ads systems, because it translates into revenue at the auction.
+
+**Calibration is measured separately.** NE mixes ranking quality and calibration into one number. To check calibration on its own, teams use:
+
+- The ratio $\sum_i \hat p_i / \sum_i y_i$, overall and per slice. If the model predicts 1,150 clicks in total for a slice and 1,000 actually happen, the ratio is 1.15: the model over-predicts by 15% there. A perfectly calibrated model has ratio 1.
+- **Expected calibration error** (ECE) on bucketed predictions: group predictions into buckets (for example 0 to 1%, 1 to 2%, and so on), compare the average prediction with the observed CTR in each bucket, and average the gaps weighted by bucket size.
+
+**A common confusion.** A good NE does not guarantee good calibration on every slice. A model can be calibrated on average while being 30% off for one advertiser or one placement. Section 12 covers how to fix that.
+
+### 3. AUC and GAUC: measuring ranking quality
+
+**The idea in one sentence.** AUC asks "how often is a random click scored above a random non-click", and GAUC asks the same question only *within* each user, which is the comparison the product actually makes.
+
+**Building intuition.** **AUC** (area under the ROC curve) measures ranking quality across all pairs of positives and negatives in the evaluation set: it is the fraction of (click, non-click) pairs where the click got the higher score. It is invariant to any monotone transform of the scores, so doubling every score or squaring it leaves AUC unchanged. That has two consequences:
+
+- AUC is blind to calibration. A model that predicts 10x the true CTR everywhere can have perfect AUC.
+- Global AUC rewards ranking user A's items against user B's items, which the system never does. A feed only ever ranks candidates *for one user in one request*.
+
+A worked example shows the trap. User A is a heavy clicker; user B rarely clicks.
+
+| User | Item scores and labels | Per-user AUC |
+| --- | --- | --- |
+| A | 0.30 click, 0.25 click, 0.20 no click | 1.0 (both clicks above the non-click) |
+| B | 0.05 no click, 0.03 no click, 0.02 click | 0.0 (the click is ranked last) |
+
+Global AUC pools everything: clicks {0.30, 0.25, 0.02}, non-clicks {0.20, 0.05, 0.03}. Of the 9 pairs, the two A clicks beat all 3 non-clicks (6 pairs) and B's click beats none, so global AUC is $6/9 = 0.67$. But within B's feed, ranking is completely wrong. The model scored well globally mostly because it learned that user A clicks more than user B.
+
+**GAUC** (group AUC, introduced in Taobao's display-ads work by Zhu et al., 2017, and used in DIN) averages per-user (or per-request) AUC, weighted by impressions or clicks, and drops groups with only one class (a user with no clicks has no pairs to compare):
 
 $$
 \text{GAUC} = \frac{\sum_u w_u \,\text{AUC}_u}{\sum_u w_u}.
 $$
 
-GAUC tracks online ranking quality far better than global AUC when user features dominate the score, because global AUC can improve simply by learning that heavy clickers click.
+Here $u$ indexes users (or requests), $\text{AUC}_u$ is the AUC computed only on that user's impressions, and $w_u$ is that user's weight, typically their impression or click count. In the example, both users have 3 impressions, so GAUC $= (3 \times 1.0 + 3 \times 0.0)/6 = 0.5$: the model is no better than random at the job it is actually used for, half the time.
 
-### Logistic regression, hashing and crosses
+**Why it matters in practice.** GAUC tracks online ranking quality far better than global AUC when user features dominate the score, because global AUC can improve simply by learning that heavy clickers click.
 
-The pre-deep-learning workhorse (and still a strong baseline) is sparse logistic regression on one-hot features and hand-crafted crosses, trained with FTRL-Proximal (McMahan et al., 2013) to get L1-induced sparsity and per-coordinate learning rates:
+| Metric | Measures | Sensitive to calibration | Main pitfall |
+| --- | --- | --- | --- |
+| Log-loss | Probability quality | Yes | Not comparable across base rates |
+| NE | Log-loss relative to base rate | Yes | Mixes ranking and calibration |
+| Calibration ratio, ECE | Whether magnitudes are right | Yes, only that | Says nothing about ranking |
+| AUC | Global pairwise ranking | No | Rewards cross-user ranking |
+| GAUC | Within-user ranking | No | Ignores single-class groups |
+
+### 4. Logistic regression and FTRL-Proximal
+
+**The idea in one sentence.** Before deep learning, CTR models were huge sparse logistic regressions, and the trick that made them work was giving every feature its own learning rate.
+
+**Building intuition.** Represent each impression as a very long vector of mostly zeros: one coordinate for every possible user ID, ad ID, country, hour, and so on (**one-hot** encoding), plus coordinates for hand-crafted **crosses** such as "country=FR and ad_language=fr". Logistic regression (LR) learns one weight per coordinate and adds up the weights of the coordinates that are switched on. The vector may have billions of coordinates, but each impression switches on only a few hundred.
+
+The pre-deep-learning workhorse (and still a strong baseline) is exactly this: sparse logistic regression on one-hot features and hand-crafted crosses, trained with **FTRL-Proximal** (Follow The Regularized Leader; McMahan et al., 2013). FTRL gives two things:
+
+- **L1-induced sparsity.** An L1 penalty pushes many weights to exactly zero, so the model stores only the useful ones. That matters when there are billions of candidate features.
+- **Per-coordinate learning rates**, of the AdaGrad form:
 
 $$
 \eta_{t,i} = \frac{\alpha}{\beta + \sqrt{\sum_{s\le t} g_{s,i}^2}}.
 $$
 
-Per-coordinate rates matter because feature frequencies span eight orders of magnitude; a global rate either fries the head or starves the tail.
+Here $\eta_{t,i}$ is the learning rate for coordinate $i$ at step $t$, $g_{s,i}$ is the gradient of coordinate $i$ at an earlier step $s$, and $\alpha$ and $\beta$ are tuning constants. The more (and larger) gradients a coordinate has received, the smaller its step becomes.
 
-**The hashing trick** (Weinberger et al., 2009) maps a feature string to $h(s) \bmod m$ instead of maintaining a vocabulary. It gives a fixed memory footprint, no dictionary service, and graceful handling of unseen IDs. The cost is collisions. With $n$ distinct active features and $m$ buckets, a given feature shares its bucket with no other feature with probability $(1-1/m)^{n-1}\approx e^{-n/m}$. At $m=n$, 63% of features collide with something. This sounds catastrophic and usually is not, because traffic is heavy-tailed: the head features that carry most of the loss usually collide with tail features whose gradients are small. The damage is concentrated where you can least afford it in some products: new items and new advertisers, which live in the tail and get polluted by unrelated head IDs. That is why ads systems that care about cold-start often move to collisionless tables with frequency-based admission (Monolith; Liu et al., 2022).
+A worked example with $\alpha = 0.1$ and $\beta = 1$:
 
-**Feature crosses** encode interactions LR cannot represent: `user_country x ad_language`, `query_token x ad_category`. Explicit crosses are memorisation; they work brilliantly for frequent pairs and not at all for unseen ones. Everything that follows is a story about getting generalisation to unseen pairs without losing memorisation of frequent ones.
+- A head feature, such as "country=US", has accumulated $\sum g^2 = 10{,}000$. Its rate is $0.1 / (1 + 100) \approx 0.001$.
+- A tail feature, such as a new advertiser's ID, has seen one gradient with $g^2 = 1$. Its rate is $0.1 / (1 + 1) = 0.05$, fifty times larger.
 
-### Factorization machines and the O(kn) trick
+**Why it matters in practice.** Per-coordinate rates matter because feature frequencies span eight orders of magnitude. A global rate either fries the head (too large: the frequent features bounce around) or starves the tail (too small: rare features barely move from zero).
 
-A degree-2 FM (Rendle, 2010) models
+### 5. The hashing trick and feature crosses
+
+**The idea in one sentence.** Instead of keeping a dictionary from feature strings to indices, hash each string into a fixed number of buckets, and accept that some features will share a bucket.
+
+**Building intuition.** A dictionary of every user ID, ad ID and cross ever seen needs a service to maintain it, grows without bound, and has no slot for an ID that appears for the first time during serving. **The hashing trick** (Weinberger et al., 2009) maps a feature string $s$ to bucket $h(s) \bmod m$, where $h$ is a hash function and $m$ is the number of buckets. It gives:
+
+- a fixed memory footprint,
+- no dictionary service,
+- graceful handling of unseen IDs (they simply hash somewhere).
+
+The cost is **collisions**: two unrelated features landing in the same bucket and sharing a weight.
+
+**How often collisions happen.** With $n$ distinct active features and $m$ buckets, a given feature shares its bucket with no other feature with probability
+
+$$
+\left(1-\frac{1}{m}\right)^{n-1}\approx e^{-n/m}.
+$$
+
+Each of the other $n-1$ features independently misses our bucket with probability $1 - 1/m$; the approximation holds when $m$ is large.
+
+- At $m=n$, $e^{-1} = 0.37$, so 63% of features collide with something.
+- At $m = 10n$, $e^{-0.1} = 0.905$, so about 9.5% still collide.
+
+**Why 63% is usually not a disaster.** This sounds catastrophic and usually is not, because traffic is heavy-tailed. The head features that carry most of the loss usually collide with tail features whose gradients are small, so the shared weight is dominated by the head feature and stays roughly right for it.
+
+**Where it does hurt.** The damage is concentrated where you can least afford it in some products: new items and new advertisers, which live in the tail and get polluted by unrelated head IDs. A brand-new ad that shares a bucket with a popular one inherits that ad's weight and is mispriced on day one. That is why ads systems that care about cold-start often move to collisionless tables with frequency-based admission (Monolith; Liu et al., 2022), covered in Section 10.
+
+**Feature crosses.** LR adds weights independently, so it cannot express "this pair together behaves differently". **Feature crosses** encode such interactions explicitly: `user_country x ad_language`, `query_token x ad_category`. A French user seeing a French-language ad is very different from a French user seeing a Japanese-language ad, and only a cross can capture that in LR.
+
+Explicit crosses are **memorisation**: they work brilliantly for frequent pairs and not at all for unseen ones. A pair that never appeared in training has a weight of zero. Everything that follows is a story about getting **generalisation** to unseen pairs without losing memorisation of frequent ones.
+
+The diagram below shows that story as an evolution of model families.
+
+```mermaid
+flowchart LR
+    A[Sparse LR with hand-crafted crosses] -->|memorises frequent pairs| B[Factorization machines]
+    B -->|shared factors generalise to unseen pairs| C[Field-aware FM]
+    B --> D[Deep models with embeddings]
+    D --> E[Wide and Deep, DeepFM]
+    D --> F[DCN-v2, AutoInt, DLRM]
+    F --> G[Scalable stacks: DHEN, Wukong]
+```
+
+### 6. Factorization machines and the O(kn) trick
+
+**The idea in one sentence.** A factorization machine gives every feature a short vector and scores each pair of features by the dot product of their vectors, so a pair never seen together still gets a sensible weight.
+
+**Building intuition.** Think of each feature as having a small "personality profile" of $k$ numbers. "country=FR" might score high on a "Francophone" dimension; "ad_language=fr" would too. Their dot product is large, so the pair gets a large interaction weight, even if that exact pair was rare in training, because each feature learned its profile from all the *other* features it appeared with.
+
+A degree-2 **factorization machine** (FM; Rendle, 2010) models
 
 $$
 \hat y(x) = w_0 + \sum_{i=1}^{n} w_i x_i + \sum_{i=1}^{n}\sum_{j=i+1}^{n} \langle v_i, v_j\rangle x_i x_j,
 $$
 
-with $v_i\in\mathbb{R}^k$. The pairwise weight is factorised, so a pair never seen together still gets a sensible weight if each feature was seen with others. Naively the pairwise term costs $O(kn^2)$. The trick:
+with $v_i\in\mathbb{R}^k$. Here $w_0$ is a global bias, $w_i$ is the linear weight of feature $i$ (exactly as in LR), $x_i$ is the value of feature $i$ (usually 0 or 1), $v_i$ is the $k$-dimensional factor vector of feature $i$, and $\langle v_i, v_j\rangle$ is their dot product. The pairwise weight is *factorised* into two vectors instead of being a free parameter, so a pair never seen together still gets a sensible weight if each feature was seen with others. The output $\hat y$ is a logit; apply the sigmoid for a probability.
+
+**The cost problem.** Naively the pairwise term costs $O(kn^2)$: every pair, times a $k$-dimensional dot product. The trick rewrites it:
 
 $$
 \sum_{i<j}\langle v_i,v_j\rangle x_ix_j
@@ -87,11 +250,36 @@ $$
 = \frac{1}{2}\sum_{f=1}^{k}\left[\Big(\sum_{i} v_{i,f}x_i\Big)^2 - \sum_i v_{i,f}^2x_i^2\right].
 $$
 
-The first equality uses symmetry of the full double sum (each unordered pair appears twice) minus the diagonal; the second swaps the inner product with the sums. Each of the $k$ factors needs one pass over the non-zero features, so the cost is $O(k\,\bar n)$ with $\bar n$ the number of non-zeros, usually 50 to 500 in practice.
+Step by step:
 
-**FFM** (Juan et al., 2016) gives every feature one vector per *field* it interacts with: $\langle v_{i,f_j}, v_{j,f_i}\rangle$. It won several Kaggle CTR competitions, but it has $n\cdot F\cdot k$ parameters and no linear-time trick, cost $O(\bar n^2 k)$. In production it largely gave way to deep models that learn field-specific interactions through projections.
+1. **First equality.** The full double sum over all $i$ and $j$ counts each unordered pair twice (once as $(i,j)$, once as $(j,i)$) and also includes the diagonal $i=j$. Subtract the diagonal and halve, and you get the sum over $i<j$.
+2. **Second equality.** Write the dot product as a sum over the $k$ factors, $\langle v_i, v_j\rangle = \sum_f v_{i,f} v_{j,f}$, and swap the order of summation. For each factor $f$, the double sum $\sum_i\sum_j v_{i,f}x_i\,v_{j,f}x_j$ is simply $\big(\sum_i v_{i,f}x_i\big)^2$.
 
-### The deep interaction zoo, in one picture
+Here $v_{i,f}$ is the $f$-th coordinate of $v_i$.
+
+A worked example with $k=1$ and three active features ($x=1$) whose factors are $v = 1, 2, 3$:
+
+- Direct: $1\cdot 2 + 1\cdot 3 + 2\cdot 3 = 11$.
+- Trick: $(1+2+3)^2 = 36$, minus squares $1 + 4 + 9 = 14$, gives $22$, halved is $11$.
+
+Same answer, but the trick only made one pass over the features.
+
+**The resulting cost.** Each of the $k$ factors needs one pass over the non-zero features, so the cost is $O(k\,\bar n)$ with $\bar n$ the number of non-zeros, usually 50 to 500 in practice. With $\bar n = 200$ and $k = 16$, the naive form needs $19{,}900$ pairs times 16, about 318,000 multiply-adds; the trick needs about $2 \times 200 \times 16 = 6{,}400$, roughly 50 times fewer.
+
+**Field-aware FM.** Features belong to **fields** (user ID, ad ID, country, hour). Plain FM uses one vector per feature for all partners. **FFM** (Juan et al., 2016) gives every feature one vector per *field* it interacts with, and scores a pair as $\langle v_{i,f_j}, v_{j,f_i}\rangle$. Here $f_j$ is the field of feature $j$, so $v_{i,f_j}$ is feature $i$'s vector specialised for talking to field $f_j$. The intuition: how a user ID interacts with an ad category may need a different profile from how it interacts with the hour of day.
+
+| Model | Parameters for pairwise term | Inference cost |
+| --- | --- | --- |
+| FM | $n \cdot k$ | $O(k\,\bar n)$ via the trick |
+| FFM | $n \cdot F \cdot k$ | $O(\bar n^2 k)$, no linear-time trick |
+
+Here $F$ is the number of fields. With $n = 10^6$ features, $F = 40$ fields and $k = 8$, FFM needs $3.2 \times 10^8$ factor parameters. FFM won several Kaggle CTR competitions, but because of these costs it largely gave way in production to deep models that learn field-specific interactions through projections.
+
+### 7. The deep interaction zoo, in one picture
+
+**The idea in one sentence.** Almost every production deep CTR model is the same pipeline (embeddings, an interaction layer, an MLP, calibration), and most research papers just change the interaction layer.
+
+**Building intuition.** Deep CTR models replace the FM factor vectors with learned **embeddings**: each sparse ID is looked up in a table and becomes a dense vector. Dense numeric features (counts, ratios) go through a small "bottom" MLP. Then something must combine them so that the model can learn which features matter *together*. That combining step is the **interaction layer**. The diagram below is the shared skeleton.
 
 ```mermaid
 flowchart LR
@@ -107,106 +295,312 @@ flowchart LR
 
 Almost every production CTR model is this diagram. The research literature mostly varies the box labelled interaction layer:
 
-- **Wide & Deep** (Cheng et al., 2016): a linear model on hand-crafted crosses (wide, memorisation) trained jointly with an MLP on embeddings (deep, generalisation). Wide part often trained with FTRL, deep part with AdaGrad.
+- **Wide & Deep** (Cheng et al., 2016): a linear model on hand-crafted crosses (wide, memorisation) trained jointly with an MLP on embeddings (deep, generalisation). The wide part is often trained with FTRL, the deep part with AdaGrad.
 - **DeepFM** (Guo et al., 2017): replaces the hand-crafted wide part with an FM sharing the same embeddings as the deep part. No feature engineering for crosses; FM captures all second-order interactions.
-- **DCN** (Wang et al., 2017): explicit cross layers $x_{l+1} = x_0 x_l^\top w_l + b_l + x_l$. Each layer raises the polynomial degree by one, but $x_0x_l^\top w_l$ is a rank-one interaction (it equals $x_0$ scaled by the scalar $x_l^\top w_l$), so capacity is low.
-- **DCN-v2** (Wang et al., 2021): $x_{l+1} = x_0 \odot (W_l x_l + b_l) + x_l$ with full $W_l \in \mathbb{R}^{d\times d}$, optionally low-rank $W_l = U_lV_l^\top$ or a mixture of low-rank experts. With $L$ cross layers the output contains all feature-crossing monomials of degree up to $L+1$ in the elements of $x_0$, each with learnable (but parameter-shared) coefficients. In my experience it is the best default interaction layer for tabular recsys at moderate cost.
-- **xDeepFM** (Lian et al., 2018): the CIN layer does vector-wise (field-level) explicit crosses; strong but expensive.
-- **AutoInt** (Song et al., 2019): multi-head self-attention over the field embeddings with residuals, so each field attends to the fields it interacts with. Interpretable attention maps; cost $O(F^2 d)$ per layer.
+- **DCN** (Deep & Cross Network; Wang et al., 2017): explicit cross layers $x_{l+1} = x_0 x_l^\top w_l + b_l + x_l$. Here $x_0$ is the input vector (all embeddings concatenated), $x_l$ is the output of layer $l$, and $w_l$, $b_l$ are a learned vector and bias. Each layer raises the polynomial degree by one, but $x_0x_l^\top w_l$ is a rank-one interaction: it equals $x_0$ scaled by the single number $x_l^\top w_l$, so capacity is low.
+- **DCN-v2** (Wang et al., 2021): $x_{l+1} = x_0 \odot (W_l x_l + b_l) + x_l$ with a full matrix $W_l \in \mathbb{R}^{d\times d}$, optionally low-rank $W_l = U_lV_l^\top$ or a mixture of low-rank experts. Here $\odot$ is element-wise multiplication and $d$ is the input width. With $L$ cross layers the output contains all feature-crossing monomials of degree up to $L+1$ in the elements of $x_0$, each with learnable (but parameter-shared) coefficients. In my experience it is the best default interaction layer for tabular recsys at moderate cost.
+- **xDeepFM** (Lian et al., 2018): the CIN (Compressed Interaction Network) layer does vector-wise (field-level) explicit crosses; strong but expensive.
+- **AutoInt** (Song et al., 2019): multi-head self-attention over the field embeddings with residuals, so each field attends to the fields it interacts with. Interpretable attention maps; cost $O(F^2 d)$ per layer for $F$ fields of dimension $d$.
 - **DLRM** (Naumov et al., 2019): pairwise dot products between all embedding vectors and the bottom-MLP output, concatenated into the top MLP. Simple, fast, a hardware co-design reference.
 - **DHEN, Wukong** (Zhang et al., 2022; Zhang et al., 2024): stack heterogeneous interaction modules (FM-like blocks, linear compression, self-attention) into deep hierarchies designed to scale with compute.
 
-The honest summary, which strong candidates volunteer: on a well-tuned system, the gap among DeepFM, DCN-v2, AutoInt and friends is usually a few tenths of a percent of NE. Features, sequence modelling, freshness and data volume move the needle by much more. Interaction layers become interesting again only when you deliberately scale dense compute, which is the Wukong-style story.
+**Why DCN is weak and DCN-v2 is not, in numbers.** Take $x_0 = (1, 2)$, $x_l = (1, 2)$ and $w_l = (0.5, 0.5)$. Then $x_l^\top w_l = 1.5$ and the DCN cross term is $1.5 \times (1, 2) = (1.5, 3)$: always a rescaled copy of $x_0$. In DCN-v2, $W_l x_l$ is a full vector, so each coordinate of $x_0$ can be multiplied by a *different* learned combination of the features.
 
-### Target attention over user behaviour: DIN, DIEN
+**The honest summary**, which strong candidates volunteer: on a well-tuned system, the gap among DeepFM, DCN-v2, AutoInt and friends is usually a few tenths of a percent of NE. Features, sequence modelling, freshness and data volume move the needle by much more. Interaction layers become interesting again only when you deliberately scale dense compute, which is the Wukong-style story (Section 16).
 
-Pooling a user's last $L$ clicked items into one average vector discards which of them is relevant to the current candidate. **DIN** (Zhou et al., 2018) computes a candidate-conditioned weighted sum:
+### 8. Target attention over user behaviour: DIN and DIEN
+
+**The idea in one sentence.** Instead of averaging everything a user has clicked, weight each past click by how relevant it is to the candidate being scored.
+
+**Building intuition.** A user's history contains running shoes, a phone case, a novel and two more pairs of running shoes. When we score a candidate running shoe, the shoe clicks are highly informative and the novel is noise. When we score a candidate novel, the opposite holds. Pooling a user's last $L$ clicked items into one average vector discards which of them is relevant to the current candidate: every candidate sees the same blurred summary.
+
+**DIN** (Deep Interest Network; Zhou et al., 2018) computes a candidate-conditioned weighted sum:
 
 $$
 u(a) = \sum_{j=1}^{L} g(e_j, e_a)\, e_j,
 $$
 
-where $g$ is a small MLP over $[e_j, e_a, e_j - e_a, e_j\odot e_a]$ (the paper uses concatenation plus an outer-product-style interaction). Crucially DIN does **not** softmax-normalise the weights: the magnitude of the sum carries the intensity of the interest, and a user with 30 relevant shoe clicks should look different from a user with one. DIN also introduced Dice activation and mini-batch-aware regularisation (regularise only embeddings that appear in the batch, scaled by frequency), which matters because L2 on a billion-row table every step is both slow and wrong.
+Here $a$ is the candidate (target) ad, $e_a$ is its embedding, $e_j$ is the embedding of the $j$-th behaviour in the user's history, $L$ is the history length, and $g$ is a small MLP over $[e_j, e_a, e_j - e_a, e_j\odot e_a]$ (the paper uses concatenation plus an outer-product-style interaction) that outputs a relevance weight. The result $u(a)$ is a user representation that changes with the candidate. This is called **target attention**, because the candidate is the query that attends over the history.
 
-**DIEN** (Zhou et al., 2019) adds an interest extractor GRU over the sequence, trained with an auxiliary loss that uses the next behaviour as positive and a sampled item as negative to supervise each hidden state, and an interest-evolving layer, AUGRU, whose update gate is scaled by the attention score to the target. It models drift but the GRU is sequential and hard to serve at long lengths; most teams that tried it in production moved to Transformer-style target attention.
+**Why no softmax.** Crucially DIN does **not** softmax-normalise the weights. Softmax would force them to sum to 1, turning the result into a weighted *average*. Without it, the magnitude of the sum carries the intensity of the interest: a user with 30 relevant shoe clicks should look different from a user with one.
 
-### Long sequences: SIM, ETA, TWIN
+A worked example. Suppose every relevant shoe click gets weight $g = 0.8$ and all shoe embeddings are roughly the same vector $e$. User 1 has 30 shoe clicks: $u \approx 30 \times 0.8\, e = 24\, e$. User 2 has one: $u \approx 0.8\, e$. With softmax, both would collapse to roughly $e$ and the model could no longer tell an enthusiast from a one-time browser.
 
-Target attention costs $O(L\cdot d)$ per candidate, $O(C\cdot L\cdot d)$ per request with $C$ candidates. At $L=10^4$, $C=10^3$, $d=128$ that is about $1.3\times10^9$ multiply-adds per request for a single attention head, before projections. Too expensive at hundreds of thousands of QPS. The solution family is two-stage:
+**Two training tricks from DIN.**
 
-- **SIM** (Pi et al., 2020): a General Search Unit (GSU) selects the top-$K$ relevant behaviours from a lifelong sequence of tens of thousands, either by *hard search* (same category as the candidate, served from a user-category index) or *soft search* (inner product of separately trained embeddings, then MIPS). An Exact Search Unit (ESU) runs full target attention on the $K\approx 100$ to $200$ retrieved behaviours.
-- **ETA** (Chen et al., 2021): makes the GSU end-to-end by using SimHash (locality-sensitive hashing) signatures of the *same* embeddings the main model learns; retrieval is Hamming distance, which is cheap and keeps the GSU consistent with the ESU. SDIM (Cao et al., 2022) goes further and replaces retrieval with hash-bucket sampling and aggregation.
-- **TWIN** (Chang et al., 2023, Kuaishou): fixes the GSU and ESU inconsistency by using the same target-attention relevance metric in both stages. It makes GSU attention affordable by splitting behaviour features into item-inherent features, whose key projections can be precomputed and cached per item, and user-item cross features (e.g. watch time), compressed to a scalar bias. TWIN-V2 (Si et al., 2024) extends it to lifelong sequences with hierarchical clustering.
+- **Dice activation**: a data-adaptive version of PReLU whose switching point follows the input distribution.
+- **Mini-batch-aware regularisation**: regularise only embeddings that appear in the batch, scaled by frequency. This matters because L2 on a billion-row table every step is both slow and wrong (rows that were not used get shrunk anyway). Section 11 returns to this.
 
-The thing nobody tells you is that most of the win of these systems comes from the GSU *recall* of relevant old behaviours, so the infrastructure question (where is the user's 50k-event history stored, how fast can I fetch and filter it) dominates the modelling question.
+**DIEN** (Deep Interest Evolution Network; Zhou et al., 2019) models how interest changes over time. It has two layers:
 
-### Embedding tables at scale
+1. An **interest extractor GRU** (a recurrent network) over the behaviour sequence. It is trained with an auxiliary loss that uses the next behaviour as positive and a sampled item as negative to supervise each hidden state, so each step learns a meaningful interest.
+2. An **interest-evolving layer, AUGRU** (attention-update GRU), whose update gate is scaled by the attention score to the target. Behaviours irrelevant to the candidate barely update the state.
 
-In industrial CTR models, more than 99% of parameters are embeddings. A table with $10^9$ rows of dimension 128 in fp32 is 512 GB; ten such tables is 5 TB, plus optimiser state. Techniques:
+DIEN models drift, but the GRU is sequential and hard to serve at long lengths; most teams that tried it in production moved to Transformer-style target attention.
 
-- **Hashing with collisions**: fixed $m$, accept collisions. Multiple hash functions whose embeddings are summed (or hash embeddings with learned importance weights) reduce the chance two IDs share *all* buckets.
-- **Frequency-based admission and eviction**: only allocate a row after an ID is seen $\ge c$ times, evict rows not seen for $T$ days. A collisionless dynamic hash table (Monolith) makes this natural.
-- **Mixed-dimension embeddings** (Ginart et al., 2021): assign dimension by popularity, e.g. $d_i \propto f_i^{\alpha}$ blockwise, projecting to a common dimension with a per-block matrix. Tail IDs do not have the data to fill 128 dimensions anyway.
-- **Quotient-remainder (QR) trick** (Shi et al., 2020): for index $i$, use $e_i = E^{(q)}[\lfloor i/m\rfloor] \odot E^{(r)}[i \bmod m]$ (or sum, or concatenation). The pair (quotient, remainder) is unique for every $i$, so no two IDs share a representation, while memory is $O((|S|/m + m)\,d)$, minimised at $m=\sqrt{|S|}$. For $|S|=10^9$, that is two tables of about $3.2\times10^4$ rows instead of $10^9$. The representation is unique but highly constrained; accuracy loss on head IDs is real, so it is used on tail-heavy features.
-- **TT-Rec** (Yin et al., 2021): factor the $|S|\times d$ table as a tensor train with $|S|=\prod_k n_k$, $d=\prod_k d_k$ and cores $G_k\in\mathbb{R}^{r_{k-1}\times n_k\times d_k\times r_k}$. Compression of one to two orders of magnitude has been reported with small accuracy loss, at the cost of extra compute per lookup (an issue on CPU, often fine on GPU with a cache for hot rows).
-- **Quantisation for serving**: fp16 or int8 row-wise quantisation of embeddings at serving is nearly free in quality and halves or quarters memory. Training in fp16 or bf16 embeddings needs care with stochastic rounding for the tail.
+The diagram below contrasts average pooling with DIN's target attention.
+
+```mermaid
+flowchart TD
+    subgraph Pooling
+        P1[Past clicks] --> P2[Average]
+        P2 --> P3[Same user vector for every candidate]
+    end
+    subgraph DIN
+        D1[Past clicks] --> D3[Relevance MLP per click]
+        D2[Candidate item] --> D3
+        D3 --> D4[Weighted sum, no softmax]
+        D4 --> D5[Candidate-specific user vector]
+    end
+```
+
+### 9. Long sequences: SIM, ETA, TWIN
+
+**The idea in one sentence.** Attention over a lifetime of behaviour is too expensive, so first cheaply retrieve the few hundred relevant behaviours, then run full attention only on those.
+
+**Building intuition.** Target attention costs $O(L\cdot d)$ per candidate, and $O(C\cdot L\cdot d)$ per request with $C$ candidates, where $d$ is the embedding dimension. Plug in realistic numbers: $L=10^4$ behaviours, $C=10^3$ candidates, $d=128$. That is $10^4 \times 10^3 \times 128 \approx 1.3\times10^9$ multiply-adds per request for a single attention head, before projections. That is too expensive at hundreds of thousands of queries per second (QPS).
+
+It is like a librarian answering a question: rather than rereading every book in the library, they first pull the handful of books from the right shelf, then read those carefully. The solution family is two-stage, as the diagram shows.
+
+```mermaid
+flowchart LR
+    A[Lifelong history: tens of thousands of events] --> B[GSU: cheap search]
+    C[Candidate item] --> B
+    B --> D[Top K behaviours, about 100 to 200]
+    D --> E[ESU: full target attention]
+    C --> E
+    E --> F[Interest vector]
+    F --> G[CTR model]
+```
+
+- **SIM** (Search-based Interest Model; Pi et al., 2020): a **General Search Unit** (GSU) selects the top-$K$ relevant behaviours from a lifelong sequence of tens of thousands. It uses either *hard search* (keep behaviours in the same category as the candidate, served from a user-category index) or *soft search* (inner product of separately trained embeddings, then maximum inner product search, MIPS). An **Exact Search Unit** (ESU) runs full target attention on the $K\approx 100$ to $200$ retrieved behaviours. The cost drops from $L = 10^4$ to $K \approx 200$ per candidate, a 50x reduction in the attention stage.
+- **ETA** (Chen et al., 2021): makes the GSU end-to-end by using **SimHash** (locality-sensitive hashing) signatures of the *same* embeddings the main model learns. Retrieval is Hamming distance (counting differing bits), which is cheap and keeps the GSU consistent with the ESU. **SDIM** (Cao et al., 2022) goes further and replaces retrieval with hash-bucket sampling and aggregation.
+- **TWIN** (Chang et al., 2023, Kuaishou): fixes the GSU and ESU inconsistency by using the same target-attention relevance metric in both stages. It makes GSU attention affordable by splitting behaviour features into two kinds: item-inherent features, whose key projections can be precomputed and cached per item, and user-item cross features (for example watch time), compressed to a scalar bias. **TWIN-V2** (Si et al., 2024) extends it to lifelong sequences with hierarchical clustering.
+
+| Method | GSU relevance | Consistent with ESU |
+| --- | --- | --- |
+| SIM hard | Same category | No |
+| SIM soft | Separately trained embeddings, MIPS | No |
+| ETA | SimHash of the main model's embeddings | Approximately |
+| SDIM | Hash-bucket sampling, no explicit retrieval | Approximately |
+| TWIN | Same target attention as ESU | Yes |
+
+**The thing nobody tells you.** Most of the win of these systems comes from the GSU *recall* of relevant old behaviours, so the infrastructure question (where is the user's 50k-event history stored, how fast can I fetch and filter it) dominates the modelling question.
+
+### 10. Embedding tables at scale
+
+**The idea in one sentence.** In industrial CTR models almost all the parameters live in embedding tables, so the main engineering problem is fitting, compressing and sharing those tables without hurting the rows that matter.
+
+**Building intuition.** In industrial CTR models, more than 99% of parameters are embeddings. Do the arithmetic: a table with $10^9$ rows of dimension 128 in fp32 (4 bytes per number) is $10^9 \times 128 \times 4 = 512$ GB. Ten such tables is 5 TB, plus optimiser state (Adam would add two more copies). The MLPs on top, by comparison, are often a few hundred megabytes. The techniques below trade memory, accuracy and compute in different ways.
+
+- **Hashing with collisions**: fix $m$ and accept collisions (Section 5). Multiple hash functions whose embeddings are summed (or **hash embeddings** with learned importance weights) reduce the chance two IDs share *all* buckets. With two independent hashes into $m$ buckets, two IDs share both buckets with probability about $1/m^2$ instead of $1/m$.
+- **Frequency-based admission and eviction**: only allocate a row after an ID is seen $\ge c$ times, and evict rows not seen for $T$ days. A spam ID seen once never costs memory; a dead campaign frees its row. A collisionless dynamic hash table (Monolith) makes this natural.
+- **Mixed-dimension embeddings** (Ginart et al., 2021): assign dimension by popularity, for example $d_i \propto f_i^{\alpha}$ blockwise, projecting to a common dimension with a per-block matrix. Here $f_i$ is the frequency of block $i$ and $\alpha$ a tuning exponent. Tail IDs do not have the data to fill 128 dimensions anyway. For instance, the top 1% of IDs might get 128 dimensions while the long tail gets 16, then a learned $16 \times 128$ projection maps the tail back to the common width.
+- **Quotient-remainder (QR) trick** (Shi et al., 2020): for index $i$, use
+
+$$
+e_i = E^{(q)}\big[\lfloor i/m\rfloor\big] \odot E^{(r)}\big[i \bmod m\big]
+$$
+
+(or sum, or concatenation). Here $E^{(q)}$ and $E^{(r)}$ are two small tables indexed by the quotient and remainder of $i$ divided by $m$. The pair (quotient, remainder) is unique for every $i$, so no two IDs share a representation, while memory is $O((|S|/m + m)\,d)$, minimised at $m=\sqrt{|S|}$, where $|S|$ is the number of IDs. For $|S|=10^9$, that is two tables of about $3.2\times10^4$ rows instead of $10^9$. A small example with $m = 10$: ID 47 uses quotient row 4 and remainder row 7; ID 74 uses quotient row 7 and remainder row 4, a different pair. The representation is unique but highly constrained; accuracy loss on head IDs is real, so it is used on tail-heavy features.
+
+- **TT-Rec** (Yin et al., 2021): factor the $|S|\times d$ table as a **tensor train** with $|S|=\prod_k n_k$, $d=\prod_k d_k$ and cores $G_k\in\mathbb{R}^{r_{k-1}\times n_k\times d_k\times r_k}$. Here the row count and dimension are each split into a product of small factors, and each core $G_k$ is a small 4-way tensor whose ranks $r_k$ control the size. Compression of one to two orders of magnitude has been reported with small accuracy loss, at the cost of extra compute per lookup (an issue on CPU, often fine on GPU with a cache for hot rows).
+- **Quantisation for serving**: fp16 or int8 row-wise quantisation of embeddings at serving is nearly free in quality and halves or quarters memory (the 512 GB table becomes 256 GB or 128 GB). Training in fp16 or bf16 embeddings needs care with stochastic rounding for the tail, because tiny updates to rare rows would otherwise round to zero.
 - **Unified embeddings** (Coleman et al., 2023): one shared hashed table for many features, each feature using its own hash; trades per-feature capacity for global capacity sharing.
 
-### Sparse optimizers
+| Technique | Collisions | Memory saving | Main cost |
+| --- | --- | --- | --- |
+| Hashing | Yes | Set by $m$ | Tail pollution |
+| Multiple hashes, hash embeddings | Rarely total | Set by $m$ | Extra lookups |
+| Admission and eviction | No | Drops rare and stale IDs | Dynamic table infrastructure |
+| Mixed dimension | No | Large on the tail | Projection matrices, tuning |
+| QR trick | No, unique pairs | Down to about $2\sqrt{\lvert S\rvert}$ rows | Constrained head IDs |
+| TT-Rec | No | 10x to 100x | Compute per lookup |
+| Quantisation | No | 2x to 4x | Rounding care in training |
+| Unified embeddings | Yes, shared | Global sharing | Per-feature capacity |
 
-Embedding rows are touched by a tiny fraction of each batch. Implications:
+### 11. Sparse optimizers
 
-- Optimiser state is per parameter. Adam doubles or triples embedding memory (two moments); **row-wise AdaGrad** keeps one scalar per row, adding about $1/d$ overhead, and is the de facto standard in DLRM-style training (FBGEMM, TorchRec).
-- "Lazy" updates: only touched rows are updated. With Adam, the moments of an untouched row are not decayed, so when a rare ID reappears its moment estimates are stale; behaviour differs from dense Adam. With weight decay, decaying all rows every step is $O(\text{table})$ per step and also semantically wrong; apply decay only to touched rows (DIN's mini-batch-aware regulariser).
-- Different learning rates for sparse and dense parameters are normal; embeddings typically want much larger rates.
-- FTRL-Proximal remains the right tool when you want exact zeros (sparse LR, wide parts).
+**The idea in one sentence.** Each batch touches only a tiny fraction of embedding rows, which changes what optimiser state you can afford and how updates and regularisation should behave.
 
-### Calibration
+**Building intuition.** A batch of 64,000 impressions might touch a few million of a billion user-ID rows: well under 1%. Dense optimisers assume every parameter gets a gradient every step. That assumption breaks in three ways for embeddings.
 
-A model trained with log-loss on the serving distribution is approximately calibrated on average. It becomes miscalibrated through downsampling, distribution shift, label delay, position bias, regularisation, ensembling and per-slice heterogeneity. Methods:
+- **Optimiser state is per parameter.** Adam doubles or triples embedding memory (it keeps two moment estimates per number). For the 512 GB table of Section 10, that is another 1 TB. **Row-wise AdaGrad** keeps one scalar per row, adding about $1/d$ overhead: for $10^9$ rows, 4 GB instead of 1 TB. It is the de facto standard in DLRM-style training (FBGEMM, TorchRec).
+- **"Lazy" updates: only touched rows are updated.** With Adam, the moments of an untouched row are not decayed, so when a rare ID reappears after a long absence its moment estimates are stale; behaviour differs from dense Adam. With weight decay, decaying all rows every step is $O(\text{table})$ per step and also semantically wrong, because a row unused for a month would shrink towards zero for no reason. Apply decay only to touched rows (DIN's mini-batch-aware regulariser, Section 8).
+- **Different learning rates for sparse and dense parameters are normal.** Embeddings typically want much larger rates, because each row receives gradients rarely.
 
-- **Platt scaling**: $q = \sigma(a z + b)$ fitted on a held-out recent window. Two parameters, robust, fixes global over/under-confidence.
-- **Isotonic regression**: monotone non-parametric map, fitted with pool-adjacent-violators. More flexible, prone to step artefacts and overfitting on sparse buckets; preserves ranking ties.
-- **Histogram binning / spline calibration**: in between.
-- **Field-aware calibration** (Pan et al., 2020, Neural Calibration): calibration that is a function of both the score and a few context fields (surface, country, ad type), because a model can be calibrated globally and 30% off on a slice the auction cares about. A small calibrator network on (logit, field embeddings) trained on fresh data.
+FTRL-Proximal remains the right tool when you want exact zeros (sparse LR, wide parts), as in Section 4.
 
-Production truth: you monitor calibration per slice continuously (ratio of predicted to observed clicks by advertiser, surface, placement, hour), with alerts, and the calibration layer is retrained far more often than the main model.
+| Optimiser | Extra state per embedding row | Typical use |
+| --- | --- | --- |
+| Adam | $2d$ numbers | Dense MLPs; costly on embeddings |
+| Row-wise AdaGrad | 1 number | Default for large embedding tables |
+| FTRL-Proximal | Per-coordinate accumulators | Sparse LR, wide parts, exact zeros |
 
-### Negative downsampling and recalibration
+### 12. Calibration
 
-With CTR around 1%, 99% of rows are negatives. Keeping each negative with probability $w$ (say $w = 0.1$) cuts data by about 10x with little loss in NE, but shifts predictions upward. Derivation: in the sampled data, positives keep weight 1 and negatives weight $w$, so the sampled odds are
+**The idea in one sentence.** Calibration is a small, frequently refitted map that turns the model's scores into probabilities whose averages match observed click rates, overall and on the slices the business cares about.
+
+**Building intuition.** A weather forecaster is calibrated if, on all the days they say "30% rain", it rains on about 30% of them. A CTR model is calibrated if, among impressions predicted at 2%, about 2% get clicked. A model trained with log-loss on the serving distribution is approximately calibrated on average (that is the proper-scoring-rule property from Section 1). It becomes miscalibrated through:
+
+- downsampling (Section 13),
+- distribution shift (traffic today differs from training data),
+- label delay (some clicks or conversions arrive after training),
+- position bias (Section 14),
+- regularisation (which pulls predictions towards the middle),
+- ensembling (averaging models shifts probabilities),
+- per-slice heterogeneity (right on average, wrong per surface).
+
+**Methods.**
+
+- **Platt scaling**: $q = \sigma(a z + b)$ fitted on a held-out recent window. Here $z$ is the model's logit, $a$ and $b$ are two learned numbers, and $q$ is the calibrated probability. Two parameters, robust, fixes global over- or under-confidence. Example: the model outputs $z = 2$, which is $\sigma(2) = 0.88$; with fitted $a = 0.8$ and $b = -0.5$, $q = \sigma(1.1) = 0.75$, correcting an over-confident model.
+- **Isotonic regression**: a monotone non-parametric map, fitted with pool-adjacent-violators (it merges neighbouring buckets until the observed rate never decreases as the score increases). More flexible, prone to step artefacts and overfitting on sparse buckets; it preserves ranking ties (and can create new ties where it flattens).
+- **Histogram binning / spline calibration**: in between, in flexibility and robustness.
+- **Field-aware calibration** (Pan et al., 2020, Neural Calibration): calibration that is a function of both the score and a few context fields (surface, country, ad type), because a model can be calibrated globally and 30% off on a slice the auction cares about. It is a small calibrator network on (logit, field embeddings) trained on fresh data.
+
+| Method | Parameters | Strength | Weakness |
+| --- | --- | --- | --- |
+| Platt scaling | 2 | Robust, global fix | Cannot fix shape or slice errors |
+| Isotonic regression | Non-parametric | Fixes any monotone distortion | Steps, overfits sparse buckets |
+| Histogram or spline | Few to moderate | Middle ground | Bin or knot choices |
+| Field-aware calibration | Small network | Fixes per-slice errors | Needs fresh data per slice |
+
+**Production truth.** You monitor calibration per slice continuously (ratio of predicted to observed clicks by advertiser, surface, placement, hour), with alerts, and the calibration layer is retrained far more often than the main model. The loop is shown below.
+
+```mermaid
+flowchart LR
+    A[Main model logits] --> B[Calibration layer]
+    B --> C[Served pCTR]
+    C --> D[Logged predictions and clicks]
+    D --> E[Per-slice calibration ratio monitor]
+    E -->|drift alert| F[Refit calibrator on recent window]
+    F --> B
+```
+
+### 13. Negative downsampling and recalibration
+
+**The idea in one sentence.** Throwing away most negatives makes training cheaper but inflates predicted CTR, and a simple closed-form correction (a constant shift in logit space) undoes the inflation.
+
+**Building intuition.** With CTR around 1%, 99% of rows are negatives, and most of them teach the model the same thing. Keeping each negative with probability $w$ (say $w = 0.1$) cuts data by about 10x with little loss in NE. But the model now sees clicks about ten times more often than reality, so its predictions shift upward.
+
+**Derivation.** In the sampled data, positives keep weight 1 and negatives weight $w$, so the sampled odds are
 
 $$
 \frac{p'}{1-p'} = \frac{p}{w\,(1-p)}.
 $$
 
-Solving for the true $p$ given the model's prediction $p'$ on sampled data:
+Here $p$ is the true click probability for some $x$ and $p'$ is the click probability in the downsampled data, which is what the model learns. Solving for the true $p$ given the model's prediction $p'$ on sampled data:
 
 $$
 \frac{p}{1-p} = w\,\frac{p'}{1-p'} \quad\Longrightarrow\quad p = \frac{w p'}{w p' + 1 - p'} = \frac{p'}{p' + (1-p')/w}.
 $$
 
-This is the formula $q = p/(p + (1-p)/w)$ in He et al. (2014), with $p$ the downsampled-space prediction. In logit space it is simply $z_{\text{true}} = z' + \log w$: a constant shift, which is why you can also fold it into the bias. Alternatively, keep sampled negatives with importance weight $1/w$ in the loss and no correction is needed (at the cost of higher gradient variance). The correction assumes sampling independent of $x$; if you downsample differently per slice, the shift differs per slice.
+The middle step multiplies out the odds and solves the linear equation for $p$; the last form divides numerator and denominator by $w$.
 
-### Position and presentation bias
+This is the formula $q = p/(p + (1-p)/w)$ in He et al. (2014), with $p$ the downsampled-space prediction (the paper's $p$ is our $p'$, and its $q$ is our true $p$).
 
-Clicks depend on position; training on logged data teaches the model that top positions are good items. Standard approaches:
+A worked example with true $p = 0.01$ and $w = 0.1$:
 
-- **Position as a feature during training, fixed at serving**: train with position, at inference set position to a constant (e.g. 1, or a default bucket) for all candidates. Works if position enters as a mostly separable effect.
-- **Shallow tower** (as in the YouTube multitask ranker, Zhao et al., 2019): a small network on position and device adds a bias logit in training, dropped at serving. Apply dropout on the position features so the main tower does not rely on them.
-- **PAL** (Guo et al., 2019): factorise $p(\text{click}\mid x, \text{pos}) = p(\text{seen}\mid\text{pos})\cdot p(\text{click}\mid x,\text{seen})$, train jointly, serve the second factor.
+1. Sampled odds: $0.01 / (0.1 \times 0.99) = 0.1010$, so $p' = 0.1010 / 1.1010 = 0.0917$. The model trained on sampled data predicts about 9.2%, not 1%.
+2. Correction: $p = 0.0917 / (0.0917 + 0.9083/0.1) = 0.0917 / 9.175 = 0.0100$. The true 1% is recovered.
 
-Never let position leak through proxies (rank-dependent features computed after ranking, "was shown in top slot" counters) or the model will learn the ranker it replaced.
+**In logit space it is a constant shift.** Taking logs of the odds equation gives $z_{\text{true}} = z' + \log w$, where $z'$ is the logit learned on sampled data. In the example, $z' = \ln(0.1010) = -2.293$, and $-2.293 + \ln 0.1 = -2.293 - 2.303 = -4.595 = \ln(0.01/0.99)$. Because it is a constant, you can also fold it into the bias of the final layer.
 
-### Freshness and continual training
+**Alternative: importance weights.** Keep sampled negatives with importance weight $1/w$ in the loss and no correction is needed, at the cost of higher gradient variance (each kept negative counts ten times).
 
-CTR models decay. New items, new ads, trends, holidays, and the model's own effect on traffic make yesterday's model stale. The industry pattern: train a base model on weeks to months of data, then continue training incrementally on the stream (hourly or minute-level), pushing sparse parameters to serving every few minutes and dense parameters less often. Measure staleness empirically: evaluate a model frozen at day $t$ on days $t+1,\dots,t+7$; the slope (often a fraction of a percent to a couple of percent of NE per day on ads, varying wildly) tells you what freshness is worth. Feature freshness is a separate axis: real-time counters (last-hour CTR of this ad) often beat model freshness, and they must be logged at serving time to avoid train-serve skew.
+**A common confusion.** The correction assumes sampling independent of $x$. If you downsample differently per slice (for example $w = 0.05$ on one surface and $w = 0.2$ on another), the shift differs per slice, and a single global correction leaves each slice miscalibrated.
 
-### Scaling laws and hardware
+```mermaid
+flowchart LR
+    A[Full log: 1 percent clicks] --> B[Keep all positives, negatives with prob w]
+    B --> C[Train model]
+    C --> D[Logit on sampled scale]
+    D -->|add log w| E[Logit on true scale]
+    E --> F[Calibrated pCTR]
+```
 
-For years recsys models did not scale like language models: more embedding rows saturated, deeper MLPs did not help. Two developments changed the conversation. First, architectures designed to scale dense compute, such as DHEN and Wukong (the latter reporting quality improving with a power law across about two orders of magnitude of model compute). Second, sequential "generative recommender" formulations (HSTU, Zhai et al., 2024) reporting power-law scaling with training compute across roughly three orders of magnitude. The candid view: scaling laws in recsys are real but conditional on architecture, data freshness and serving cost; the binding constraint is usually inference FLOPs per candidate times candidates per request.
+### 14. Position and presentation bias
 
-**DLRM-style training at scale** uses hybrid parallelism: dense MLPs are data-parallel (all-reduce of gradients), embedding tables are model-parallel (sharded across GPUs), connected by all-to-all communication of pooled embeddings forward and of their gradients backward.
+**The idea in one sentence.** Items shown higher get more clicks just because they are seen more, so the model must learn the position effect separately and then remove it at serving time.
+
+**Building intuition.** Clicks depend on position. Suppose a user sees slot 1 with probability 0.9 and slot 5 with probability 0.3, and the same ad has a 10% chance of being clicked *if seen*. Logged CTR is $0.9 \times 0.1 = 0.09$ in slot 1 and $0.3 \times 0.1 = 0.03$ in slot 5: the same ad looks three times better at the top. Training naively on logged data teaches the model that top positions are good items, and it ends up copying whatever ranker produced the logs.
+
+**Standard approaches.**
+
+- **Position as a feature during training, fixed at serving**: train with position as an input; at inference set position to a constant (for example 1, or a default bucket) for all candidates. Works if position enters as a mostly separable effect, so fixing it shifts every candidate by roughly the same amount.
+- **Shallow tower** (as in the YouTube multitask ranker, Zhao et al., 2019): a small network on position and device adds a bias logit in training, and it is dropped at serving. Apply dropout on the position features so the main tower does not rely on them.
+- **PAL** (Position-bias Aware Learning; Guo et al., 2019): factorise
+
+$$
+p(\text{click}\mid x, \text{pos}) = p(\text{seen}\mid\text{pos})\cdot p(\text{click}\mid x,\text{seen}),
+$$
+
+train both factors jointly against observed clicks, and serve only the second factor. Here $p(\text{seen}\mid\text{pos})$ depends only on the position and $p(\text{click}\mid x,\text{seen})$ is the position-free relevance. In the example above, PAL would learn 0.9 and 0.3 for the first factor and 0.1 for the second, and serve 0.1 for the ad in any slot.
+
+The diagram below shows the shallow-tower pattern: what runs in training versus serving.
+
+```mermaid
+flowchart LR
+    A[Item, user, context features] --> B[Main tower]
+    C[Position and device] --> D[Shallow tower with dropout]
+    B --> E[Main logit]
+    D --> F[Bias logit]
+    E --> G[Sum: training only]
+    F --> G
+    G --> H[Log-loss on observed clicks]
+    E --> I[Serving uses main logit only]
+```
+
+**A common confusion.** Never let position leak through proxies: rank-dependent features computed after ranking, or "was shown in top slot" counters. If they leak, the model will learn the ranker it replaced, and removing the explicit position feature will not help.
+
+### 15. Freshness and continual training
+
+**The idea in one sentence.** CTR models go stale within days, so production systems keep training on the live stream and push updated parameters to serving every few minutes.
+
+**Building intuition.** CTR models decay. New items, new ads, trends, holidays, and the model's own effect on traffic make yesterday's model stale. An ad launched this morning has no embedding in a model trained last week; a holiday shifts what everyone clicks.
+
+**The industry pattern.**
+
+1. Train a base model on weeks to months of data.
+2. Continue training incrementally on the stream (hourly or minute-level).
+3. Push sparse parameters (embedding rows) to serving every few minutes, and dense parameters (MLP weights) less often, because the dense weights change slowly and are shared by every prediction, so a bad push is riskier.
+
+```mermaid
+flowchart LR
+    A[Weeks to months of logs] --> B[Base model]
+    C[Live impression and click stream] --> D[Incremental training]
+    B --> D
+    D -->|every few minutes| E[Sparse embedding rows to serving]
+    D -->|less often| F[Dense weights to serving]
+    E --> G[Serving model]
+    F --> G
+    G -->|new impressions| C
+```
+
+**Measure staleness empirically.** Evaluate a model frozen at day $t$ on days $t+1,\dots,t+7$. The slope (often a fraction of a percent to a couple of percent of NE per day on ads, varying wildly) tells you what freshness is worth. For example, if NE degrades by 0.5% relative per day, a model one week old is about 3.5% worse, far more than the few tenths of a percent separating interaction layers (Section 7). That number justifies, or does not justify, the cost of a streaming pipeline.
+
+**Feature freshness is a separate axis.** Real-time counters (last-hour CTR of this ad) often beat model freshness. They must be logged at serving time to avoid **train-serve skew**: if training recomputes the counter later from the warehouse, it sees slightly different values than serving did, and the model learns a relationship that does not hold online.
+
+### 16. Scaling laws and hardware
+
+**The idea in one sentence.** Recommendation models now show language-model-like scaling when the architecture spends compute on dense interactions or sequences, and training them requires mixing data parallelism for the MLPs with model parallelism for the embedding tables.
+
+**Building intuition.** For years recsys models did not scale like language models: more embedding rows saturated, and deeper MLPs did not help. Adding a billion more rows mostly gave tail IDs their own row, which they lacked the data to use. Two developments changed the conversation.
+
+- **Architectures designed to scale dense compute**, such as DHEN and Wukong. Wukong reports quality improving with a power law across about two orders of magnitude of model compute.
+- **Sequential "generative recommender" formulations** (HSTU, Zhai et al., 2024), which treat a user's history as a sequence to model, reporting power-law scaling with training compute across roughly three orders of magnitude.
+
+A power law means each 10x of compute buys a similar *relative* improvement. Three orders of magnitude is 1,000x compute.
+
+**The candid view.** Scaling laws in recsys are real but conditional on architecture, data freshness and serving cost. The binding constraint is usually **inference FLOPs per candidate times candidates per request**. A model that costs 10x more per candidate, scoring 1,000 candidates per request at hundreds of thousands of QPS, may simply not fit in the serving budget, however good its offline curve.
+
+**DLRM-style training at scale** uses **hybrid parallelism**:
+
+- Dense MLPs are **data-parallel**: every GPU holds a full copy, processes its own slice of the batch, and gradients are averaged with an all-reduce.
+- Embedding tables are **model-parallel**: they are too big to copy, so each is sharded across GPUs.
+- The two are connected by **all-to-all** communication: each GPU sends the IDs in its batch to the GPUs that own those rows, receives back pooled embeddings in the forward pass, and sends their gradients back in the backward pass.
+
+The diagram below traces one training step.
 
 ```mermaid
 flowchart LR
@@ -220,7 +614,28 @@ flowchart LR
   E --> I[All-reduce dense grads]
 ```
 
-Sharding schemes: table-wise (whole table on one device), row-wise (rows split across devices, for huge tables), column-wise (dimension split, for wide tables, balances load), table-row-wise (row-wise within a host, table-wise across hosts to keep traffic on fast intra-node links), and data-parallel replication for tiny tables. A planner uses a cost model (memory, lookup FLOPs, communication) to balance shards. Hot rows can be cached in HBM with cold rows in host memory or SSD.
+**Sharding schemes.**
+
+| Scheme | How the table is split | When to use |
+| --- | --- | --- |
+| Table-wise | Whole table on one device | Many medium tables |
+| Row-wise | Rows split across devices | Huge tables |
+| Column-wise | Embedding dimension split | Wide tables; balances load |
+| Table-row-wise | Row-wise within a host, table-wise across hosts | Keep traffic on fast intra-node links |
+| Data-parallel replication | Full copy on every device | Tiny tables |
+
+A **planner** uses a cost model (memory, lookup FLOPs, communication) to balance shards so that no GPU becomes the straggler. Hot rows can be cached in HBM (the GPU's high-bandwidth memory) with cold rows in host memory or SSD, which works well because lookups are heavily skewed towards popular IDs.
+
+### Key takeaways
+
+- CTR models must output calibrated probabilities, not just orderings, because auctions compute eCPM as bid times pCTR times 1000. Log-loss, a strictly proper scoring rule, is the right training loss for that reason.
+- Report NE (log-loss over base-rate entropy) for comparability, calibration ratios per slice for magnitudes, and GAUC rather than global AUC for within-user ranking.
+- The model lineage from sparse LR with FTRL and hashing, through FM (with its $O(k\bar n)$ trick) and FFM, to deep interaction layers is a search for generalisation to unseen pairs without losing memorisation of frequent ones.
+- Among well-tuned interaction layers (DeepFM, DCN-v2, AutoInt) gaps are tenths of a percent of NE; features, user-behaviour modelling (DIN, SIM, TWIN), freshness and data volume matter more.
+- Embeddings are over 99% of parameters: use admission and eviction, mixed dimensions, QR or TT compression, quantisation, and row-wise AdaGrad with lazy, touched-row-only updates and regularisation.
+- Negative downsampling at rate $w$ is corrected exactly by adding $\log w$ to the logit, provided sampling does not depend on $x$; calibration layers are monitored per slice and refitted far more often than the main model.
+- Remove position bias with a position feature fixed at serving, a shallow tower, or PAL, and never let position leak through proxies.
+- Staleness is measurable and often costs more than architecture choices; recsys scaling is real but bounded by inference FLOPs per candidate times candidates per request, and training relies on hybrid data and model parallelism with all-to-all communication.
 
 ## Question bank
 

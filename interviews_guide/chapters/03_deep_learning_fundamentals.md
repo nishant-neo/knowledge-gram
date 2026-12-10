@@ -29,81 +29,321 @@ The thing nobody tells you is that for most production rankers, the gap between 
 
 ## Primer: what you must own
 
-### Initialisation and signal propagation
+This primer covers the mechanics that decide whether a deep network trains at all, trains stably, and generalises: how signals flow through many layers, how normalisation and regularisation keep them in check, how attention and embedding tables work, and how mixture-of-experts, mixed precision and scaling laws change the cost picture. It closes with a practical debugging routine and three topics that come up constantly in ranking and retrieval interviews: distillation, scaling, and representation collapse. Each section starts with the idea in one sentence, builds intuition with a small worked example, and only then introduces the formula. Every symbol is defined where it first appears, so if a formula feels dense, read the plain-language text around it first.
 
-For a linear layer $y = Wx$ with $n_{\text{in}}$ inputs, zero-mean independent weights and inputs:
+### 1. Initialisation and signal propagation
+
+**The idea in one sentence.** Pick the starting size of the weights so that the typical size of the signal stays roughly constant as it passes through each layer, neither growing nor shrinking.
+
+**Building intuition.** Think of a deep network as a long chain of amplifiers. If each amplifier multiplies the volume by 1.5, then after 30 stages the sound is $1.5^{30} \approx 190{,}000$ times louder and everything clips. If each one multiplies by 0.7, after 30 stages the volume is $0.7^{30} \approx 0.00002$ of the original and you hear nothing. Training only works if each stage has a gain close to 1. Weight initialisation is how we set that gain before training begins.
+
+Here is a concrete case. A layer has 256 inputs, each with mean 0 and variance 1. If we draw every weight with variance 1, each output is a sum of 256 terms of variance 1, so its variance is 256 (standard deviation 16). Stack ten such layers and, ignoring nonlinearities, the variance becomes $256^{10} \approx 1.2 \times 10^{24}$. If instead we draw weights with variance $1/256$, each output has variance $256 \times (1/256) \times 1 = 1$, and it stays at 1 no matter how many layers we stack.
+
+**The formula.** For a linear layer $y = Wx$ with $n_{\text{in}}$ inputs, zero-mean independent weights and inputs:
 
 $$
 \mathrm{Var}(y_i) = n_{\text{in}}\,\mathrm{Var}(w)\,\mathbb{E}[x^2].
 $$
 
-To keep activation variance constant across layers, $\mathrm{Var}(w) = 1/n_{\text{in}}$. Applying the same argument to the backward pass gives $1/n_{\text{out}}$; Xavier/Glorot initialisation compromises with $2/(n_{\text{in}} + n_{\text{out}})$, appropriate for tanh-like activations. ReLU zeroes half its inputs, so $\mathbb{E}[\mathrm{ReLU}(z)^2] = \mathrm{Var}(z)/2$; He initialisation compensates with $\mathrm{Var}(w) = 2/n_{\text{in}}$.
+Here $y_i$ is one output unit, $n_{\text{in}}$ is the number of inputs (the "fan-in"), $\mathrm{Var}(w)$ is the variance of each weight, and $\mathbb{E}[x^2]$ is the average squared input (equal to the input variance when inputs have mean 0). The formula simply says: a sum of $n_{\text{in}}$ independent products has $n_{\text{in}}$ times the variance of one product.
 
-The general lesson is that a deep network is a product of Jacobians; if their typical singular values are above 1, signals explode, below 1 they vanish. Initialisation, normalisation and residual connections are three tools for keeping that product near the identity.
+**Deriving the standard schemes, step by step.**
 
-Production notes:
+1. **Forward pass.** To keep activation variance constant across layers, we need $n_{\text{in}}\,\mathrm{Var}(w) = 1$, so $\mathrm{Var}(w) = 1/n_{\text{in}}$.
+2. **Backward pass.** Gradients flow backwards through $W^\top$, so the same argument applied to the backward pass gives $\mathrm{Var}(w) = 1/n_{\text{out}}$, where $n_{\text{out}}$ is the number of outputs (the "fan-out").
+3. **Xavier/Glorot initialisation** compromises between the two with $\mathrm{Var}(w) = 2/(n_{\text{in}} + n_{\text{out}})$. It is appropriate for tanh-like activations, which behave roughly linearly near 0. For a layer with 256 inputs and 512 outputs, that is $2/768 \approx 0.0026$.
+4. **He initialisation** fixes the problem ReLU creates. ReLU zeroes half its inputs, so $\mathbb{E}[\mathrm{ReLU}(z)^2] = \mathrm{Var}(z)/2$: half the signal energy disappears at every layer. He initialisation compensates by doubling the weight variance: $\mathrm{Var}(w) = 2/n_{\text{in}}$. With 512 inputs that is $2/512 \approx 0.0039$, a standard deviation of $0.0625$.
 
-- **Embedding tables** are usually initialised small (e.g., normal with std $0.01$ or uniform in $\pm 1/\sqrt{d}$); too large and random IDs dominate early interactions; too small with dot-product interactions and gradients vanish (gradient of $e_i^\top e_j$ with respect to $e_i$ is $e_j$).
-- **Residual branches** are often initialised so the block starts near identity: zero-init the last layer of each residual branch, or scale by $1/\sqrt{2L}$ for $L$ layers (as in GPT-2-style init).
-- **Output layers** for CTR: initialise the bias to $\log(\bar p/(1-\bar p))$, the base-rate logit. This removes a large early loss transient and a common early spike.
+| Scheme | Weight variance | Best suited to |
+| --- | --- | --- |
+| Fan-in (LeCun-style) | $1/n_{\text{in}}$ | Keeping forward activations stable |
+| Fan-out | $1/n_{\text{out}}$ | Keeping backward gradients stable |
+| Xavier/Glorot | $2/(n_{\text{in}} + n_{\text{out}})$ | tanh-like activations |
+| He | $2/n_{\text{in}}$ | ReLU and its relatives |
 
-### Vanishing and exploding gradients; residual connections
+**The general lesson.** A deep network is a product of Jacobians (the matrices of partial derivatives of each layer's output with respect to its input). If their typical singular values (the factors by which they stretch vectors) are above 1, signals explode; below 1, they vanish. Initialisation, normalisation and residual connections are three tools for keeping that product near the identity. Sections 2 to 4 cover the other two.
 
-For $h_{l+1} = f(h_l)$, $\partial L/\partial h_l = \partial L/\partial h_L\prod_{k=l}^{L-1} J_k$. Saturating nonlinearities (sigmoid, tanh) give $\lVert J\rVert < 1$ and gradients vanish; poorly scaled weights give explosion. Recurrent networks are the extreme case (the same $J$ multiplied many times).
+**Production notes.** Three places where initialisation choices matter a lot in recommendation and ranking systems:
 
-Residual connections change the Jacobian of each block to $I + \partial F/\partial h$:
+- **Embedding tables** are usually initialised small, for example normal with standard deviation $0.01$, or uniform in $\pm 1/\sqrt{d}$ where $d$ is the embedding dimension (for $d = 64$, that is $\pm 0.125$). Too large, and random IDs dominate early interactions with noise. Too small, combined with dot-product interactions, and gradients vanish, because the gradient of $e_i^\top e_j$ with respect to $e_i$ is $e_j$: if every embedding starts near zero, every gradient starts near zero too.
+- **Residual branches** are often initialised so the block starts near the identity function. Two common ways: zero-initialise the last layer of each residual branch, so the branch initially adds nothing; or scale it by $1/\sqrt{2L}$ for $L$ layers, as in GPT-2-style initialisation. For a 12-layer model that factor is $1/\sqrt{24} \approx 0.20$.
+- **Output layers** for click-through-rate (CTR) prediction: initialise the bias to $\log(\bar p/(1-\bar p))$, the base-rate logit, where $\bar p$ is the average click rate. With $\bar p = 0.02$, the bias is $\log(0.02/0.98) \approx -3.89$. A zero bias would make the model predict 0.5 for everything, giving an initial loss of $\log 2 \approx 0.693$; the correct bias gives an initial loss of about $0.098$ (the base-rate entropy). This removes a large early loss transient and a common early spike, and the model spends its first steps learning features rather than the base rate.
+
+### 2. Vanishing and exploding gradients; residual connections
+
+**The idea in one sentence.** Backpropagation multiplies one factor per layer, so gradients shrink or blow up exponentially with depth, and residual connections fix this by giving every layer a direct "identity" path back to the loss.
+
+**Building intuition.** Imagine passing a message down a line of 50 people, where each person repeats it at 90% of the volume they heard. The last person hears $0.9^{50} \approx 0.005$ of the original. If each person instead speaks at 110%, the last one hears $1.1^{50} \approx 117$ times the original. Gradients during backpropagation behave the same way: each layer multiplies the gradient by its Jacobian, so small per-layer differences from 1 compound into enormous differences across depth.
+
+Saturating activations make this worse. The sigmoid's derivative is at most 0.25. Even in the best case, ten sigmoid layers multiply the gradient by at most $0.25^{10} \approx 9.5 \times 10^{-7}$, so the first layers barely learn.
+
+**The formula.** For a network where each layer computes $h_{l+1} = f(h_l)$:
 
 $$
-\frac{\partial h_L}{\partial h_l} = \prod_{k=l}^{L-1}\left(I + \frac{\partial F_k}{\partial h_k}\right),
+\frac{\partial L}{\partial h_l} = \frac{\partial L}{\partial h_L}\prod_{k=l}^{L-1} J_k
 $$
 
-which expands into a sum including the identity path, so gradients reach early layers undiminished. Residual networks behave like ensembles of paths of varying depth. In recommendation, residual connections appear in DCN-v2 cross layers ($x_{l+1} = x_0 \odot (W x_l + b) + x_l$) and in deep interaction towers for the same reason.
+Here $L$ (in the numerator) is the loss, $h_l$ is the hidden state at layer $l$, $h_L$ is the final hidden state, and $J_k = \partial h_{k+1}/\partial h_k$ is the Jacobian of layer $k$. (The letter $L$ is also used for the number of layers; the meaning is clear from context.) Saturating nonlinearities such as sigmoid and tanh give $\lVert J\rVert < 1$, so gradients vanish. Poorly scaled weights give $\lVert J\rVert > 1$, so gradients explode. Recurrent networks are the extreme case: the same $J$ is multiplied many times, once per time step, so any deviation from 1 compounds fastest there.
 
-### Normalisation
+**How residual connections help.** A residual block computes $h_{k+1} = h_k + F_k(h_k)$ instead of $h_{k+1} = F_k(h_k)$. The block's output is its input plus a learned correction. The diagram shows the two paths the signal can take through one block.
 
-- **BatchNorm** normalises each feature using batch statistics, then applies learnable scale and shift. Benefits: smoother loss landscape, tolerance to larger learning rates. Costs: depends on batch composition; train/inference mismatch (running averages); breaks with small or non-i.i.d. batches; awkward for variable-length sequences and for autoregressive decoding; leaks information across examples in a batch (a problem for contrastive learning, where it was found that BN can let the model "cheat").
-- **LayerNorm** normalises across features within each example: $\mathrm{LN}(x) = \gamma\odot(x - \mu)/\sqrt{\sigma^2 + \epsilon} + \beta$. No batch dependence, identical at train and inference.
-- **RMSNorm** drops mean-centring: $x/\sqrt{\frac1d\sum x_i^2 + \epsilon}\odot\gamma$. Cheaper, and empirically as good for transformers; standard in recent LLMs.
+```mermaid
+flowchart LR
+    A[Input h] --> B[Learned branch F]
+    A -->|identity skip| C[Add]
+    B --> C
+    C --> D[Output h plus F of h]
+```
 
-**Why LayerNorm for transformers.** Sequences have variable lengths and padding, so batch statistics over tokens are ill-defined; per-device batches in large models are small; inference processes one token at a time; and attention's outputs vary in scale per token. A per-example, per-token normaliser avoids all of these.
+Differentiating, the Jacobian of each block becomes $I + \partial F/\partial h$, where $I$ is the identity matrix. Across many blocks:
 
-**Pre-LN vs Post-LN.** Post-LN ($x + F(x)$ then normalise) normalises the residual stream itself, which makes gradients at early layers depend on depth and requires careful warmup. Pre-LN ($x + F(\mathrm{LN}(x))$) keeps a clean identity path, trains stably without long warmup, and dominates in practice; its downside is that the residual stream norm grows with depth, so a final LN is needed and later layers' contributions can be diluted.
+$$
+\frac{\partial h_L}{\partial h_l} = \prod_{k=l}^{L-1}\left(I + \frac{\partial F_k}{\partial h_k}\right)
+$$
 
-In CTR models, BN is still common on dense feature inputs (large batches, i.i.d.-ish data), and LN is common inside interaction and sequence modules.
+Here $F_k$ is the learned branch of block $k$ and $\partial F_k/\partial h_k$ is its Jacobian. This product expands into a sum that includes the identity path, so gradients reach early layers undiminished.
 
-### Dropout and regularisation
+**A worked expansion.** Take two blocks and treat the Jacobians as scalars $a$ and $b$. Then $(1 + a)(1 + b) = 1 + a + b + ab$. The four terms are four paths: skip both blocks (the "1"), go through only the first, only the second, or both. Even if $a$ and $b$ are tiny, say $0.01$ each, the total is about $1.02$, not $0.0001$ as it would be for the plain product $ab$. With $L$ blocks there are $2^L$ such paths of different lengths, which is why residual networks behave like ensembles of paths of varying depth: most of the gradient travels along short paths, and deep paths add refinements.
 
-Inverted dropout zeroes each unit with probability $p$ during training and scales survivors by $1/(1-p)$, so expected activations match at inference where nothing is dropped. Interpretations: an implicit ensemble over subnetworks; noise injection that discourages co-adaptation. Interactions to know: dropout before BN shifts variance between train and inference; dropout on attention weights is common in NLP and less so in large-scale pretraining where data is abundant.
+**Why it matters in recommendation.** Residual connections appear in DCN-v2 cross layers,
 
-Other regularisers: weight decay (L2 or decoupled), early stopping, data augmentation, label smoothing, stochastic depth, and for embeddings, frequency-aware L2 and ID dropout.
+$$
+x_{l+1} = x_0 \odot (W x_l + b) + x_l
+$$
 
-Recommendation-specific: large CTR models with ID embeddings often show **one-epoch overfitting**: validation loss improves during the first pass and degrades sharply at the start of the second epoch. The mechanism is that ID embeddings memorise individual examples' user-item co-occurrences after a single exposure; the dense layers then fit those memorised embeddings. Industry practice is to train one pass over streaming data, which is also natural for continual training.
+where $x_0$ is the input feature vector, $x_l$ is the output of cross layer $l$, $W$ and $b$ are that layer's weights and bias, and $\odot$ is element-wise multiplication. The trailing $+\,x_l$ is the residual path. They also appear in deep interaction towers, for the same reason: they let you stack many interaction layers without the early ones going silent.
 
-### Attention from first principles
+### 3. Normalisation: BatchNorm, LayerNorm and RMSNorm
 
-Attention is content-based addressing: a query retrieves a weighted average of values, weighted by similarity to keys.
+**The idea in one sentence.** Normalisation layers rescale activations to a standard size during the forward pass, and the three main variants differ only in *which numbers* they average over.
+
+**Building intuition.** Picture activations as a table with one row per example in the batch and one column per feature. BatchNorm normalises each *column*: it compares one feature across the examples in the batch. LayerNorm normalises each *row*: it compares all features within one example. RMSNorm also works on each row but skips the step of subtracting the mean.
+
+A small worked example makes the difference concrete.
+
+- **BatchNorm on one feature.** Across a batch of 4 examples, a feature takes values $(2, 4, 6, 8)$. The mean is 5 and the variance is $(9 + 1 + 1 + 9)/4 = 5$, so the standard deviation is about $2.236$. The normalised values are $(-1.34, -0.45, 0.45, 1.34)$. Change the other examples in the batch and the output for the first example changes too.
+- **LayerNorm on one example.** One example has features $(1, 2, 3, 6)$. The mean is 3 and the variance is $(4 + 1 + 0 + 9)/4 = 3.5$, so the standard deviation is about $1.871$. The normalised values are $(-1.07, -0.53, 0, 1.60)$. No other example is involved.
+- **RMSNorm on the same example.** The mean square is $(1 + 4 + 9 + 36)/4 = 12.5$, so the root mean square is about $3.536$. The normalised values are $(0.28, 0.57, 0.85, 1.70)$. The values keep their sign and relative sizes; only the overall scale changes.
+
+**BatchNorm (BN)** normalises each feature using batch statistics, then applies a learnable scale and shift.
+
+- *Benefits*: a smoother loss landscape and tolerance to larger learning rates.
+- *Costs*: the output depends on batch composition; there is a train/inference mismatch, because inference uses running averages collected during training rather than the current batch; it breaks with small or non-i.i.d. batches (i.i.d. means independent and identically distributed); it is awkward for variable-length sequences and for autoregressive decoding (generating one token at a time); and it leaks information across examples in a batch. That leak is a real problem for contrastive learning, where it was found that BN can let the model "cheat" by using batch statistics to identify the matching pair.
+
+**LayerNorm (LN)** normalises across features within each example:
+
+$$
+\mathrm{LN}(x) = \gamma\odot\frac{x - \mu}{\sqrt{\sigma^2 + \epsilon}} + \beta
+$$
+
+Here $x$ is one example's feature vector, $\mu$ and $\sigma^2$ are the mean and variance of its entries, $\epsilon$ is a small constant that prevents division by zero, and $\gamma$ and $\beta$ are learned per-feature scale and shift vectors. LN has no batch dependence and behaves identically at train and inference time.
+
+**RMSNorm** drops the mean-centring:
+
+$$
+\mathrm{RMSNorm}(x) = \frac{x}{\sqrt{\frac1d\sum_{i=1}^{d} x_i^2 + \epsilon}}\odot\gamma
+$$
+
+Here $d$ is the number of features and the denominator is the root mean square of the entries. It is cheaper (one fewer reduction and no shift), and empirically as good for transformers; it is standard in recent large language models (LLMs).
+
+| Normaliser | Averages over | Batch dependent | Train equals inference | Typical home |
+| --- | --- | --- | --- | --- |
+| BatchNorm | Same feature across the batch | Yes | No, uses running averages | CNNs, dense CTR inputs |
+| LayerNorm | All features of one example | No | Yes | Transformers, interaction modules |
+| RMSNorm | All features of one example, no mean | No | Yes | Recent LLMs |
+
+**Why LayerNorm for transformers.** Four reasons, all pointing the same way:
+
+- Sequences have variable lengths and padding, so batch statistics over tokens are ill-defined.
+- Per-device batches in large models are small, so batch statistics would be noisy.
+- Inference processes one token at a time, so there is no batch to average over.
+- Attention's outputs vary in scale per token.
+
+A per-example, per-token normaliser avoids all of these.
+
+### 4. Where to normalise: Pre-LN versus Post-LN
+
+**The idea in one sentence.** Putting LayerNorm *inside* the residual branch (Pre-LN) rather than *after* the addition (Post-LN) keeps the identity path clean, which makes deep transformers much easier to train.
+
+**Building intuition.** Section 2 showed that the residual path's value comes from carrying the gradient back unchanged. Post-LN places a normalisation on that very path after every block, so the "highway" now has a toll booth at every exit. Pre-LN moves the normalisation onto the side road (the branch), leaving the highway untouched. The diagram compares the two layouts for one block.
+
+```mermaid
+flowchart LR
+    subgraph PostLN
+        A1[Input x] --> B1[Branch F]
+        A1 --> C1[Add]
+        B1 --> C1
+        C1 --> D1[LayerNorm on the stream]
+    end
+    subgraph PreLN
+        A2[Input x] --> N2[LayerNorm]
+        N2 --> B2[Branch F]
+        A2 --> C2[Add]
+        B2 --> C2
+    end
+```
+
+**Post-LN** computes $x + F(x)$ and then normalises. Because it normalises the residual stream itself, the gradients at early layers depend on depth, and training requires careful learning-rate warmup.
+
+**Pre-LN** computes $x + F(\mathrm{LN}(x))$. It keeps a clean identity path, trains stably without long warmup, and dominates in practice.
+
+**Trade-offs.** Pre-LN's downside is that the residual stream's norm grows with depth, because each block adds to it and nothing rescales it. So a final LN is needed before the output head, and later layers' contributions can be diluted: each new block adds a correction to an ever-larger stream.
+
+| Layout | Formula | Strength | Weakness |
+| --- | --- | --- | --- |
+| Post-LN | $\mathrm{LN}(x + F(x))$ | Stream stays normalised | Depth-dependent early gradients, needs careful warmup |
+| Pre-LN | $x + F(\mathrm{LN}(x))$ | Clean identity path, stable | Stream norm grows, needs final LN, later layers diluted |
+
+**In CTR models.** BN is still common on dense feature inputs, because batches are large and data is i.i.d.-ish, so batch statistics are reliable. LN is common inside interaction and sequence modules, for the same reasons it wins in transformers.
+
+### 5. Dropout and regularisation
+
+**The idea in one sentence.** Dropout randomly switches off units during training so the network cannot rely on any single unit, and it is one of several regularisers that trade a little training fit for better behaviour on new data.
+
+**Building intuition.** Imagine a team where, on any given day, a random 20% of members are absent. The team learns to spread knowledge around so no single person is indispensable. Dropout does this to neurons.
+
+**How inverted dropout works.** During training, inverted dropout zeroes each unit with probability $p$ and scales the survivors by $1/(1-p)$. At inference, nothing is dropped and nothing is scaled. The scaling makes the *expected* activation during training match the activation at inference.
+
+A worked example with $p = 0.2$: a unit's activation is 4. With probability 0.2 it becomes 0; with probability 0.8 it becomes $4 \times 1/(1 - 0.2) = 5$. The expected value is $0.2 \times 0 + 0.8 \times 5 = 4$, exactly the inference value. With $p = 0.5$, survivors are doubled.
+
+**Two ways to think about why it works.**
+
+- **An implicit ensemble over subnetworks.** Each training step trains a different random subnetwork; inference approximately averages all of them.
+- **Noise injection that discourages co-adaptation.** Units cannot learn to fix each other's mistakes in fragile ways, because their partners may be absent.
+
+**Interactions to know.**
+
+- **Dropout before BN** shifts variance between train and inference. At training time BN sees the extra variance dropout introduces; at inference dropout is off, so the variance BN's running statistics expect no longer matches.
+- **Dropout on attention weights** is common in NLP and less so in large-scale pretraining, where data is abundant and overfitting is not the main risk.
+
+**Other regularisers.**
+
+| Regulariser | What it does |
+| --- | --- |
+| Weight decay, L2 or decoupled | Shrinks weights towards zero each step |
+| Early stopping | Stops when validation loss stops improving |
+| Data augmentation | Creates label-preserving variations of inputs |
+| Label smoothing | Replaces hard 0/1 targets with slightly softened ones |
+| Stochastic depth | Randomly skips whole residual blocks during training |
+| Frequency-aware L2, for embeddings | Regularises rows according to how often their IDs appear |
+| ID dropout, for embeddings | Randomly replaces an ID with an unknown token so the model learns to cope without it |
+
+**Recommendation-specific: one-epoch overfitting.** Large CTR models with ID embeddings often show a striking pattern: validation loss improves during the first pass over the data and degrades sharply at the start of the second epoch. The mechanism is that ID embeddings memorise individual examples' user-item co-occurrences after a single exposure; the dense layers then fit those memorised embeddings. On the second pass, the model is essentially seeing answers it already memorised, so it overfits immediately. The chain of cause and effect looks like this:
+
+```mermaid
+flowchart LR
+    A[First epoch] --> B[ID embeddings absorb user-item pairs]
+    B --> C[Second epoch repeats the same pairs]
+    C --> D[Dense layers fit memorised embeddings]
+    D --> E[Validation loss jumps]
+```
+
+Industry practice is to train one pass over streaming data, which is also natural for continual training, where new data arrives every day and the model is updated incrementally.
+
+### 6. Attention from first principles
+
+**The idea in one sentence.** Attention is content-based addressing: a query retrieves a weighted average of values, weighted by how similar the query is to each value's key.
+
+**Building intuition.** Think of a library where every book has a label on its spine (the key) and contents inside (the value). You walk in with a question (the query). Instead of fetching exactly one book, you read a little from every book, spending more time on books whose labels match your question. What you come away with is a blend of contents, weighted by match. That is attention.
+
+A tiny worked example with key dimension $d_k = 2$:
+
+- Query $q = (1, 0)$.
+- Keys $k_1 = (1, 0)$, $k_2 = (0, 1)$, $k_3 = (1, 1)$.
+- Values (scalars for simplicity) $v_1 = 10$, $v_2 = 0$, $v_3 = 30$.
+
+Step 1, similarity: the dot products $q^\top k_j$ are $1, 0, 1$. Step 2, scale by $1/\sqrt{d_k} = 1/\sqrt{2}$: $0.707, 0, 0.707$. Step 3, softmax: $e^{0.707} \approx 2.03$ and $e^0 = 1$, so the sum is $5.06$ and the weights are $0.40, 0.20, 0.40$. Step 4, weighted average of values: $0.40 \times 10 + 0.20 \times 0 + 0.40 \times 30 = 16$. The query mostly retrieved from the two keys that matched it.
+
+**The formula.** Doing this for many queries at once, in matrix form:
 
 $$
 \mathrm{Attn}(Q,K,V) = \mathrm{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\right)V.
 $$
 
-**Why $\sqrt{d_k}$.** If the components of $q$ and $k$ are independent with mean 0 and variance 1, then $q^\top k = \sum_{i=1}^{d_k} q_i k_i$ has variance $d_k$. Without scaling, logits have standard deviation $\sqrt{d_k}$ (about 11 for $d_k = 128$), the softmax saturates, and gradients through it vanish (they are proportional to $p_j(1-p_j)$ terms). Dividing by $\sqrt{d_k}$ restores unit variance at initialisation.
+Here $Q$ is the matrix of queries (one row per query), $K$ the matrix of keys, $V$ the matrix of values, $d_k$ the dimension of each query and key vector, and the softmax is applied to each row so that every query's weights sum to 1.
 
-**Complexity.** For sequence length $n$ and model width $d$: computing $QK^\top$ is $O(n^2 d)$ time and $O(n^2)$ memory per head for the score matrix; projections are $O(nd^2)$. For $n \ll d$ the projections dominate; for long sequences the quadratic term dominates. FlashAttention computes exact attention with tiling and online softmax so the $n\times n$ matrix is never materialised: memory becomes $O(n)$, FLOPs are unchanged, and wall-clock improves because the kernel is memory-bandwidth bound. Linear and sparse attention variants reduce FLOPs at some cost in quality.
+**Why divide by $\sqrt{d_k}$.** If the components of $q$ and $k$ are independent with mean 0 and variance 1, then
 
-**Multi-head attention** splits $d$ into $h$ heads of size $d/h$, letting different heads attend to different relations at the same total cost. **Positional information** must be injected (sinusoidal, learned, relative, rotary), because attention is permutation-equivariant. In user modelling, the "position" is often time: relative time buckets or time-gap embeddings matter more than ordinal position.
+$$
+q^\top k = \sum_{i=1}^{d_k} q_i k_i
+$$
 
-**Attention in recommenders.** Target attention (as in DIN) uses the candidate item as the query over the user's behaviour sequence: cost $O(n)$ per candidate, scaling with candidates times sequence length. Self-attention over the sequence (as in SASRec, BERT4Rec, or long-sequence transformers) is computed once per user and cached across candidates. This distinction drives serving cost; see [User modeling and embeddings](./13_user_modeling_and_embeddings.md).
+is a sum of $d_k$ terms, each with variance 1, so it has variance $d_k$. Without scaling, logits have standard deviation $\sqrt{d_k}$, about 11 for $d_k = 128$. Logits that large make the softmax saturate: one weight is almost 1 and the rest almost 0. Gradients through a saturated softmax vanish, because they are proportional to $p_j(1-p_j)$ terms, where $p_j$ is a softmax probability.
 
-### Embedding tables and sparse gradients
+To see the size of the effect, take a two-way softmax. With logits $(1, 0)$, the top probability is $0.731$ and $p(1-p) \approx 0.197$. With logits $(11, 0)$, the top probability is $0.99998$ and $p(1-p) \approx 1.7 \times 10^{-5}$, more than ten thousand times smaller. Dividing by $\sqrt{d_k}$ restores unit variance at initialisation and keeps the softmax in its responsive range.
 
-An embedding lookup is a one-hot vector times a matrix; its gradient touches only the looked-up rows. Frameworks represent it as a sparse gradient (indices plus values) so the optimiser updates only those rows. Consequences:
+### 7. Attention in practice: cost, heads, positions and recommenders
+
+**The idea in one sentence.** Attention's cost grows with the square of sequence length, and the way you arrange queries and keys (heads, positions, which side is the query) decides both what the model can express and what it costs to serve.
+
+**Complexity.** For sequence length $n$ and model width $d$:
+
+- Computing $QK^\top$ costs $O(n^2 d)$ time and $O(n^2)$ memory per head for the score matrix.
+- The projections that produce $Q$, $K$ and $V$ (and the output projection) cost $O(nd^2)$.
+
+For $n \ll d$ the projections dominate; for long sequences the quadratic term dominates. Some numbers with $d = 1024$:
+
+| Sequence length $n$ | Score cost $n^2 d$ | Projection cost $n d^2$ | Dominant term |
+| --- | --- | --- | --- |
+| 512 | about $2.7 \times 10^{8}$ | about $5.4 \times 10^{8}$ | Projections |
+| 8192 | about $6.9 \times 10^{10}$ | about $8.6 \times 10^{9}$ | Attention scores |
+
+At $n = 8192$ the score matrix alone has about 67 million entries per head; in 16-bit floats that is about 134 MB per head per sequence.
+
+**FlashAttention** computes exact attention with tiling (processing blocks of queries and keys that fit in fast on-chip memory) and an online softmax (updating the running maximum and normaliser as each block arrives), so the $n\times n$ matrix is never materialised. Memory becomes $O(n)$, FLOPs are unchanged, and wall-clock time improves because the kernel is memory-bandwidth bound: the bottleneck was moving the big matrix in and out of GPU memory, not the arithmetic. **Linear and sparse attention** variants reduce FLOPs instead, at some cost in quality.
+
+**Multi-head attention** splits $d$ into $h$ heads of size $d/h$, letting different heads attend to different relations (one might track recency, another category match) at the same total cost.
+
+**Positional information** must be injected, because attention is permutation-equivariant: shuffle the input tokens and the outputs shuffle the same way, so the model has no built-in sense of order. Common choices are sinusoidal, learned, relative and rotary encodings. In user modelling, the "position" is often time: relative time buckets or time-gap embeddings matter more than ordinal position, because "clicked 5 minutes ago" and "clicked 5 weeks ago" can both be position 2 in a sequence.
+
+**Attention in recommenders.** There are two main patterns, and they cost very different amounts at serving time.
+
+```mermaid
+flowchart TD
+    subgraph TargetAttention
+        C1[Each candidate item as query] --> S1[Attend over user behaviour sequence]
+        S1 --> R1[Repeat for every candidate]
+    end
+    subgraph SelfAttention
+        S2[User behaviour sequence] --> E2[Encode once per user]
+        E2 --> K2[Cache user representation]
+        K2 --> R2[Reuse across all candidates]
+    end
+```
+
+- **Target attention**, as in DIN, uses the candidate item as the query over the user's behaviour sequence. The cost is $O(n)$ per candidate, so it scales with candidates times sequence length.
+- **Self-attention over the sequence**, as in SASRec, BERT4Rec, or long-sequence transformers, is computed once per user and cached across candidates.
+
+A worked comparison: a user history of $n = 200$ events and 500 candidates. Target attention needs $500 \times 200 = 100{,}000$ query-key scores per request. Self-attention needs $200^2 = 40{,}000$ once, then reuses the result for all 500 candidates. Target attention is more expressive per candidate, but its cost grows with every extra candidate you score. This distinction drives serving cost; see [User modeling and embeddings](./13_user_modeling_and_embeddings.md).
+
+### 8. Embedding tables and sparse gradients
+
+**The idea in one sentence.** An embedding lookup only reads a few rows of a huge table, so its gradient only touches those rows, and treating that gradient as sparse is what makes billion-row tables trainable.
+
+**Building intuition.** An embedding lookup is a one-hot vector times a matrix. If the vocabulary has a million IDs, the one-hot vector for ID 17 is a million zeros with a single 1 in position 17. Multiplying it by the table just picks out row 17. By the same logic, its gradient touches only the looked-up rows; the other 999,999 rows receive exactly zero gradient.
+
+Frameworks therefore represent the gradient as a sparse gradient (a list of row indices plus their gradient values) so the optimiser updates only those rows. A worked example: a table of $10^6$ rows by 64 dimensions holds 64 million floats, about 256 MB in fp32. A batch that touches 50,000 unique IDs produces a gradient of $50{,}000 \times 64 = 3.2$ million floats, about 12.8 MB. A dense gradient would be 20 times larger and almost entirely zeros.
+
+**Consequences.**
 
 - **Memory and communication** scale with the number of unique IDs in a batch, not with the table size.
-- **Pooling**: multi-valued features (a user's last 50 categories) use `EmbeddingBag` with sum or mean pooling; the gradient is distributed to all contributing rows.
-- **Hashing trick**: map unbounded IDs into $m$ buckets; collisions merge unrelated IDs. Collision rate for $N$ IDs into $m$ buckets is roughly $1 - e^{-N/m}$ for a given ID. Mitigations: multiple hash functions with summed embeddings, compositional (quotient-remainder) embeddings, frequency-based admission.
-- **Mixed dimensions**: frequent IDs get larger dimensions; rare IDs small, projected up.
-- **Optimiser**: row-wise Adagrad as in [Linear algebra, optimization and information theory](./02_linear_algebra_optimization_and_information_theory.md).
+- **Pooling.** Multi-valued features (for example, a user's last 50 categories) use `EmbeddingBag` with sum or mean pooling, which looks up all the rows and combines them into one vector. The gradient is distributed to all contributing rows.
+- **Hashing trick.** Map unbounded IDs into $m$ buckets with a hash function, so new IDs never need a new row. The cost is that collisions merge unrelated IDs into one shared row. The collision rate for $N$ IDs hashed into $m$ buckets is roughly $1 - e^{-N/m}$ for a given ID. With $N = 10$ million IDs and $m = 10$ million buckets, that is $1 - e^{-1} \approx 63\%$ of IDs sharing a row with someone; with $m = 100$ million buckets it falls to $1 - e^{-0.1} \approx 9.5\%$. Mitigations: multiple hash functions with summed embeddings (two IDs rarely collide under every hash), compositional (quotient-remainder) embeddings (build each ID's vector from two smaller tables indexed by the quotient and the remainder of the ID), and frequency-based admission (only give an ID its own row once it has been seen enough times).
+- **Mixed dimensions.** Frequent IDs get larger dimensions; rare IDs get small ones, projected up to the common size. Rare IDs do not have enough data to fill a large vector anyway.
+- **Optimiser.** Row-wise Adagrad, as in [Linear algebra, optimization and information theory](./02_linear_algebra_optimization_and_information_theory.md), keeps one adaptive learning-rate statistic per row rather than per element, which cuts optimiser memory sharply.
+
+The diagram traces one training step for a sparse embedding table.
+
+```mermaid
+flowchart LR
+    A[Batch of IDs] --> B[Look up rows]
+    B --> C[Pool per bag: sum or mean]
+    C --> D[Rest of the model and loss]
+    D --> E[Sparse gradient: row indices plus values]
+    E --> F[Sparse optimiser updates touched rows only]
+```
+
+**A minimal PyTorch example.** In the code below, `offsets` marks where each bag starts in the flat `ids` list: bag 0 is `ids[0:2]` and bag 1 is the rest. Row 17 appears in both bags, so its gradient is the sum of contributions from both.
 
 ```python
 import torch
@@ -119,23 +359,94 @@ opt = torch.optim.SparseAdam(table.parameters(), lr=1e-3)  # or a row-wise Adagr
 opt.step()
 ```
 
-### Mixture of experts
+### 9. Mixture of experts
 
-A sparse MoE layer has $E$ expert networks and a gating network $g(x) = \mathrm{softmax}(W_g x)$. Each token or example is routed to its top-$k$ experts; the output is the gate-weighted sum. Parameters grow with $E$, compute with $k$. Required machinery:
+**The idea in one sentence.** A sparse mixture-of-experts (MoE) layer holds many expert sub-networks but sends each input to only a few of them, so parameter count grows without a matching growth in compute.
 
-- **Load balancing**: without it, the router collapses onto a few experts (rich get richer). An auxiliary loss such as $E\sum_i f_i P_i$, where $f_i$ is the fraction of tokens routed to expert $i$ and $P_i$ the mean gate probability, encourages uniform use.
-- **Capacity factor**: each expert processes at most $C = \text{factor}\times\text{tokens}/E$ tokens per batch; overflow tokens are dropped or passed through the residual.
-- **Router stability**: router z-loss penalises large router logits; routing in fp32.
+**Building intuition.** Think of a hospital with eight specialists. A triage nurse (the router, or gating network) looks at each patient and sends them to the two most relevant specialists. The hospital's total expertise is eight specialists' worth, but each patient only costs two consultations. If the nurse sends everyone to the same cardiologist, though, that doctor is overwhelmed and the others learn nothing, which is exactly the failure MoE training has to prevent.
 
-In recommendation, *dense* gated mixtures are common for multi-task learning: MMoE gives each task its own softmax gate over shared experts; PLE adds task-specific experts to reduce negative transfer. These are soft mixtures (all experts computed), so they are about task sharing, not compute efficiency. Details in [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md).
+**The mechanics.** A sparse MoE layer has $E$ expert networks and a gating network
 
-### Overparameterisation, double descent and generalisation
+$$
+g(x) = \mathrm{softmax}(W_g x)
+$$
 
-Classical bias-variance theory predicts test error rises once model capacity exceeds what the data supports. Deep networks often show **double descent**: test error falls, rises near the interpolation threshold (where the model can just fit the training set), then falls again as capacity grows further. Explanations involve implicit regularisation of gradient descent (it finds minimum-norm-like solutions among many interpolators) and averaging across many features. Double descent also appears in epochs and in data size at fixed model size.
+Here $x$ is the input (one token or example), $W_g$ is the router's weight matrix, and $g(x)$ is a vector of $E$ gate probabilities, one per expert. Each token or example is routed to its top-$k$ experts, and the output is the gate-weighted sum of those experts' outputs. Parameters grow with $E$; compute grows with $k$. With $E = 8$ and $k = 2$, the layer has roughly eight times the parameters of a single expert but costs roughly two experts' worth of compute per token.
 
-Practical reading: bigger models with appropriate regularisation and enough data rarely hurt; the dangerous zone is near the threshold. For recommendation, the binding constraint is usually not parameter count but data properties: non-stationarity, feedback loops, and the memorisation capacity of ID embeddings. Generalisation must be measured on **future** data (temporal split), by cohort (new users, new items) and by traffic slice, because a random split leaks future co-occurrences into training.
+```mermaid
+flowchart LR
+    A[Token] --> R[Router: softmax over experts]
+    R -->|top 1| E1[Expert 3]
+    R -->|top 2| E2[Expert 7]
+    R -.->|not chosen| E3[Other experts idle]
+    E1 --> S[Gate-weighted sum]
+    E2 --> S
+    S --> O[Layer output]
+```
 
-### Mixed precision numerics
+**Required machinery.**
+
+- **Load balancing.** Without it, the router collapses onto a few experts: the rich get richer, because experts that receive more tokens improve faster and attract still more tokens. An auxiliary loss such as
+
+  $$
+  \mathcal{L}_{\text{balance}} = E\sum_{i=1}^{E} f_i P_i
+  $$
+
+  encourages uniform use. Here $f_i$ is the fraction of tokens routed to expert $i$ and $P_i$ is the mean gate probability for expert $i$ over the batch. With perfectly uniform routing, $f_i = P_i = 1/E$, and the loss is $E \times E \times (1/E^2) = 1$. If every token goes to expert 1 with gate probability near 1, the loss is about $E \times 1 \times 1 = E$, which is 8 for eight experts. Minimising the loss pushes towards balance.
+- **Capacity factor.** Each expert processes at most $C = \text{factor}\times\text{tokens}/E$ tokens per batch, so the work per device is bounded. With 4,096 tokens, 8 experts and a factor of 1.25, each expert takes at most $1.25 \times 4096 / 8 = 640$ tokens. Overflow tokens are dropped or passed through the residual connection unchanged.
+- **Router stability.** The router z-loss penalises large router logits, which otherwise grow and make routing brittle; routing computations are kept in fp32 for the same reason.
+
+**Dense mixtures in recommendation.** In recommendation, *dense* gated mixtures are common for multi-task learning, where one model predicts several targets such as click and conversion:
+
+- **MMoE** gives each task its own softmax gate over shared experts, so each task can weight the experts differently.
+- **PLE** adds task-specific experts alongside the shared ones to reduce negative transfer (one task's training hurting another's).
+
+These are soft mixtures: all experts are computed for every example. So they are about task sharing, not compute efficiency.
+
+| Kind | Experts computed per input | Main goal | Example |
+| --- | --- | --- | --- |
+| Sparse MoE | Top $k$ of $E$ | More parameters at fixed compute | LLM MoE layers |
+| Dense gated mixture | All $E$ | Sharing between tasks | MMoE, PLE |
+
+Details in [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md).
+
+### 10. Overparameterisation, double descent and generalisation
+
+**The idea in one sentence.** Making a model bigger than the data "should" allow often *improves* test error, except in a danger zone where the model has just barely enough capacity to fit the training set.
+
+**Building intuition.** Classical bias-variance theory predicts test error rises once model capacity exceeds what the data supports: a model with too many knobs starts fitting noise. Picture fitting a curve through 100 noisy points. With 10 parameters, the curve is smooth and misses some detail. With about 100 parameters, there is essentially *one* way to pass exactly through every point, and that unique solution is forced to wiggle wildly to hit each noisy point, so test error peaks. With 1,000 parameters there are infinitely many curves that pass through every point, and gradient descent tends to pick a smooth, small-norm one among them, so test error falls again.
+
+This is **double descent**: test error falls, rises near the interpolation threshold (where the model can just fit the training set), then falls again as capacity grows further.
+
+```mermaid
+flowchart LR
+    A[Small model] -->|error falls| B[Classical sweet spot]
+    B -->|error rises| C[Interpolation threshold: just fits training set]
+    C -->|error falls again| D[Heavily overparameterised]
+```
+
+**Why the second descent happens.** Explanations involve:
+
+- **Implicit regularisation of gradient descent.** Among the many solutions that fit the training data perfectly (interpolators), gradient descent finds minimum-norm-like ones, which tend to be smooth.
+- **Averaging across many features.** With many more features than data points, the noise is spread thinly across them instead of concentrated in a few.
+
+Double descent also appears in epochs (training longer at a fixed model size) and in data size at fixed model size: adding data can temporarily hurt if it moves a model towards its interpolation threshold.
+
+**Practical reading.** Bigger models with appropriate regularisation and enough data rarely hurt; the dangerous zone is near the threshold.
+
+**What this means for recommendation.** The binding constraint is usually not parameter count but data properties:
+
+- **Non-stationarity.** User tastes and item catalogues shift, so yesterday's patterns decay.
+- **Feedback loops.** The model's own recommendations shape the data it will be trained on next.
+- **The memorisation capacity of ID embeddings.** As Section 5 showed, embeddings can memorise individual interactions after one exposure.
+
+**A common confusion: how to measure generalisation.** A random train/validation split looks fine but misleads. Generalisation must be measured on **future** data (a temporal split), by cohort (new users, new items) and by traffic slice, because a random split leaks future co-occurrences into training. For example, if a user clicked an item on Tuesday and that click lands in training while a Monday click by the same user lands in validation, the model has effectively seen the future.
+
+### 11. Mixed precision numerics
+
+**The idea in one sentence.** Low-precision number formats make training faster and cheaper, but each one trades off *range* (how big or small a number can be) against *precision* (how finely numbers are spaced), and the standard recipe keeps the fragile parts in fp32.
+
+**Building intuition.** A floating-point number is like scientific notation: a few significant digits (the mantissa) times a power of two (set by the exponent). Exponent bits decide the range; mantissa bits decide the precision. A ruler analogy helps: more exponent bits make the ruler longer; more mantissa bits put the tick marks closer together. fp16 has fine ticks but a short ruler; bf16 has a long ruler with coarse ticks.
 
 | Format | Exponent bits | Mantissa bits | Max value | Notes |
 |---|---|---|---|---|
@@ -145,62 +456,194 @@ Practical reading: bigger models with appropriate regularisation and enough data
 | fp8 E4M3 | 4 | 3 | 448 | Forward activations and weights |
 | fp8 E5M2 | 5 | 2 | 57344 | Gradients |
 
-Standard recipe: keep fp32 master weights and optimiser state; compute matmuls in bf16 or fp16 with fp32 accumulation; keep reductions, softmax, normalisation statistics and losses in fp32. In fp16, small gradients underflow (smallest normal about $6.1\times10^{-5}$, subnormals down to about $6\times10^{-8}$), so **loss scaling** multiplies the loss by $S$ (dynamically adjusted, skipping steps on overflow) and divides gradients by $S$ before the update. bf16's wide range removes the need for loss scaling, but its 8-bit significand (7 stored bits plus the implicit leading bit) means that adding a small update to a large weight can round to no change: $1 + 2^{-9}$ is not representable. That is why master weights stay in fp32, and why low-precision embedding storage uses stochastic rounding.
+The two fp8 formats split the same 8 bits differently: E4M3 favours precision for forward values, E5M2 favours range for gradients, whose magnitudes vary more.
 
-### Debugging training
+**The standard recipe.**
 
-A practical order of operations:
+- Keep fp32 master weights and optimiser state.
+- Compute matmuls in bf16 or fp16, with fp32 accumulation (the running sums inside the matmul are kept in fp32).
+- Keep reductions, softmax, normalisation statistics and losses in fp32, because these involve sums or exponentials that lose accuracy or overflow quickly.
 
-1. **Overfit a tiny batch.** If the model cannot drive loss near zero on 32 examples, the bug is in the model, loss or data wiring.
-2. **Check the initial loss.** For balanced $K$-way classification it should be about $\log K$; for CTR with base-rate bias init, about the base-rate entropy. A wrong initial loss reveals scaling or label bugs.
-3. **Verify the data.** Label rate per batch, feature distributions vs serving, leakage (features computed after the label), duplicates across train and validation.
-4. **Instrument.** Per-layer activation and gradient norms, update-to-weight ratios, fraction of dead ReLUs (units with zero activation over a batch), saturation of sigmoid gates, attention entropy, expert utilisation, embedding norm percentiles.
-5. **Loss spikes.** Check data first (replay the batch), then optimiser state (Adam epsilon, stale second moments), then learning-rate/sharpness, then numerics. Mitigate with clipping, z-loss, warmup, lower peak LR.
-6. **NaNs.** Find the first op producing inf or NaN (anomaly detection mode, forward hooks); usual suspects are `log(0)`, division by a zero norm, `exp` overflow in fp16, `sqrt` of a negative due to rounding (variance computed as $\mathbb{E}[x^2] - \mathbb{E}[x]^2$), and corrupt input features.
-7. **Dead units.** ReLU units whose pre-activations are always negative stop learning; caused by large LR or negative bias drift. Use leaky variants, GELU/SiLU, or better initialisation; monitor dead fraction.
+The diagram shows how one training step moves between precisions.
 
-### Scaling laws basics
+```mermaid
+flowchart LR
+    A[fp32 master weights] -->|cast down| B[bf16 or fp16 copy]
+    B --> C[Forward and backward matmuls, fp32 accumulation]
+    C --> D[Gradients]
+    D -->|fp16 only: divide by loss scale S| E[fp32 optimiser update]
+    E --> A
+```
 
-For language models, loss follows approximate power laws in parameters $N$, data $D$ and compute $C$. A common parametric form (Hoffmann et al., 2022) is
+**fp16 problem: underflow, and the loss-scaling fix.** In fp16, small gradients underflow to zero. The smallest normal number is about $6.1\times10^{-5}$, and subnormals (numbers below the normal range, stored with reduced precision) go down to about $6\times10^{-8}$. A gradient of $10^{-8}$ simply becomes 0. **Loss scaling** multiplies the loss by a factor $S$ before backpropagation, so every gradient is also multiplied by $S$, then divides gradients by $S$ (in fp32) before the update. With $S = 2^{16} = 65536$, that $10^{-8}$ gradient becomes about $6.6 \times 10^{-4}$, comfortably representable. $S$ is dynamically adjusted: if any gradient overflows to infinity, the step is skipped and $S$ is reduced; after a run of clean steps, $S$ is increased again.
+
+**bf16 problem: swallowed updates.** bf16's wide range removes the need for loss scaling, but its 8-bit significand (7 stored bits plus the implicit leading bit) means that adding a small update to a large weight can round to no change. Near 1.0, bf16 numbers are spaced $2^{-7} \approx 0.0078$ apart, so anything smaller than half that gap (about $0.0039$) is rounded away: $1 + 2^{-9}$ is not representable, and a weight of 1.0 receiving an update of 0.001 stays exactly 1.0. Repeated over thousands of steps, the model silently stops learning. That is why master weights stay in fp32, and why low-precision embedding storage uses stochastic rounding (rounding up or down at random, with probabilities proportional to closeness, so small updates survive on average).
+
+| Format | Main risk | Standard fix |
+| --- | --- | --- |
+| fp16 | Small gradients underflow to zero | Dynamic loss scaling |
+| bf16 | Small updates to large weights vanish | fp32 master weights, stochastic rounding for stored embeddings |
+
+### 12. Debugging training
+
+**The idea in one sentence.** Debug training from the cheapest, most decisive checks to the most expensive, and suspect the data before the model, the model before the optimiser, and the optimiser before the numerics.
+
+**Building intuition.** A failed training run is like a car that will not start. You check that there is fuel and the battery is charged before you take the engine apart. In training, "fuel and battery" means: can the model learn anything at all, is the starting loss what it should be, and is the data what you think it is.
+
+**A practical order of operations.**
+
+1. **Overfit a tiny batch.** If the model cannot drive loss near zero on 32 examples, the bug is in the model, loss or data wiring. A healthy model with millions of parameters can memorise 32 examples easily; failure here means something is disconnected.
+2. **Check the initial loss.** For balanced $K$-way classification it should be about $\log K$, because an untrained model should spread probability evenly: about $2.30$ for $K = 10$ and $6.91$ for $K = 1000$. For CTR with base-rate bias init (Section 1), it should be about the base-rate entropy, about $0.098$ for a 2% click rate. A wrong initial loss reveals scaling or label bugs.
+3. **Verify the data.** Check the label rate per batch, feature distributions versus serving, leakage (features computed after the label, such as a "number of purchases" field that includes the purchase being predicted), and duplicates across train and validation.
+4. **Instrument.** Track per-layer activation and gradient norms, update-to-weight ratios (how big each step is relative to the weights it changes), the fraction of dead ReLUs (units with zero activation over a batch), saturation of sigmoid gates, attention entropy, expert utilisation, and embedding norm percentiles.
+5. **Loss spikes.** Check data first (replay the batch), then optimiser state (Adam epsilon, stale second moments), then learning rate versus sharpness (how curved the loss surface is), then numerics. Mitigate with gradient clipping, z-loss, warmup, and a lower peak learning rate.
+6. **NaNs.** Find the first operation producing inf or NaN (using anomaly detection mode or forward hooks). The usual suspects are `log(0)`, division by a zero norm, `exp` overflow in fp16, `sqrt` of a negative due to rounding (for example, variance computed as $\mathbb{E}[x^2] - \mathbb{E}[x]^2$, which can come out slightly negative when the two terms are nearly equal), and corrupt input features.
+7. **Dead units.** ReLU units whose pre-activations are always negative output zero and receive zero gradient, so they stop learning permanently. They are caused by a large learning rate or negative bias drift. Use leaky variants, GELU/SiLU (smooth activations with non-zero gradient for negative inputs), or better initialisation, and monitor the dead fraction.
+
+**Triage for a loss spike or NaN.** The decision tree below turns step 5 into a sequence of yes/no checks. Replaying the offending batch on an older checkpoint is the key first move: if an older, healthy model also gets a high loss on that batch, the batch itself is the problem.
+
+```mermaid
+flowchart TD
+    A[Loss spike or NaN] --> B[Replay batch on older checkpoint]
+    B -->|high loss| C[Data issue - inspect partition and features]
+    B -->|normal loss| D[Are update norms large on a few tensors]
+    D -->|yes| E[Optimizer state - epsilon and stale moments]
+    D -->|no| F[Are activations or logits growing]
+    F -->|yes| G[Numerics - precision, z-loss, normalization]
+    F -->|no| H[Sharpness vs learning rate - lower peak LR or decay]
+```
+
+**Why the order matters.** Data problems are the most common cause and the cheapest to confirm, while numerical problems are the rarest and the most expensive to chase. Working in this order avoids days spent tuning precision settings when the real issue is a corrupt data partition.
+
+### 13. Scaling laws basics
+
+**The idea in one sentence.** For language models, loss falls as a smooth, predictable power law as you add parameters, data and compute, which lets you plan large runs from small ones.
+
+**Building intuition.** A power law means every doubling of a resource buys roughly the same *fractional* improvement, and the gains slow down but never quite stop. If you plot loss against compute on log-log axes, small runs fall along a straight line. Extend that line and you can predict what a run 100 times larger will achieve before paying for it.
+
+**The formula.** For language models, loss follows approximate power laws in parameters $N$, data $D$ and compute $C$. A common parametric form (Hoffmann et al., 2022) is
 
 $$
 L(N,D) = E + \frac{A}{N^{\alpha}} + \frac{B}{D^{\beta}},
 $$
 
-with compute-optimal training using roughly 20 tokens per parameter in their fits; training compute is about $6ND$ FLOPs for dense transformers. Uses: predicting returns before training, allocating compute between model and data, and spotting broken runs (a run below the trend line is suspect).
+Here $L$ is the loss, $N$ is the number of parameters, $D$ is the number of training tokens, $E$ is the irreducible loss (the noise floor no model can beat), $A$ and $B$ are fitted constants, and $\alpha$ and $\beta$ are fitted exponents that say how quickly loss falls with model size and data size. The two fractions are the penalties for a finite model and finite data.
 
-For recommendation, the story is more nuanced: early studies found that scaling embedding tables saturates quickly and that classic DLRM-style models did not scale well in dense compute, while recent industrial work (for example Zhang et al., 2024, *Wukong*, and Zhai et al., 2024, on generative sequential transducers) reports power-law improvements when capacity is placed in dense interaction or sequence modules and trained on very large data. Treat recsys scaling laws as an empirical question per system: fit your own curves on small runs before committing hardware.
+**Two rules of thumb.**
 
-### Distillation basics
+- Compute-optimal training uses roughly 20 tokens per parameter in their fits.
+- Training compute is about $6ND$ FLOPs for dense transformers (roughly 2 FLOPs per parameter per token for the forward pass and 4 for the backward pass).
 
-A student is trained to match a teacher's outputs (soft labels), often combined with ground-truth labels:
+A worked example: a 70-billion-parameter model trained compute-optimally sees about $20 \times 70 \times 10^9 = 1.4$ trillion tokens, and costs about $6 \times 7\times10^{10} \times 1.4\times10^{12} \approx 5.9 \times 10^{23}$ FLOPs.
+
+**Uses.**
+
+- Predicting returns before training.
+- Allocating compute between model size and data.
+- Spotting broken runs: a run below the trend line is suspect, because it is doing worse than the curve says it should.
+
+The diagram shows how scaling laws are typically used to plan a large run.
+
+```mermaid
+flowchart LR
+    A[Train several small runs] --> B[Fit power-law curve]
+    B --> C[Extrapolate to target compute]
+    C --> D[Choose model size and token count]
+    D --> E[Launch large run]
+    E -->|compare to curve| F[Flag runs below trend]
+```
+
+**For recommendation, the story is more nuanced.** Early studies found that scaling embedding tables saturates quickly and that classic DLRM-style models did not scale well in dense compute. More recent industrial work, for example Zhang et al., 2024, *Wukong*, and Zhai et al., 2024, on generative sequential transducers, reports power-law improvements when capacity is placed in dense interaction or sequence modules and trained on very large data. In other words, *where* you add capacity matters as much as how much you add.
+
+**Practical advice.** Treat recsys scaling laws as an empirical question per system: fit your own curves on small runs before committing hardware.
+
+### 14. Distillation basics
+
+**The idea in one sentence.** A small student model learns to imitate a large teacher's full output distribution, which carries more information than the hard labels alone.
+
+**Building intuition.** A hard label says "this image is a cat". A teacher's soft output might say "90% cat, 9% fox, 1% car". The student learns not just the answer but which wrong answers are *nearly* right, which tells it how the classes relate. This extra information is called **dark knowledge**.
+
+Temperature makes the dark knowledge visible. Suppose the teacher's logits for (cat, fox, car) are $(4, 2, 0)$.
+
+- At temperature $\tau = 1$: probabilities are about $(0.867, 0.117, 0.016)$. The "car" signal is almost invisible.
+- At temperature $\tau = 2$: logits become $(2, 1, 0)$ and probabilities are about $(0.665, 0.245, 0.090)$. The relative similarities are now much easier for the student to learn from.
+
+**The formula.** The student is trained to match the teacher's outputs (soft labels), often combined with ground-truth labels:
 
 $$
 \mathcal{L} = (1-\lambda)\,\mathrm{CE}(y, p_S) + \lambda\,\tau^2\,\mathrm{KL}\left(p_T^{(\tau)}\Vert p_S^{(\tau)}\right).
 $$
 
-Soft labels carry information about similarity between classes (dark knowledge) and reduce label noise. In ranking, the teacher may be a large ranker or a cross-encoder and the student a serving-size model or a bi-encoder; listwise or margin-based distillation objectives often work better than pointwise. Distillation is also how many teams use privileged features (available at training but not serving, such as post-click dwell) to improve a serving model. Detailed coverage in [Cross-encoders, late interaction and distillation](./08_cross_encoders_late_interaction_and_distillation.md).
+Here $y$ is the ground-truth label, $p_S$ is the student's predicted distribution, $\mathrm{CE}$ is cross-entropy, $p_T^{(\tau)}$ and $p_S^{(\tau)}$ are the teacher's and student's distributions computed with temperature $\tau$, $\mathrm{KL}$ is the Kullback-Leibler divergence (how far the student's distribution is from the teacher's), and $\lambda$ between 0 and 1 balances the two terms. The $\tau^2$ factor compensates for the fact that softening by $\tau$ shrinks the soft-target gradients by about $1/\tau^2$, so the two terms stay on comparable scales as you change $\tau$.
 
-### Representation collapse
+**Why soft labels help.** Soft labels carry information about similarity between classes (dark knowledge) and reduce label noise, because the teacher's averaged judgement is smoother than any single noisy label.
 
-Collapse is a family of failures where learned embeddings use far fewer degrees of freedom than available:
+The diagram shows the usual training setup.
 
-- **Complete collapse**: all embeddings converge to the same vector; seen in self-supervised methods without negatives or stop-gradient mechanisms.
-- **Dimensional collapse**: embeddings span a low-dimensional subspace; the singular value spectrum decays sharply. Common in contrastive learning with weak augmentation or strong projection heads, and reported in large recommendation models where interaction with low-information fields drags embeddings into a low-rank subspace (Guo et al., 2023, on embedding collapse when scaling recommendation models).
-- **Popularity collapse** in two-towers: item embeddings cluster by popularity rather than content.
+```mermaid
+flowchart LR
+    X[Training example] --> T[Large teacher, frozen]
+    X --> S[Small student]
+    T --> TS[Soft labels at temperature tau]
+    S --> SS[Student predictions]
+    TS --> KL[KL term]
+    SS --> KL
+    Y[Ground-truth label] --> CE[Cross-entropy term]
+    SS --> CE
+    KL --> L[Weighted total loss]
+    CE --> L
+```
 
-Diagnose with the singular value spectrum and effective rank of a sample of embeddings; mitigate with negatives and uniformity terms, decorrelation losses (as in Barlow Twins or VICReg), multi-embedding designs, appropriate temperature, and avoiding over-strong regularisation.
+**Distillation in ranking.** The teacher may be a large ranker or a cross-encoder (which reads query and document together), and the student a serving-size model or a bi-encoder (which encodes them separately so item vectors can be precomputed). Listwise or margin-based distillation objectives often work better than pointwise: they teach the student the *order* and *gaps* between the teacher's scores rather than each score in isolation.
+
+**Privileged features.** Distillation is also how many teams use privileged features, which are available at training but not at serving, such as post-click dwell time. A teacher that sees those features produces better soft labels, and the student, which never sees them, learns to approximate their effect from serving-time features. Detailed coverage in [Cross-encoders, late interaction and distillation](./08_cross_encoders_late_interaction_and_distillation.md).
+
+### 15. Representation collapse
+
+**The idea in one sentence.** Collapse is a family of failures where learned embeddings use far fewer degrees of freedom than available, so a 128-dimensional embedding behaves as if it had only a handful of dimensions, or even one point.
+
+**Building intuition.** Imagine a 128-colour paint set where, after training, every painting uses only three shades. You paid for 128 dimensions of expressiveness and are getting three. The model's loss may still look acceptable, but it can no longer tell apart items that differ along the unused directions.
+
+**Three forms of collapse.**
+
+- **Complete collapse.** All embeddings converge to the same vector. This is seen in self-supervised methods without negatives or stop-gradient mechanisms: if the only goal is "make two views of the same thing similar", mapping everything to one point achieves it trivially.
+- **Dimensional collapse.** Embeddings span a low-dimensional subspace, and the singular value spectrum decays sharply. It is common in contrastive learning with weak augmentation or strong projection heads, and has been reported in large recommendation models, where interaction with low-information fields drags embeddings into a low-rank subspace (Guo et al., 2023, on embedding collapse when scaling recommendation models).
+- **Popularity collapse** in two-tower models: item embeddings cluster by popularity rather than content, so retrieval returns "popular things" instead of "relevant things".
+
+**Diagnosing collapse.** Take a sample of embeddings, compute the singular value spectrum, and summarise it with an effective rank. One common definition normalises the singular values to sum to 1 and takes the exponential of their entropy. A worked example with four dimensions:
+
+- Singular values $(1, 1, 1, 1)$: normalised $(0.25, 0.25, 0.25, 0.25)$, entropy $\ln 4$, effective rank 4. All dimensions are in use.
+- Singular values $(9, 1, 0, 0)$: normalised $(0.9, 0.1, 0, 0)$, entropy $-(0.9\ln 0.9 + 0.1\ln 0.1) \approx 0.325$, effective rank $e^{0.325} \approx 1.38$. The embeddings are close to a line.
+
+**Mitigations.**
+
+- Negatives and uniformity terms, which push embeddings apart to fill the space.
+- Decorrelation losses, as in Barlow Twins or VICReg, which penalise dimensions that carry redundant information.
+- Multi-embedding designs, which give each ID several smaller embeddings so one low-information interaction cannot flatten them all.
+- An appropriate temperature in contrastive losses.
+- Avoiding over-strong regularisation, which can shrink unused directions to zero.
+
+The diagram summarises the diagnose-and-fix loop.
 
 ```mermaid
 flowchart TD
-    A[Loss spike or NaN] --> B{Replay batch on older checkpoint}
-    B -- high loss --> C[Data issue - inspect partition and features]
-    B -- normal loss --> D{Update norms large on few tensors}
-    D -- yes --> E[Optimizer state - epsilon and stale moments]
-    D -- no --> F{Activations or logits growing}
-    F -- yes --> G[Numerics - precision, z-loss, normalization]
-    F -- no --> H[Sharpness vs learning rate - lower peak LR or decay]
+    A[Sample embeddings] --> B[Compute singular value spectrum]
+    B --> C[Effective rank much lower than dimension]
+    C -->|all vectors identical| D[Complete collapse: add negatives or stop-gradient]
+    C -->|low-rank subspace| E[Dimensional collapse: decorrelation, multi-embedding, temperature]
+    C -->|clusters by popularity| F[Popularity collapse: debias negatives, check norms]
 ```
+
+### Key takeaways
+
+- A deep network is a product of Jacobians. Initialisation (Xavier, He, base-rate bias, near-identity residual branches), normalisation and residual connections all exist to keep that product near the identity so signals neither explode nor vanish.
+- Residual connections turn the gradient product into a sum of paths that includes the identity; Pre-LN keeps that path clean and is the default, at the cost of a growing residual stream that needs a final LN.
+- BatchNorm normalises across the batch and suits large i.i.d. dense inputs; LayerNorm and RMSNorm normalise per example and suit transformers, sequences and autoregressive decoding.
+- Attention divides by $\sqrt{d_k}$ to avoid softmax saturation; its $O(n^2)$ score matrix dominates for long sequences, FlashAttention removes the memory cost but not the FLOPs, and in recommenders target attention scales with candidates while cached self-attention does not.
+- Embedding gradients are sparse, so cost scales with unique IDs per batch; hashing trades memory for collisions at a rate of about $1 - e^{-N/m}$, and ID-heavy CTR models overfit after one epoch.
+- Sparse MoE grows parameters with $E$ and compute with $k$, and needs load balancing, capacity limits and router stability; MMoE and PLE are dense mixtures for task sharing.
+- Mixed precision keeps fp32 master weights; fp16 needs loss scaling against underflow, bf16 needs fp32 masters against swallowed updates.
+- Debug data first: overfit a tiny batch, check the initial loss, replay spiking batches. Measure generalisation on future data and cohorts, fit your own scaling curves, use distillation to compress models and inject privileged features, and watch the effective rank of embeddings for collapse.
 
 ## Question bank
 

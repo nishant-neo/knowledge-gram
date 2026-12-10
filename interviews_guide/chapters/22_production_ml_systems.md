@@ -31,7 +31,15 @@ For interviewers, the highest signal comes from debugging scenarios. Give a symp
 
 ## Primer: what you must own
 
-### The lifecycle and where it breaks
+This primer covers what happens to a model after the notebook: how training data is assembled from logs, how features stay consistent between training and serving, how models are retrained, versioned, monitored, rolled out and rolled back, and how the whole system is kept affordable, compliant and debuggable. It starts with the end-to-end lifecycle loop, then walks around that loop one stage at a time, and ends with the organisational practices (cost governance, privacy, post-mortems) that keep it healthy. Each section opens with the idea in one sentence, builds intuition with a small example with real numbers, and only then introduces formulas or tables. If you remember one thing, remember that production ML is a closed loop, and most bugs live on the edges between its stages rather than inside the model.
+
+### 1. The lifecycle and where it breaks
+
+**The idea in one sentence.** A production ranking model lives inside a closed loop in which today's model produces the logs that train tomorrow's model, so any bug in the loop is fed back in and compounds.
+
+**Building intuition.** Picture a feed ranker. On Monday it decides which posts each user sees. Those impressions, and whether users clicked, are logged. On Tuesday those logs are joined with labels, turned into training examples, and used to train Tuesday's model, which is checked, registered, tested on a little traffic, and then served. Tuesday's choices produce Wednesday's training data, and so on.
+
+The diagram below shows that loop. The feature store feeds both training and serving, and monitoring watches both.
 
 ```mermaid
 flowchart LR
@@ -49,18 +57,42 @@ flowchart LR
   J --> C
 ```
 
-The loop is closed: the model generates the data that trains its successor. Every bug in this loop compounds. Most production incidents in ranking systems sit on four edges: features into example generation (leakage, point-in-time), features into serving (skew), registry into serving (version mismatch), and serving logs into labels (join delay, logging bugs).
+The loop is closed: the model generates the data that trains its successor. Every bug in this loop compounds. Suppose a logging bug drops 10% of clicks on mobile on Monday. Tuesday's model learns that mobile users click less and shows them weaker content. Weaker content earns fewer clicks, so Wednesday's data confirms the mistake. Without an outside check, the loop never corrects itself.
 
-### Feature stores and point-in-time correctness
+**Where incidents actually happen.** Most production incidents in ranking systems sit on four edges of this loop, not inside the model code:
 
-A feature store provides the same feature definitions for training (offline store, columnar, historical) and serving (online store, key-value, low latency). Its core correctness property is **point-in-time (PIT) correctness**: a training example at time $t$ must see feature values as they were at $t$ (or more precisely at the moment the serving system would have read them, which includes pipeline lag), never later.
+| Edge | What goes wrong | Covered in |
+| --- | --- | --- |
+| Features into example generation | Leakage, broken point-in-time joins | Sections 2 and 4 |
+| Features into serving | Training-serving skew | Section 3 |
+| Registry into serving | Version mismatch between models, towers or indexes | Sections 8 and 9 |
+| Serving logs into labels | Join delay, logging bugs | Sections 5 and 6 |
 
-Two ways to get it:
+**Why it matters in practice.** When something breaks, start by asking which edge it is on. The model is usually doing exactly what it was trained to do; the data it was given, or the context it is served in, is what changed.
 
-1. **Log-and-wait (served-feature logging).** At serving time, log the exact feature vector used. Training examples join labels onto logged features. Perfect consistency by construction; the cost is that new features can only be used after they have been logged for long enough to train (weeks of "feature backfill latency") and logging volume is large (a 2 KB feature vector at 1M QPS is 2 GB/s).
+### 2. Feature stores and point-in-time correctness
+
+**The idea in one sentence.** A feature store serves the same feature definitions to training and to serving, and its main job is to make sure each training example sees feature values exactly as they were when the prediction would have been made, never later.
+
+**Building intuition.** A feature store has two halves. The **offline store** is columnar and historical (think large tables partitioned by date) and feeds training. The **online store** is a low-latency key-value store and feeds serving. Both are fed from the same feature definitions, so "user clicks in the last hour" means the same thing in both places.
+
+Now imagine a training example: user 42 was shown an ad at 10:00 and clicked at 10:02. The feature "user clicks in the last hour" was 3 at 10:00. By 10:05, after the click was counted, it was 4. If training reads the 10:05 value, the feature already contains the label. The model learns "high click count means click", which is partly true and partly a leak of the answer.
+
+Its core correctness property is **point-in-time (PIT) correctness**: a training example at time $t$ must see feature values as they were at $t$ (or more precisely at the moment the serving system would have read them, which includes pipeline lag), never later.
+
+**Two ways to get it.**
+
+1. **Log-and-wait (served-feature logging).** At serving time, log the exact feature vector used. Training examples join labels onto logged features. Perfect consistency by construction; the cost is that new features can only be used after they have been logged for long enough to train (weeks of "feature backfill latency") and logging volume is large (a 2 KB feature vector at 1M QPS is 2 GB/s, which is about 173 TB per day before compression).
 2. **Backfill with as-of joins.** Recompute features historically from event logs, joining with an as-of semantics: for each example timestamp, take the latest feature value with timestamp at or before the example time minus the known pipeline lag. Fast iteration on new features; correctness depends on accurately modelling the lag and on the backfill logic matching the online logic exactly.
 
+| Approach | Consistency with serving | Time to use a new feature | Main cost |
+| --- | --- | --- | --- |
+| Log-and-wait | Perfect by construction | Weeks of logging first | Huge logging volume |
+| As-of backfill | Only as good as the lag model and code parity | Immediate | Risk of subtle mismatches |
+
 Mature systems do both: logged features for the production model, PIT backfill for experimentation, and a periodic parity check between them.
+
+**The as-of join in code.** The function below does an as-of join with an explicit lag. For each example, it looks back from `ts - lag` and takes the most recent feature row for the same key.
 
 ```python
 import pandas as pd
@@ -78,11 +110,32 @@ def point_in_time_join(examples: pd.DataFrame, features: pd.DataFrame,
                          by=key, direction="backward")
 ```
 
-The `lag` parameter is the thing nobody models. If the online counter updates every 15 minutes with a 5-minute pipeline delay, the online value at request time is between 5 and 20 minutes stale. Training with zero lag gives the model fresher information than it will ever have at serving, and it learns to rely on it.
+Here `direction="backward"` means "the latest feature row at or before the lookup time", which is exactly the as-of semantics.
 
-### Training-serving skew
+**The lag nobody models.** The `lag` parameter is the thing nobody models. If the online counter updates every 15 minutes with a 5-minute pipeline delay, the online value at request time is between 5 and 20 minutes stale: 5 minutes if the request lands just after a refresh is published, 20 minutes if it lands just before the next one. Training with zero lag gives the model fresher information than it will ever have at serving, and it learns to rely on it.
 
-Skew is any difference between the function computed offline and online. Causes, in rough order of frequency:
+The timeline below shows why the online value is always behind.
+
+```mermaid
+flowchart LR
+  A[Events happen] --> B[Counter window closes every 15 min]
+  B --> C[Pipeline delay 5 min]
+  C --> D[Online store updated]
+  D --> E[Request reads value 5 to 20 min old]
+  E --> F[Training must look up ts minus lag]
+```
+
+**A common confusion.** PIT correctness is not the same as "use the timestamp of the event". The right timestamp is when the serving system could have read the value, which is the event time plus all pipeline delays.
+
+### 3. Training-serving skew
+
+**The idea in one sentence.** Skew is any difference between the function computed offline and online, and the reliable way to catch it is to log what serving actually computed and recompute it offline for comparison.
+
+**Building intuition.** Think of a recipe written once but cooked in two kitchens. If one kitchen uses salted butter and the other unsalted, the dish tastes different even though "the recipe" is the same. In ML, the offline kitchen is the training pipeline and the online kitchen is the serving stack. They are often written in different languages by different teams, so small differences are almost guaranteed.
+
+A concrete case: the feature "days since last purchase" is null for new users. Offline, the Python pipeline fills nulls with 0. Online, the Java service fills them with -1. To the model, 0 means "bought something today", which is a strong positive signal. Online, new users get -1, a value the model never saw in training. Their scores are wrong, and nothing crashes.
+
+**Causes, in rough order of frequency:**
 
 | Cause | Example | Detection |
 |---|---|---|
@@ -93,11 +146,34 @@ Skew is any difference between the function computed offline and online. Causes,
 | Data distribution | Online serves cold-start items rarely seen in training | Segment-level prediction distribution |
 | Precision and hardware | FP16/INT8 quantisation online only | Score diff on replayed requests |
 
-**Detection** is the critical engineering: log the served feature vector and the served score for a sample (1-5%) of requests. Offline, recompute features for the same request through the training pipeline and score with the same model. Report per-feature mismatch rates and score delta distribution. Alert when the mean absolute score difference or any feature's mismatch rate exceeds a threshold. This single job catches more production bugs than any other monitoring.
+**Detection is the critical engineering.** Log the served feature vector and the served score for a sample (1-5%) of requests. Offline, recompute features for the same request through the training pipeline and score with the same model. Report per-feature mismatch rates and score delta distribution. Alert when the mean absolute score difference or any feature's mismatch rate exceeds a threshold. This single job catches more production bugs than any other monitoring.
 
-### Data and label leakage
+The diagram below shows this parity job.
 
-Leakage is information at training time that will not be available, or will not have the same meaning, at prediction time. Taxonomy:
+```mermaid
+flowchart LR
+  A[Live request] --> B[Online features and score]
+  B --> C[Log 1 to 5 percent sample]
+  C --> D[Offline pipeline recomputes features]
+  D --> E[Same model rescores]
+  C --> F[Compare per feature and per score]
+  E --> F
+  F -->|above threshold| G[Alert]
+```
+
+**A worked example.** Suppose you sample 2% of 50M daily requests, giving 1M logged requests. The parity job finds that "days since last purchase" mismatches on 40,000 of them (4%), all for new users, while every other feature mismatches on under 0.1%. The mean absolute score difference across all requests is 0.002, but among the 40,000 mismatched requests it is 0.05. A per-feature mismatch threshold of, say, 1% fires on exactly the broken feature and points straight at the default-handling bug. A global score threshold alone might have missed it, because the problem is concentrated in a 4% segment.
+
+**Why it matters in practice.** Skew is silent. The model serves, latency is fine, and nothing errors. The only symptoms are a lower online metric than offline evaluation predicted, or a segment that quietly underperforms. Without a parity job you find skew weeks later, if ever.
+
+### 4. Data and label leakage
+
+**The idea in one sentence.** Leakage is information at training time that will not be available, or will not have the same meaning, at prediction time.
+
+**Building intuition.** Leakage is like a student who has seen the exam answers. They score brilliantly in practice tests and fail the real exam. The model's offline metrics look excellent, often suspiciously so, and then online performance is flat or worse.
+
+A small example: you are predicting whether a user will convert after landing on a product page. One candidate feature is "time on page". Converters spend longer on the page partly *because* they are filling in a checkout form. At prediction time, before the user has done anything, time on page is zero or unknown. The feature is a consequence of the label, not a cause, so it cannot help at serving time.
+
+**Taxonomy.**
 
 - **Temporal leakage**: features computed with future data (non-PIT joins, aggregates including the label window).
 - **Label leakage**: features that are consequences of the label (time on page for conversion; "is_shipped").
@@ -105,93 +181,298 @@ Leakage is information at training time that will not be available, or will not 
 - **Target encoding leakage**: per-category target means computed on the full data including the row itself.
 - **Selection leakage**: filtering the dataset on post-outcome criteria (e.g., only items that were still active a month later).
 
-Defences: temporal splits by default; PIT enforced by the feature platform; feature metadata declaring "available at" semantics; an automated single-feature-importance alarm (any single feature that adds more than a threshold of AUC is quarantined for review).
+**Target encoding leakage in numbers.** Target encoding replaces a category with the average label for that category. Suppose a rare seller appears in exactly one training row, and that row is a conversion (label 1). If the encoding is computed on the full data including that row, the seller's encoded value is $1/1 = 1.0$, which is the label itself. The model learns "encoded value 1.0 means convert" and gets this row right for free. At serving time, the encoding is computed from past data only and carries no such guarantee. The usual fix is to compute encodings out-of-fold or strictly from earlier time periods.
 
-### Logging and example generation
+**Defences.** Temporal splits by default; PIT enforced by the feature platform (Section 2); feature metadata declaring "available at" semantics; an automated single-feature-importance alarm (any single feature that adds more than a threshold of AUC is quarantined for review).
 
-**Impression logging** is the foundation: every item shown, with request ID, position, timestamp, model versions, scores per stage, candidate source, and propensities if randomised. Log what was *shown* (client-side impression with viewability) separately from what was *served* (server-side). The difference matters: in feeds, 30-50% of served items may never enter the viewport. Training on served-but-unseen items as negatives is a common, large bias.
+The alarm in practice: if the baseline model has AUC 0.75 and adding one new feature lifts it to 0.92, a gain of 0.17, that is far larger than real features usually deliver (gains of 0.001 to 0.01 are typical in mature rankers). With a quarantine threshold of, say, 0.02, the feature is held back until someone confirms it is not a consequence of the label.
 
-**Label join.** Labels (clicks, conversions, watch time) arrive after the impression, sometimes much later. Example generation waits a **join window** $W$ and emits the example with the label observed by then.
+The decision tree below summarises the questions to ask about any new feature.
+
+```mermaid
+flowchart TD
+  A[New feature] --> B[Check: known at prediction time]
+  B -->|no| X[Leak: drop or fix]
+  B -->|yes| C[Check: computed only from data before t minus lag]
+  C -->|no| X
+  C -->|yes| D[Check: split by user, session or time]
+  D -->|no| Y[Split leak: fix evaluation]
+  D -->|yes| E[Check: single feature AUC gain above threshold]
+  E -->|yes| Z[Quarantine for review]
+  E -->|no| OK[Accept]
+```
+
+**A common confusion.** Random train-test splits feel safe because they are the textbook default. In ranking, the same user or query appears many times, so a random split puts near-copies of test rows in training. Offline metrics then overstate how well the model generalises to new days, new users and new queries.
+
+### 5. Impression logging: what was shown versus what was served
+
+**The idea in one sentence.** Training data is only as good as the impression log, so log every item shown with enough context to rebuild the decision, and separate what the user actually saw from what the server merely sent.
+
+**Building intuition.** **Impression logging** is the foundation: every item shown, with request ID, position, timestamp, model versions, scores per stage, candidate source, and propensities if randomised. A **propensity** is the probability that the system chose to show this item; when some exploration is randomised, logging it lets you later correct for the fact that the model picked what it showed (see [Chapter 26](./26_reinforcement_learning_for_recommendation.md) and [Chapter 30](./30_causal_inference_beyond_ab_tests.md)).
+
+Log what was *shown* (client-side impression with viewability) separately from what was *served* (server-side). **Viewability** means the item actually entered the screen, usually for some minimum time. The difference matters: in feeds, 30-50% of served items may never enter the viewport.
+
+**A worked example.** A feed request returns 20 items. The user scrolls past the first 12 and leaves. If 40% of served items are never seen, that is 8 items. If you label all 20 as "shown", those 8 become negatives: the model learns "the user did not want these", when in fact the user never saw them. Training on served-but-unseen items as negatives is a common, large bias. It also correlates with position, so items ranked lower are punished twice: once by being low, and again by being labelled as rejected.
+
+**Why it matters in practice.** Logging is the one stage you cannot fix after the fact. A missing model version or propensity in the log cannot be reconstructed later, so the schema deserves the same review as model code.
+
+### 6. Label joins, delayed feedback and sampling
+
+**The idea in one sentence.** Labels arrive after the impression, so example generation must choose how long to wait, correct for labels that arrive late, and down-sample sensibly without breaking calibration.
+
+**Building intuition.** Labels (clicks, conversions, watch time) arrive after the impression, sometimes much later. A click usually arrives within seconds. A purchase may arrive days later, after the user has compared prices. Example generation waits a **join window** $W$ and emits the example with the label observed by then.
 
 - Too short: false negatives for delayed conversions. If 20% of conversions arrive after $W$, the model systematically under-predicts CVR, and more so for categories with long consideration cycles (travel, electronics).
 - Too long: stale training data, slower adaptation.
 
-Typical choices: clicks 15-60 minutes; watch time at session end; conversions 1-7 days (with 30-day attribution in ads). Approaches to delayed feedback:
+**A worked example of the bias.** Suppose the true conversion rate (CVR) for a segment is 5%. If 20% of conversions arrive after $W$, the training data sees only $0.05 \times 0.8 = 4\%$. The model learns 4% and under-predicts by 20%. For travel, perhaps 50% arrive late, so it learns 2.5%, which is half the truth. In ads, where bids are proportional to predicted CVR, this directly under-bids exactly the categories with long purchase cycles.
+
+Typical choices: clicks 15-60 minutes; watch time at session end; conversions 1-7 days (with 30-day attribution in ads).
+
+**Approaches to delayed feedback.**
 
 - Emit negatives immediately and emit a correction (positive duplicate) when the conversion arrives, with importance weighting to remove bias (Ktena et al., 2019 for fake-negative weighting).
 - Model the delay distribution jointly: $P(\text{convert}, \text{delay})$ with an exponential or nonparametric delay model (Chapelle, 2014, *Modeling Delayed Feedback in Display Advertising*).
 - Train on fully matured data for the main model plus a fresh model on short windows, blended.
 
-**Sampling.** Negative downsampling (keeping, say, 5-10% of negatives) reduces cost 5-10x; remember the calibration correction. Sample by request, not by row, if the model uses list-wise or in-request features.
+To see how joint delay modelling works, write the model as two parts: a conversion probability $p(x)$ and, given a conversion, an exponential delay with rate $\lambda$. For an example that has not converted yet after elapsed time $e$, the probability of observing "no conversion so far" is:
 
-### Training pipelines: batch, continuous and warm start
+$$
+P(\text{no conversion yet} \mid x, e) = 1 - p(x) + p(x)\, e^{-\lambda e}
+$$
+
+Here $1 - p(x)$ is the chance the user never converts, and $p(x)\, e^{-\lambda e}$ is the chance they will convert but have not yet. With $p = 0.05$, a mean delay of 2 days ($\lambda = 0.5$ per day) and $e = 1$ day, $e^{-0.5} = 0.607$, so this probability is $0.95 + 0.05 \times 0.607 = 0.980$. The model does not treat this example as a confident negative; it knows some of these "negatives" will turn positive.
+
+**Sampling.** Negative downsampling (keeping, say, 5-10% of negatives) reduces cost 5-10x; remember the calibration correction. If you keep a fraction $w$ of negatives and all positives, the model's odds are inflated by $1/w$, so a prediction $q$ trained on sampled data maps back to
+
+$$
+p = \frac{q}{q + (1 - q)/w}
+$$
+
+Here $q$ is the model's output on the sampled distribution, $w$ is the negative keep rate, and $p$ is the calibrated probability. With $w = 0.1$ and $q = 0.5$, $p = 0.5 / (0.5 + 5) = 0.091$. Forgetting this step makes every prediction roughly ten times too high on the odds scale. [Chapter 11](./11_ctr_prediction.md) covers calibration in more depth.
+
+Sample by request, not by row, if the model uses list-wise or in-request features. If the model looks at the other items in the same request, dropping random rows changes those features and creates a new form of skew.
+
+### 7. Training pipelines: batch, continuous and warm start
+
+**The idea in one sentence.** You can retrain from scratch, continue from yesterday's checkpoint, or update continuously from a stream, and production systems usually combine all three at different cadences.
+
+**Building intuition.** Think of three ways to keep a map up to date. You can redraw the whole map each month (clean but slow), pencil in yesterday's changes every morning (fast but errors accumulate), or have someone edit it live as roads change (freshest, but hard to check). ML training pipelines make the same trade.
 
 - **Batch retrain from scratch**: clean, reproducible, expensive. Weekly or monthly for large models.
 - **Incremental (warm-start) training**: start from yesterday's checkpoint, train on new data. Daily or hourly. Much cheaper, adapts to trends. Risks: catastrophic drift if a bad data day is ingested; optimiser state handling (Adagrad accumulators grow and effectively freeze learning rates; Adam moments carry stale statistics); embedding tables grow without bound as new IDs arrive (need eviction or hashing with TTL).
 - **Online/streaming training**: minute-level updates from a stream (e.g., Monolith-style systems with collisionless embedding tables and parameter sync). Necessary where content has a short half-life (news, short video, live events, ads with new creatives). Hardest to operate: no clean checkpoint boundaries, harder to validate.
 
-A common pattern: full retrain monthly to reset accumulated drift and adopt architecture changes; daily warm-start; hourly or streaming fine-tune of sparse embeddings and the last layers only.
+| Mode | Cadence | Cost | Freshness | Main risk |
+| --- | --- | --- | --- | --- |
+| Batch from scratch | Weekly or monthly | High | Low | Slow to adapt |
+| Warm start | Daily or hourly | Low | Medium | Drift, stale optimiser state, table growth |
+| Streaming | Minutes | Medium, always on | High | Hard to validate and roll back |
 
-**Validation gates before publish**: offline metrics on a held-out most-recent slice versus the current production model (must not regress beyond a tolerance); calibration per segment; prediction distribution sanity (mean, quantiles, fraction NaN); feature coverage; a replay score diff on a fixed set of requests. Gates must be automatic, because nobody reviews the 40th daily model by hand.
+**Why Adagrad "freezes".** Adagrad divides the learning rate by the square root of the sum of all past squared gradients $G$:
 
-### Model registry and versioning
+$$
+\eta_{\text{eff}} = \frac{\eta}{\sqrt{G} + \epsilon}, \qquad G = \sum_{s \le t} g_s^2
+$$
 
-The registry records, for every model artefact: code commit, config, training data snapshot (or the query and time range that defines it), feature definitions and their versions, upstream model dependencies (e.g., which embedding model produced input features), metrics, and approval status. The dependency graph matters: when an upstream embedding model updates, every downstream model that consumes those embeddings as features must be retrained or must pin the old version.
+Here $\eta$ is the base learning rate, $g_s$ is the gradient at step $s$, and $\epsilon$ is a small constant for numerical safety. If gradients have a roughly constant size $g$, then after $N$ steps $G \approx N g^2$ and $\eta_{\text{eff}} \approx \eta / (g\sqrt{N})$. Warm-starting every day for 100 days means $N$ is 100 times larger than after one day, so the effective learning rate is about 10 times smaller. The model gets slower and slower at adapting to new trends, which is the opposite of why you warm-start. Teams reset or cap the accumulators, or periodically retrain from scratch.
 
-### Embedding versioning and compatibility
+**Why tables grow.** If 10M new user or item IDs appear per day, each with a 128-dimensional FP32 embedding (512 bytes), the table grows by about 5 GB per day, or nearly 1.9 TB per year, before optimiser state. Most of those IDs are seen once and never again, so eviction (drop rows not seen for N days) or hashing with a time to live (TTL) is required.
 
-Two-tower retrieval has a sharp edge: query/user tower and item tower must be from the same training run (or explicitly compatible). Retraining produces a new embedding space; rotating it by even a small amount makes dot products between old item vectors and new user vectors meaningless.
+**A common pattern.** Full retrain monthly to reset accumulated drift and adopt architecture changes; daily warm-start; hourly or streaming fine-tune of sparse embeddings and the last layers only.
 
-Options:
+**Validation gates before publish.** Offline metrics on a held-out most-recent slice versus the current production model (must not regress beyond a tolerance); calibration per segment; prediction distribution sanity (mean, quantiles, fraction NaN); feature coverage; a replay score diff on a fixed set of requests. Gates must be automatic, because nobody reviews the 40th daily model by hand.
 
-1. **Atomic swap with dual index.** Build the new item index (re-embed all items, build ANN) while serving the old; switch user tower and index together via a version key. Cost: double index memory during transition; re-embedding 1B items at, say, 50K items/s per GPU on 20 GPUs is about 17 minutes, but index build (HNSW, IVF-PQ training) often dominates at hours.
-2. **Backward-compatible training (BCT).** Train the new model with an additional loss that makes new query embeddings compatible with the old item embeddings (Shen et al., 2020, *Towards Backward-Compatible Representation Learning*): $\mathcal{L} = \mathcal{L}_{\text{new}}(\phi_{\text{new}}) + \lambda \mathcal{L}(\phi_{\text{new}}^{q}, \phi_{\text{old}}^{d})$, typically by reusing the old classifier or old item embeddings as fixed anchors. Allows gradual backfill of the item index. Costs some accuracy and accumulates constraints over generations.
+For example, a gate might say: normalised entropy (NE) on yesterday's held-out hour must be no worse than production by more than 0.1%; the calibration ratio in every country must be between 0.95 and 1.05; the fraction of NaN predictions must be 0; and the mean score on 100,000 replayed requests must be within 2% of production. Any failure blocks publishing and pages the owner.
+
+### 8. Model registry and versioning
+
+**The idea in one sentence.** The registry is the system of record that says exactly how every model artefact was built and what it depends on, so you can trace, reproduce and safely update it.
+
+**Building intuition.** A registry is like a bill of materials for a car: not just "model v37" but every part, supplier and batch that went into it. When a supplier recalls a part, you can find every car that contains it.
+
+The registry records, for every model artefact: code commit, config, training data snapshot (or the query and time range that defines it), feature definitions and their versions, upstream model dependencies (e.g., which embedding model produced input features), metrics, and approval status.
+
+**The dependency graph matters.** When an upstream embedding model updates, every downstream model that consumes those embeddings as features must be retrained or must pin the old version.
+
+The diagram below shows a small dependency graph. Updating the content embedding model touches three downstream models.
+
+```mermaid
+flowchart LR
+  A[Content embedding model v5] --> B[Retrieval two tower v12]
+  A --> C[CTR ranker v37]
+  A --> D[Ads CVR model v9]
+  E[User embedding model v3] --> C
+  C --> F[Blender v4]
+```
+
+**A worked example.** The content team ships embedding model v6. The registry shows that the retrieval model, the CTR ranker and the ads CVR model all consume v5 embeddings. Without the registry, the new embeddings would flow into the online feature store, and all three models would silently receive inputs from a space they were never trained on. With it, the platform either blocks the rollout until the three consumers are retrained on v6, or keeps serving v5 to them until they are.
+
+### 9. Embedding versioning and compatibility
+
+**The idea in one sentence.** Two embeddings are only comparable if they live in the same vector space, so a retrained tower must be swapped together with everything it is compared against, or trained to stay compatible.
+
+**Building intuition.** Two-tower retrieval has a sharp edge: query/user tower and item tower must be from the same training run (or explicitly compatible). Retraining produces a new embedding space; rotating it by even a small amount makes dot products between old item vectors and new user vectors meaningless.
+
+A tiny example in two dimensions: an old item vector is $d = (1, 0)$ and the old user vector is $u = (1, 0)$, so their dot product is 1, a perfect match. The retrained model learns the same geometry but rotated by 90 degrees, which is equally good for the loss because only relative positions matter. The new user vector is $u' = (0, 1)$. Against the old, not yet re-embedded item, $u'^\top d = 0$. The best match now looks irrelevant. Real rotations are smaller and in hundreds of dimensions, but the effect on recall is the same in kind.
+
+**Options.**
+
+1. **Atomic swap with dual index.** Build the new item index (re-embed all items, build ANN) while serving the old; switch user tower and index together via a version key. Cost: double index memory during transition; re-embedding 1B items at, say, 50K items/s per GPU on 20 GPUs is about 17 minutes ($10^9 / 10^6$ items per second $= 1{,}000$ seconds), but index build (HNSW, IVF-PQ training) often dominates at hours. See [Chapter 7](./07_ann_search_and_vector_indexing.md) for index build costs.
+2. **Backward-compatible training (BCT).** Train the new model with an additional loss that makes new query embeddings compatible with the old item embeddings (Shen et al., 2020, *Towards Backward-Compatible Representation Learning*), typically by reusing the old classifier or old item embeddings as fixed anchors. Allows gradual backfill of the item index. Costs some accuracy and accumulates constraints over generations.
 3. **Learned transformation.** Train a small mapping $h: \mathcal{E}_{\text{old}} \to \mathcal{E}_{\text{new}}$ so old item vectors can be served with the new query tower until backfill completes.
 4. **Freeze the item tower** and retrain only the user tower, keeping the index valid. Cheap; limits model improvements.
 
-Embeddings used as *features* in downstream models (e.g., user embeddings fed to a CTR ranker) have the same problem: a new upstream embedding version silently invalidates the downstream model unless it is retrained or the embedding is compatible. Treat embedding versions as API versions with an explicit contract.
+The BCT loss is:
 
-### Monitoring
+$$
+\mathcal{L} = \mathcal{L}_{\text{new}}(\phi_{\text{new}}) + \lambda \mathcal{L}(\phi_{\text{new}}^{q}, \phi_{\text{old}}^{d})
+$$
 
-Four layers, each with owners and thresholds:
+Here $\phi_{\text{new}}$ is the new model, $\mathcal{L}_{\text{new}}$ is its normal training loss, $\phi_{\text{new}}^{q}$ is the new query tower, $\phi_{\text{old}}^{d}$ is the old (frozen) item embeddings, and $\lambda$ sets how strongly compatibility is enforced. The second term asks new queries to retrieve correctly against old items. For the learned transformation, $\mathcal{E}_{\text{old}}$ and $\mathcal{E}_{\text{new}}$ are the old and new embedding spaces, and $h$ maps one into the other.
+
+| Option | Index rebuild needed at switch | Accuracy | Operational cost |
+| --- | --- | --- | --- |
+| Atomic dual-index swap | Yes, full, before switch | Best | Double index memory, hours of build |
+| BCT | No, backfill gradually | Some loss, grows over generations | Extra loss term, constraints accumulate |
+| Learned transformation | No, until backfill finishes | Depends on mapping quality | Extra model to train and serve |
+| Freeze item tower | No | Limited improvements | Lowest |
+
+The diagram below shows the atomic swap, the safest default.
+
+```mermaid
+flowchart LR
+  A[Train new towers v2] --> B[Re-embed all items with v2]
+  B --> C[Build new ANN index v2]
+  D[Serving: user tower v1 plus index v1] --> E[Flip version key]
+  C --> E
+  E --> F[Serving: user tower v2 plus index v2]
+  F -.->|keep v1 index until rollback window ends| D
+```
+
+**Embeddings as features.** Embeddings used as *features* in downstream models (e.g., user embeddings fed to a CTR ranker) have the same problem: a new upstream embedding version silently invalidates the downstream model unless it is retrained or the embedding is compatible. Treat embedding versions as API versions with an explicit contract.
+
+### 10. Monitoring and drift detection
+
+**The idea in one sentence.** Monitor four layers (system, data, model, business), each with owners and thresholds, and alert mainly on prediction and calibration drift, using feature drift to diagnose rather than to page.
+
+**Building intuition.** A hospital monitors a patient at several levels: vital signs (heart rate), lab values (blood chemistry), the diagnosis, and finally whether the patient recovers. A problem at one level usually shows up at the next. ML monitoring works the same way. A broken upstream table (data) shifts predictions (model), which moves click-through rate (business), while latency (system) may look perfectly fine.
+
+**Four layers, each with owners and thresholds:**
 
 1. **System**: QPS, latency p50/p99, error and timeout rates, fallback rate, GPU/CPU utilisation.
 2. **Data**: per-feature null rate, freshness (age of feature at read), distribution drift versus a reference window.
 3. **Model**: prediction distribution, calibration ratio per segment, online-offline score parity.
 4. **Business**: CTR, conversions, revenue per mille, with anomaly detection by hour-of-week.
 
-Drift statistics:
+**Drift statistics.**
 
-- **Population Stability Index** for a binned feature with reference proportions $p_b$ and current $q_b$:
+The **Population Stability Index** (PSI) for a binned feature with reference proportions $p_b$ and current $q_b$ is:
 
 $$
 \text{PSI} = \sum_b (q_b - p_b)\ln\frac{q_b}{p_b}
 $$
 
-  Rule of thumb: below 0.1 stable, 0.1-0.25 moderate, above 0.25 significant. It is a symmetrised KL divergence.
-- **KL / JS divergence** on prediction distributions; **Kolmogorov-Smirnov** for continuous features (too sensitive at large $n$; with millions of samples everything is significant, so use effect-size thresholds, not p-values).
-- **Calibration drift**: daily calibration ratio $\sum p / \sum y$ per segment, with label delay accounted for (compare predictions from day $d$ with labels matured by day $d+W$).
+Here $b$ indexes the bins, $p_b$ is the fraction of the reference window falling in bin $b$, and $q_b$ is the fraction of the current window in the same bin. Rule of thumb: below 0.1 stable, 0.1-0.25 moderate, above 0.25 significant. It is a symmetrised KL divergence: it equals $\text{KL}(q \Vert p) + \text{KL}(p \Vert q)$.
 
-The practical problem is alert fatigue. A ranker with 2,000 features will have dozens drifting every day for benign reasons. Weight alerts by feature importance, alert on prediction and calibration drift first, and use feature drift for diagnosis.
+A worked example with four bins. The reference has $p = (0.25, 0.25, 0.25, 0.25)$, and today the feature has shifted towards high values, $q = (0.10, 0.20, 0.30, 0.40)$.
 
-### Canary, shadow and rollback
+| Bin | $q_b - p_b$ | $\ln(q_b / p_b)$ | Product |
+| --- | --- | --- | --- |
+| 1 | $-0.15$ | $\ln 0.4 = -0.916$ | 0.137 |
+| 2 | $-0.05$ | $\ln 0.8 = -0.223$ | 0.011 |
+| 3 | $0.05$ | $\ln 1.2 = 0.182$ | 0.009 |
+| 4 | $0.15$ | $\ln 1.6 = 0.470$ | 0.071 |
+
+The sum is about 0.228: moderate drift, worth a look but not alarming on its own. Notice every term is non-negative, because $q_b - p_b$ and $\ln(q_b/p_b)$ always share a sign.
+
+Other statistics:
+
+- **KL / JS divergence** on prediction distributions; **Kolmogorov-Smirnov** for continuous features (too sensitive at large $n$; with millions of samples everything is significant, so use effect-size thresholds, not p-values). For two samples of 1M each, the KS critical value at the 5% level is about $1.36\sqrt{2/10^6} \approx 0.002$, so a shift of 0.2 percentage points in the cumulative distribution counts as "significant", even though no model would notice it.
+- **Calibration drift**: daily calibration ratio $\sum p / \sum y$ per segment, with label delay accounted for (compare predictions from day $d$ with labels matured by day $d+W$). Here $\sum p$ is the total predicted probability and $\sum y$ is the observed number of positives. If a segment's predictions add up to 1,050 expected conversions and 1,000 are observed once labels have matured, the ratio is 1.05: the model over-predicts by 5%. Computing it before labels mature would make every model look over-calibrated, because late conversions are still missing (Section 6).
+
+**Alert fatigue.** The practical problem is alert fatigue. A ranker with 2,000 features will have dozens drifting every day for benign reasons; even if each feature crosses its threshold on only 1% of days, that is 20 alerts a day. Weight alerts by feature importance, alert on prediction and calibration drift first, and use feature drift for diagnosis.
+
+See [Chapter 21](./21_evaluation_metrics_and_the_online_offline_gap.md) for the online-offline gap and [Chapter 31](./31_uncertainty_robustness_and_continual_learning.md) for distribution shift more broadly.
+
+### 11. Canary, shadow and rollback
+
+**The idea in one sentence.** Expose a new model to real traffic in steps of increasing risk, with automatic comparison at each step and a rollback path that is a tested config flip, remembering that state (indexes, training data) does not roll back by itself.
+
+**Building intuition.** Launching a model is like opening a new bridge. First you load it with sensors but no cars (shadow), then let a few cars across while watching closely (canary), then open lanes gradually (ramp), and you always keep the old bridge standing until you are sure.
 
 - **Shadow traffic**: the candidate model scores real requests in parallel; its outputs are logged, not served. Validates latency, errors, score distributions and online-offline parity with zero user risk. Costs serving capacity.
 - **Canary**: serve to 0.5-1% of traffic for hours with automated comparison against control on system and model metrics; auto-rollback on threshold breach.
 - **Ramp**: 1% to 5% to 25% to 50% to 100%, with an A/B readout before full launch.
-- **Rollback**: must be a config flip, not a redeploy, and must be tested. The hard cases are stateful: if a new item tower has already re-embedded the index, rollback needs the old index to still exist. If continuous training has already ingested data generated by the bad model, rolling back the model does not roll back the training data; you also need to quarantine or downweight that data window.
+- **Rollback**: must be a config flip, not a redeploy, and must be tested.
 
-### Reproducibility
+The diagram below shows the rollout path and where rollback can trigger.
 
-You should be able to rebuild any production model. Requirements: immutable data snapshots or deterministic queries with time bounds; pinned code and dependency versions; recorded random seeds; recorded hardware and parallelism configuration. Bitwise reproducibility on GPU requires deterministic kernels and fixed reduction order and is usually not worth it; aim for statistical reproducibility (metrics within noise of the original across seeds). Measure seed variance once: on large CTR models, seed-to-seed NE variance can be 0.05-0.1%, which sets a floor on what offline improvements are real.
+```mermaid
+flowchart LR
+  A[Shadow: score and log, serve nothing] --> B[Canary 0.5 to 1 percent for hours]
+  B --> C[Ramp 1, 5, 25, 50 percent]
+  C --> D[A/B readout]
+  D --> E[100 percent]
+  B -->|threshold breach| R[Auto rollback by config flip]
+  C -->|threshold breach| R
+```
 
-### GPU training infrastructure for recommendation models
+**A worked example.** With 20M daily users, a 1% canary reaches about 200,000 users, enough to detect a large regression in error rate or a big calibration shift within hours, while limiting the blast radius. It is usually not enough to read out a small engagement change; that is the job of the A/B test during the ramp (see [Chapter 1](./01_probability_statistics_and_experimentation.md) for power calculations).
 
-Recommendation models are dominated by embedding tables: billions of IDs times 64-256 dimensions. A 2B-row table with 128 dims in FP32 is about 1 TB; in FP16, 512 GB; plus optimiser state (Adagrad doubles it, Adam triples it). Dense parameters are small by comparison (tens to hundreds of millions).
+**The hard cases are stateful.**
 
-Hybrid parallelism (as in TorchRec and similar systems): **model-parallel embeddings, data-parallel dense layers.** Each step: input IDs are routed to the GPUs holding the relevant shards (all-to-all), lookups and pooling happen locally, pooled embeddings are returned (all-to-all), the dense model runs data-parallel with all-reduce on gradients, and embedding gradients flow back through the reverse all-to-all.
+- If a new item tower has already re-embedded the index, rollback needs the old index to still exist (Section 9).
+- If continuous training has already ingested data generated by the bad model, rolling back the model does not roll back the training data; you also need to quarantine or downweight that data window.
 
-Sharding schemes:
+For example, a bad model serves for 6 hours before rollback, and the hourly warm-start pipeline trains on those 6 hours of logs. Restoring the old model weights is not enough: the next hourly update will train on data shaped by the bad model's choices and can reintroduce its bias. You must mark those 6 hours as quarantined in example generation and restart warm-start from a checkpoint taken before the incident.
+
+### 12. Reproducibility
+
+**The idea in one sentence.** You should be able to rebuild any production model and get statistically the same result, which requires recording data, code, seeds and hardware, and knowing how much results vary between seeds.
+
+**Building intuition.** Reproducibility is what lets you answer "did this change help, or did we get lucky?" and "what exactly was running during last Tuesday's incident?" Without it, every debugging session starts with archaeology.
+
+**Requirements.** Immutable data snapshots or deterministic queries with time bounds; pinned code and dependency versions; recorded random seeds; recorded hardware and parallelism configuration.
+
+**How exact must it be?** Bitwise reproducibility on GPU requires deterministic kernels and fixed reduction order and is usually not worth it; aim for statistical reproducibility (metrics within noise of the original across seeds). Floating-point addition is not associative, so summing the same numbers in a different order across GPUs gives slightly different results; forcing a fixed order costs speed.
+
+**Seed variance sets the floor.** Measure seed variance once: on large CTR models, seed-to-seed NE variance can be 0.05-0.1%, which sets a floor on what offline improvements are real.
+
+A worked example: you train the baseline with five seeds and see NE values that spread by about 0.08% relative. A teammate reports a new feature that improves NE by 0.03% from a single run. That is well inside the seed noise, so it is not evidence of a real gain. To claim it, they need several seeds per arm and a difference clearly larger than the spread, or an online test.
+
+### 13. GPU training infrastructure for recommendation models
+
+**The idea in one sentence.** Recommendation models are dominated by huge embedding tables that do not fit on one GPU, so they are trained with model-parallel embeddings and data-parallel dense layers, glued together by all-to-all communication.
+
+**Building intuition.** Recommendation models are dominated by embedding tables: billions of IDs times 64-256 dimensions. Dense parameters are small by comparison (tens to hundreds of millions).
+
+Work through the memory for one table. A 2B-row table with 128 dims in FP32 is $2 \times 10^9 \times 128 \times 4$ bytes, about 1 TB; in FP16, 512 GB; plus optimiser state (Adagrad doubles it, Adam triples it). With FP32 weights and Adagrad, that is about 2 TB, which needs at least 26 GPUs with 80 GB each just to hold the table, before activations or the dense model. The dense layers, at perhaps 100M parameters, are about 0.4 GB in FP32 and fit easily on every GPU.
+
+That asymmetry drives the design: replicate the small dense part, split the huge sparse part.
+
+**Hybrid parallelism** (as in TorchRec and similar systems): **model-parallel embeddings, data-parallel dense layers.** Each step:
+
+1. Input IDs are routed to the GPUs holding the relevant shards (all-to-all).
+2. Lookups and pooling happen locally.
+3. Pooled embeddings are returned (all-to-all).
+4. The dense model runs data-parallel with all-reduce on gradients.
+5. Embedding gradients flow back through the reverse all-to-all.
+
+**All-to-all** means every GPU sends a different piece of data to every other GPU. **All-reduce** means every GPU ends up with the sum (or average) of all GPUs' gradients. The diagram below shows one training step.
+
+```mermaid
+flowchart LR
+  A[Local batch of IDs on each GPU] --> B[All-to-all: send IDs to shard owners]
+  B --> C[Local lookup and pooling]
+  C --> D[All-to-all: return pooled embeddings]
+  D --> E[Dense model forward and backward, data parallel]
+  E --> F[All-reduce dense gradients]
+  E --> G[Reverse all-to-all: embedding gradients]
+  G --> H[Update embedding shards locally]
+```
+
+**Sharding schemes.**
 
 | Scheme | How | Good for | Cost |
 |---|---|---|---|
@@ -201,7 +482,11 @@ Sharding schemes:
 | Table-row-wise | Row-wise within a node | Use fast intra-node links | Planner complexity |
 | Data-parallel | Replicate | Tiny hot tables | Memory duplication, all-reduce |
 
-A planner chooses sharding based on table sizes, access frequency, and topology. Other levers: FP16/INT8 embedding storage, software-managed caches with UVM or host memory for cold rows, fused embedding kernels, and pipelining of the all-to-all with dense compute.
+A planner chooses sharding based on table sizes, access frequency, and topology. For example, the 2 TB user table above must be row-wise sharded, a 50 MB country table can simply be replicated, and dozens of medium tables can be placed table-wise while balancing total lookups per GPU.
+
+**Other levers.** FP16/INT8 embedding storage, software-managed caches with UVM (unified virtual memory, which lets a GPU address host memory) or host memory for cold rows, fused embedding kernels, and pipelining of the all-to-all with dense compute. Access is highly skewed, so caching the hot fraction of rows on GPU and keeping cold rows in host memory often works well.
+
+The snippet below declares two large tables in TorchRec on the `meta` device, which describes shapes without allocating memory, so a planner can shard them before anything is materialised.
 
 ```python
 import torch
@@ -217,13 +502,32 @@ ebc = EmbeddingBagCollection(tables=tables, device=torch.device("meta"))
 # DistributedModelParallel(ebc, ...) then shards these per the planner's plan.
 ```
 
-### Cost governance
+Here the user table alone is $5 \times 10^8 \times 128 \times 4$ bytes, about 256 GB in FP32, so it too must be sharded. [Chapter 35](./35_recsys_training_infrastructure.md) goes deeper into this infrastructure.
 
-Know the cost per model per unit of value. Track training GPU-hours per model per week, serving cost per 1K requests, storage for logs and features. A typical finding: 20% of models consume 80% of training compute, and a long tail of experimental pipelines keeps running after their owners have moved on. Governance mechanisms: per-team budgets with chargeback, automatic expiry of unowned pipelines, an exchange rate between serving cost and metric gain used in launch review, and periodic "cost-down" work (distillation, quantisation, feature pruning; 30-50% of features in a mature ranker usually contribute nothing measurable).
+### 14. Cost governance
 
-### Privacy and compliance
+**The idea in one sentence.** Know the cost per model per unit of value, and build mechanisms that stop compute from drifting to forgotten pipelines and low-value features.
 
-GDPR and similar regimes grant a right to erasure. For ML systems this touches:
+**Building intuition.** ML cost grows quietly. Each experiment adds a pipeline, each pipeline adds a daily training job, and nobody turns any of them off. Track training GPU-hours per model per week, serving cost per 1K requests, storage for logs and features.
+
+A typical finding: 20% of models consume 80% of training compute, and a long tail of experimental pipelines keeps running after their owners have moved on.
+
+**Governance mechanisms.**
+
+- Per-team budgets with chargeback, so the team that spends compute sees the bill.
+- Automatic expiry of unowned pipelines.
+- An exchange rate between serving cost and metric gain used in launch review.
+- Periodic "cost-down" work: distillation, quantisation, feature pruning; 30-50% of features in a mature ranker usually contribute nothing measurable.
+
+**A worked example of the exchange rate.** Suppose launch review agrees that a 0.1% gain in revenue is worth up to 5% more serving cost. A new ranker gains 0.3% revenue but doubles serving cost (+100%). At the agreed rate, a 0.3% gain buys 15% more cost, so the launch fails review as proposed. The team distils the model to a smaller student that keeps 0.25% of the gain at +10% cost, which passes. The exchange rate turns an argument about taste into arithmetic.
+
+### 15. Privacy and compliance
+
+**The idea in one sentence.** Privacy law reaches into every layer of an ML system, from raw logs to embedding rows to model weights, and the practical answer is fast deletion of per-user data plus regular retraining so that deleted users' influence ages out.
+
+**Building intuition.** GDPR and similar regimes grant a right to erasure. When a user asks to be forgotten, their data has usually been copied into logs, feature tables, training examples, embeddings and model weights. Each copy needs a plan.
+
+This touches:
 
 - **Raw data and logs**: deletion pipelines keyed by user ID across all stores within statutory windows (e.g., 30 days).
 - **Derived features and aggregates**: user-level features must be deleted; population aggregates usually acceptable if not re-identifying.
@@ -232,9 +536,34 @@ GDPR and similar regimes grant a right to erasure. For ML systems this touches:
 - **Data minimisation and retention**: training data retention limits (e.g., 90 days of raw logs, longer for aggregated examples without identifiers).
 - **Sensitive attributes**: avoid inferring protected categories; audit embeddings for leakage of sensitive attributes.
 
-### Incident post-mortems
+**Why the retraining cadence matters.** If the model is fully retrained monthly on data from which deleted users have been removed, a deleted user's influence on the shared weights is gone within about a month of their data being purged. A pipeline that only warm-starts forever never gives that guarantee, which is one more reason for the periodic full retrain in Section 7. [Chapter 33](./33_responsible_ai_fairness_and_llm_security.md) covers fairness and security concerns that overlap with this.
 
-Blameless structure: timeline, impact (users, revenue, duration), detection (how and how late), root cause and contributing factors, what went well, action items with owners and dates, and classification. The Staff-level skill is distinguishing the trigger (bad config pushed) from the cause (no validation gate on that config) and producing actions that remove the class of failure.
+### 16. Incident post-mortems
+
+**The idea in one sentence.** A blameless post-mortem records what happened and why, and its real value is separating the trigger from the underlying cause so that action items remove the whole class of failure.
+
+**Building intuition.** Blameless structure: timeline, impact (users, revenue, duration), detection (how and how late), root cause and contributing factors, what went well, action items with owners and dates, and classification.
+
+The Staff-level skill is distinguishing the trigger (bad config pushed) from the cause (no validation gate on that config) and producing actions that remove the class of failure.
+
+**A worked example.** An engineer pushes a config that sets a feature's default to -1 instead of 0. CTR drops 4% for 9 hours before someone notices on a dashboard.
+
+- Trigger: the config push.
+- Cause: configs bypass the validation gates that model artefacts go through, and no parity job (Section 3) compares served and offline feature values.
+- Contributing factor: business-metric alerts only fire on drops above 5%.
+- Weak action: "be more careful with configs".
+- Strong actions: route feature configs through the same validation gates and replay diff as models; add a per-feature null and default-value parity alert; alert on prediction drift, which would have fired within an hour.
+
+### Key takeaways
+
+- Production ML is a closed loop in which the model creates its own future training data; most incidents sit on four edges: features into examples, features into serving, registry into serving, and logs into labels.
+- Point-in-time correctness must include pipeline lag; log-and-wait gives perfect consistency, as-of backfill gives fast iteration, and mature systems use both with a parity check.
+- A served-feature parity job, sampling 1-5% of requests and diffing features and scores against the offline pipeline, catches more production bugs than any other monitoring.
+- Log viewable impressions separately from served items, choose label join windows deliberately, correct for delayed feedback and negative downsampling, and sample by request when features depend on the request.
+- Combine monthly full retrains, daily warm starts and hourly or streaming updates, all behind automatic validation gates; watch optimiser state and embedding table growth.
+- Treat models and embeddings as versioned APIs with a dependency graph; swap towers and indexes atomically or train for backward compatibility.
+- Monitor four layers, alert on prediction and calibration drift first, use effect sizes rather than p-values at scale, and make rollback a tested config flip that also quarantines contaminated training data.
+- Keep the system reproducible, affordable and compliant: know seed variance, cost per unit of value and how deleted users' data ages out, and write post-mortems that fix the cause, not just the trigger.
 
 ## Question bank
 

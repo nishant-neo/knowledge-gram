@@ -31,9 +31,13 @@ Where senior candidates plateau: they can name GCN, GraphSAGE and GAT but cannot
 
 ## Primer: what you must own
 
-### Graphs that already exist in your stack
+This primer covers how graphs show up in search, recommendation and ads, and the main families of models that learn from them: random walks, graph neural networks (GNNs), knowledge graph embeddings and graph-augmented LLM retrieval. It moves from the graphs you already have, through walk-based methods and the theory behind GCNs, to the systems that made GNNs work at billions of nodes, and then to the production questions: evaluation leakage, serving, freshness and when a graph is not worth it. Each section starts with the idea in one sentence, builds intuition with a small example, and only then gives formulas, with every symbol defined. Diagrams show the pipelines where the flow matters.
 
-Before any model, inventory the graphs. Each has a different density, noise profile and natural use.
+### 1. Graphs that already exist in your stack
+
+**The idea in one sentence.** Before you build any graph model, list the graphs your logs already contain, because each one has its own density, noise and natural use.
+
+**Building intuition.** Every click in your logs is an edge between a user node and an item node; every follow is an edge between two users. You do not need to "create" graphs; you need to notice them.
 
 | Graph | Nodes and edges | Typical use | Main pathology |
 |---|---|---|---|
@@ -43,103 +47,326 @@ Before any model, inventory the graphs. Each has a different density, noise prof
 | Query-document click | Queries, documents; clicks weighted by position-debiased CTR | Query rewriting, document expansion, weak labels | Position bias, navigational hubs |
 | Knowledge graph | Entities; typed relations | Entity cards, query understanding, explainable recs | Incompleteness, curation cost |
 
-The bipartite user-item graph is the one everything else derives from. Projecting it onto items (two items are linked if the same user engaged both) gives the co-engagement graph; projecting onto users gives a similarity graph. Projections densify quadratically in node degree: a user with 1,000 engagements creates roughly 500,000 item-item pairs, which is why production pipelines cap per-user contributions, downweight heavy users (an inverse-user-frequency term analogous to IDF), and threshold edges by a lift or pointwise mutual information score rather than raw co-occurrence count.
+Some jargon in the table: a **bipartite** graph has two kinds of nodes, and edges only go between kinds (user to item, never user to user). **PYMK** is "People You May Know". A **hub** is a node with a very large number of edges, such as a viral item or a celebrity account. **Exposure bias** means you only observe engagement on items that were shown, so the graph reflects past ranking decisions as well as taste.
 
-The query-document click graph deserves special mention because it powered a generation of search systems before neural retrieval. Random walks on it (Craswell and Szummer, 2007) give query-to-document and query-to-query similarity; two queries that click the same documents are near-synonyms even with no lexical overlap. It remains a cheap, strong source of query rewrites and of weak labels for bi-encoder training (see [Search: query understanding and relevance](./16_search_query_understanding_and_relevance.md)).
+**The bipartite graph is the parent of the others.** The user-item graph is the one everything else derives from. **Projecting** it onto items means linking two items whenever the same user engaged both; that gives the co-engagement graph. Projecting onto users (two users are linked if they engaged the same item) gives a user similarity graph.
 
-### Random-walk embeddings: DeepWalk and node2vec
+The diagram below shows how the derived graphs come from the raw logs.
 
-DeepWalk (Perozzi et al., 2014) generates truncated uniform random walks from every node and feeds them as "sentences" to skip-gram with negative sampling. Nodes that co-occur within a window on walks get similar embeddings.
+```mermaid
+flowchart LR
+    L[Engagement logs] --> B[User-item bipartite graph]
+    B -->|project onto items| I[Item-item co-engagement graph]
+    B -->|project onto users| U[User-user similarity graph]
+    I --> W[Weight by lift or PMI, cap heavy users]
+    W --> R[Related items and item-to-item retrieval]
+```
 
-node2vec (Grover and Leskovec, 2016) biases the walk with a second-order Markov chain. Having just moved from $t$ to $v$, the unnormalised probability of stepping to neighbour $x$ is $\alpha_{pq}(t,x) \cdot w_{vx}$ with
+**Why projections explode.** Projections densify quadratically in node degree. A user who engaged $n$ items creates $n(n-1)/2$ item pairs. With $n = 1{,}000$, that is $1{,}000 \times 999 / 2 = 499{,}500$, roughly 500,000 item-item pairs from a single user. A handful of heavy users (or bots) can dominate the whole item graph. That is why production pipelines:
+
+- cap per-user contributions (for example, only the most recent few hundred engagements per user count);
+- downweight heavy users with an inverse-user-frequency term, analogous to IDF in text search (a word that appears in every document says little; a user who clicks everything says little about any pair);
+- threshold edges by a **lift** or **pointwise mutual information (PMI)** score rather than raw co-occurrence count.
+
+**A worked example of lift versus raw counts.** Suppose there are 10,000 users. Two niche items X and Y are each engaged by 100 users, and 20 users engaged both. Two very popular items P and Q are each engaged by 5,000 users, and 2,600 engaged both.
+
+Lift compares how often a pair co-occurs with how often it would co-occur by chance:
+
+$$
+\mathrm{lift}(x, y) = \frac{P(x, y)}{P(x)\,P(y)}, \qquad \mathrm{PMI}(x, y) = \log \mathrm{lift}(x, y)
+$$
+
+Here $P(x)$ is the fraction of users who engaged item $x$, and $P(x, y)$ is the fraction who engaged both.
+
+- Niche pair: $P(X) = P(Y) = 0.01$, $P(X, Y) = 0.002$, so lift $= 0.002 / 0.0001 = 20$ and PMI $= \ln 20 \approx 3.0$.
+- Popular pair: $P(P) = P(Q) = 0.5$, $P(P, Q) = 0.26$, so lift $= 0.26 / 0.25 = 1.04$ and PMI $\approx 0.04$.
+
+The raw count says P and Q (2,600 co-engagements) are 130 times more related than X and Y (20). Lift says the opposite: X and Y co-occur 20 times more than chance, while P and Q co-occur barely more than chance because almost everyone engages popular items. Lift is the better signal for "related items".
+
+**The query-document click graph.** This graph deserves special mention because it powered a generation of search systems before neural retrieval. Queries and documents are nodes; a click is an edge. Random walks on it (Craswell and Szummer, 2007) give query-to-document and query-to-query similarity: two queries that click the same documents are near-synonyms even with no lexical overlap. For example, "cheap flights" and "budget airfare" share no words, but if both lead to clicks on the same travel sites, a two-step walk (query to document to query) connects them. It remains a cheap, strong source of query rewrites and of weak labels for bi-encoder training (see [Search: query understanding and relevance](./16_search_query_understanding_and_relevance.md)).
+
+**Why it matters in practice.** The cheapest graph win is often not a model at all, but a well-cleaned projection (capped, IUF-weighted, lift-thresholded) used directly as a candidate source or as features.
+
+### 2. Random-walk embeddings: DeepWalk and node2vec
+
+**The idea in one sentence.** Treat random walks on a graph as sentences and train word2vec on them, so that nodes which often appear near each other on walks get similar vectors.
+
+**Building intuition.** In word2vec, words that appear in similar contexts ("coffee" and "tea" both appear near "cup") end up with similar embeddings. A random walk on a graph produces a sequence of nodes, which looks exactly like a sentence. If item A and item B keep showing up within a few steps of each other on walks, they are probably related, and word2vec will place them close together.
+
+**DeepWalk.** DeepWalk (Perozzi et al., 2014) generates truncated uniform random walks from every node and feeds them as "sentences" to skip-gram with negative sampling. "Truncated" means each walk stops after a fixed length; "uniform" means each step picks a neighbour with equal probability (or in proportion to edge weight). **Skip-gram** trains each node's vector to predict the nodes around it in a window; **negative sampling** makes this cheap by contrasting each true neighbour with a few random nodes. Nodes that co-occur within a window on walks get similar embeddings.
+
+**node2vec: steering the walk.** node2vec (Grover and Leskovec, 2016) biases the walk with a second-order Markov chain, which means the next step depends on where you are *and* where you just came from. Having just moved from $t$ to $v$, the unnormalised probability of stepping to neighbour $x$ is $\alpha_{pq}(t,x) \cdot w_{vx}$ with
 
 $$
 \alpha_{pq}(t,x) = \begin{cases} 1/p & \text{if } d_{tx} = 0 \\ 1 & \text{if } d_{tx} = 1 \\ 1/q & \text{if } d_{tx} = 2 \end{cases}
 $$
 
-where $d_{tx}$ is the shortest-path distance between $t$ and $x$. Small $p$ encourages backtracking (local, BFS-like); small $q$ pushes outward (DFS-like). Low $q$ captures **homophily** (community membership), high $q$ captures **structural equivalence** (nodes playing similar roles, such as hubs). In recsys the useful regime is almost always homophily.
+Here $t$ is the previous node, $v$ the current node, $x$ a candidate next node, $w_{vx}$ the weight of edge $(v, x)$, and $d_{tx}$ the shortest-path distance between $t$ and $x$. Distance 0 means going straight back to $t$; distance 1 means $x$ is also a neighbour of $t$ (staying local); distance 2 means moving away from $t$. The parameter $p$ is the "return" parameter and $q$ the "in-out" parameter.
 
-The thing nobody tells you is that these methods are matrix factorisation in disguise. Qiu et al. (2018, NetMF) showed DeepWalk with window $T$ and $b$ negative samples implicitly factorises
+**A worked example.** You just walked from $t$ to $v$. Node $v$ has three neighbours, all with edge weight 1: $t$ itself ($d = 0$), $x_1$ which is also connected to $t$ ($d = 1$), and $x_2$ which is not ($d = 2$).
+
+| Setting | Weight to $t$ | Weight to $x_1$ | Weight to $x_2$ | Probabilities |
+|---|---|---|---|---|
+| $p = 4$, $q = 0.5$ | 0.25 | 1 | 2 | 0.08, 0.31, 0.62 |
+| $p = 0.25$, $q = 4$ | 4 | 1 | 0.25 | 0.76, 0.19, 0.05 |
+
+(The probabilities come from dividing each weight by the row sum, 3.25 and 5.25 respectively.) The first setting pushes the walk outward; the second keeps it circling near where it started.
+
+Small $p$ encourages backtracking (local, BFS-like); small $q$ pushes outward (DFS-like). Low $q$ captures **homophily** (community membership: nodes in the same cluster get similar vectors), high $q$ captures **structural equivalence** (nodes playing similar roles, such as hubs, get similar vectors even if they are far apart). In recsys the useful regime is almost always homophily, because "users who like this also like that" is a community signal.
+
+**The thing nobody tells you: it is matrix factorisation in disguise.** Qiu et al. (2018, NetMF) showed DeepWalk with window $T$ and $b$ negative samples implicitly factorises
 
 $$
 \log\left(\frac{\mathrm{vol}(G)}{bT}\left(\sum_{r=1}^{T} (D^{-1}A)^r\right) D^{-1}\right),
 $$
 
-a log of a multi-hop transition matrix, exactly as word2vec factorises a shifted PMI matrix. So DeepWalk is a smoothed multi-hop co-occurrence factorisation. It is transductive (no embedding for unseen nodes without retraining), uses no node features, and its embeddings are not aligned across retrains: two runs give spaces related by an arbitrary rotation, so every downstream consumer must be refreshed together.
+Here $A$ is the adjacency matrix ($A_{ij}$ is the weight of the edge between $i$ and $j$), $D$ is the diagonal degree matrix, $D^{-1}A$ is the random-walk transition matrix (row $i$ gives the probability of stepping from $i$ to each neighbour), $(D^{-1}A)^r$ gives $r$-step transition probabilities, and $\mathrm{vol}(G)$ is the sum of all degrees. The expression is a log of a multi-hop transition matrix, exactly as word2vec factorises a shifted PMI matrix. So DeepWalk is a smoothed multi-hop co-occurrence factorisation: it learns low-rank vectors whose dot products approximate "how likely is a walk from $i$ to reach $j$ within $T$ steps, compared with chance".
 
-### Pixie: random walks as a serving algorithm
+**Three limitations to name.**
 
-Pixie (Eksombatchai et al., 2018) at Pinterest uses random walks not to train embeddings but to answer queries directly. Given a user's recent pins as query nodes on the pin-board bipartite graph, it runs many short random walks with restart from each query pin, counts visits to pins, and returns the top visited pins as recommendations. Key engineering ideas:
+- **Transductive.** There is no embedding for unseen nodes without retraining. A new item has no vector until the next training run.
+- **No node features.** Only graph structure is used, so content (text, images, price) is ignored.
+- **Not aligned across retrains.** Two runs give spaces related by an arbitrary rotation, so every downstream consumer (indexes, rankers using the vectors as features) must be refreshed together.
 
-- **Walks with restart.** Each walk length is drawn from a geometric-like distribution, so visit counts approximate personalised PageRank (PPR) from the query pin.
-- **Biased walks.** Edge choice can be biased by user features (language, topic), personalising without retraining anything.
-- **Multiple query pins.** Each query pin gets a walk budget scaled by its importance and degree, and visit counts are combined with a boost that rewards pins reached from several query pins: $V[p] = \left(\sum_{q} \sqrt{V_q[p]}\right)^2$. Agreement across queries beats a big count from one.
+### 3. Pixie: random walks as a serving algorithm
+
+**The idea in one sentence.** Instead of training embeddings, run many short random walks at request time from the user's recent items and recommend whatever the walks visit most.
+
+**Building intuition.** Pinterest's graph links pins (images) to boards (user-curated collections). Hop from a pin you liked to a board containing it, then to another pin on that board, and repeat: you mostly land on pins people group with yours. Do this thousands of times and the most visited pins are good recommendations, with no model training.
+
+Pixie (Eksombatchai et al., 2018) at Pinterest uses random walks not to train embeddings but to answer queries directly. Given a user's recent pins as query nodes on the pin-board bipartite graph, it runs many short random walks with restart from each query pin, counts visits to pins, and returns the top visited pins as recommendations.
+
+The diagram below shows one Pixie request.
+
+```mermaid
+flowchart LR
+    Q[Recent pins of the user] --> B[Walk budget per query pin]
+    B --> W[Short biased walks with restart]
+    W --> C[Visit counts per query pin]
+    C --> M[Combine with multi-query boost]
+    M --> S[Early stop reached]
+    S -->|no| W
+    S -->|yes| T[Top visited pins returned]
+```
+
+**Key engineering ideas.**
+
+- **Walks with restart.** Each walk length is drawn from a geometric-like distribution, so visit counts approximate **personalised PageRank (PPR)** from the query pin. PPR is the stationary probability of being at each node when, at every step, you jump back to the start node with some probability. It measures "how close is this node to my start node, counting all paths".
+- **Biased walks.** Edge choice can be biased by user features (language, topic), personalising without retraining anything. A Spanish-speaking user's walks prefer boards with Spanish content.
+- **Multiple query pins.** Each query pin gets a walk budget scaled by its importance and degree, and visit counts are combined with a boost that rewards pins reached from several query pins:
+
+$$
+V[p] = \left(\sum_{q} \sqrt{V_q[p]}\right)^2
+$$
+
+Here $V_q[p]$ is the number of visits to candidate pin $p$ from walks started at query pin $q$, and $V[p]$ is the combined score. Agreement across queries beats a big count from one.
+
+**A worked example of the boost.** A user has two query pins, $q_1$ and $q_2$. Candidate A was visited 25 times from $q_1$ and never from $q_2$. Candidate B was visited 9 times from each. A plain sum gives A 25 and B 18, so A wins. The boost gives A $(\sqrt{25} + 0)^2 = 25$ and B $(\sqrt 9 + \sqrt 9)^2 = (3 + 3)^2 = 36$, so B wins. B is relevant to both of the user's interests, which is usually the better recommendation.
+
 - **Early stopping.** Stop walking when $n_p$ pins have each been visited at least $n_v$ times. The top of the ranking stabilises long before the full budget is spent, giving large latency savings with little quality loss.
-- **Graph pruning.** Remove high-entropy boards (topically diffuse) and cap pin degree, which both improves quality and shrinks memory.
+- **Graph pruning.** Remove high-entropy boards (topically diffuse boards such as "Stuff I like") and cap pin degree, which both improves quality and shrinks memory.
 - **Single-machine in-memory graph.** The pruned graph (billions of nodes and edges) fits in the RAM of one large machine, replicated for throughput. No distributed graph query at serving time.
 
-Pixie is the canonical answer to "how do you do real-time graph recommendation without a GNN": the graph is updated by periodic rebuild, the personalisation is entirely in the query set, and new engagements take effect the moment they enter the query set.
+**Why it matters in practice.** Pixie is the canonical answer to "how do you do real-time graph recommendation without a GNN": the graph is updated by periodic rebuild, the personalisation is entirely in the query set, and new engagements take effect the moment they enter the query set. A pin the user saved ten seconds ago can drive recommendations on the next request.
 
-### From spectral filters to GCN
+### 4. From spectral filters to GCN
 
-Let $A$ be the adjacency matrix, $D$ the degree matrix, and the symmetric normalised Laplacian $L = I - D^{-1/2} A D^{-1/2} = U \Lambda U^\top$. Eigenvalues lie in $[0, 2]$; eigenvectors are the graph Fourier basis, with small eigenvalues corresponding to smooth signals. A spectral convolution of a node signal $x$ with filter $g_\theta$ is
+**The idea in one sentence.** A graph convolutional network (GCN) layer is a cheap, one-hop approximation of a "low-pass filter" on the graph: each node replaces its features with a degree-weighted average of itself and its neighbours, then applies a learned linear map.
+
+**Building intuition.** Put a value on each node, such as "how much this user likes jazz". A **smooth** signal changes little across edges; a **high-frequency** signal flips sign from node to node. Spectral graph theory separates the two using eigenvectors of the Laplacian as a "Fourier basis", and GCN is that theory simplified until it is just "average over neighbours".
+
+The diagram below shows the chain of simplifications covered in this section.
+
+```mermaid
+flowchart LR
+    S[Spectral convolution: full eigendecomposition] --> C[ChebNet: polynomial of order K, K-hop local]
+    C --> K1[Kipf and Welling: K equals 1, lambda max about 2]
+    K1 --> T[Tie the two parameters]
+    T --> R[Renormalisation trick: add self-loops]
+    R --> G[GCN layer: normalised neighbour average then weights]
+```
+
+**The spectral setup.** Let $A$ be the adjacency matrix, $D$ the degree matrix (diagonal, with $D_{ii}$ the number or total weight of edges at node $i$), and the symmetric normalised Laplacian
+
+$$
+L = I - D^{-1/2} A D^{-1/2} = U \Lambda U^\top
+$$
+
+Here $U$ holds the eigenvectors of $L$ as columns and $\Lambda$ is the diagonal matrix of eigenvalues. Eigenvalues lie in $[0, 2]$; eigenvectors are the graph Fourier basis, with small eigenvalues corresponding to smooth signals. A spectral convolution of a node signal $x$ (one number per node) with filter $g_\theta$ is
 
 $$
 g_\theta \star x = U \, g_\theta(\Lambda) \, U^\top x.
 $$
 
-This costs $O(n^2)$ and needs the eigendecomposition. ChebNet (Defferrard et al., 2016) approximates $g_\theta(\Lambda)$ by a $K$-th order Chebyshev polynomial in $\tilde\Lambda = 2\Lambda/\lambda_{\max} - I$, which turns the filter into a polynomial in $L$, hence $K$-hop localised and computable with sparse matrix products. Kipf and Welling (2017) take $K = 1$ and $\lambda_{\max} \approx 2$:
+Read it right to left: $U^\top x$ transforms the signal into the frequency domain, $g_\theta(\Lambda)$ scales each frequency by a learned amount, and $U$ transforms back.
+
+**Making it cheap.** This costs $O(n^2)$ and needs the eigendecomposition, which is hopeless for millions of nodes. ChebNet (Defferrard et al., 2016) approximates $g_\theta(\Lambda)$ by a $K$-th order Chebyshev polynomial in $\tilde\Lambda = 2\Lambda/\lambda_{\max} - I$ (the eigenvalues rescaled to $[-1, 1]$), which turns the filter into a polynomial in $L$. A polynomial of degree $K$ in $L$ only mixes information from nodes up to $K$ hops apart, hence $K$-hop localised and computable with sparse matrix products, without any eigenvectors.
+
+Kipf and Welling (2017) take $K = 1$ and $\lambda_{\max} \approx 2$:
 
 $$
 g_\theta \star x \approx \theta_0 x + \theta_1 (L - I) x = \theta_0 x - \theta_1 D^{-1/2} A D^{-1/2} x.
 $$
 
-Tie parameters with $\theta = \theta_0 = -\theta_1$ to get $\theta (I + D^{-1/2} A D^{-1/2}) x$. The operator $I + D^{-1/2} A D^{-1/2}$ has eigenvalues in $[0, 2]$, so stacking layers can explode or vanish; the **renormalisation trick** replaces it with $\tilde D^{-1/2} \tilde A \tilde D^{-1/2}$ where $\tilde A = A + I$ and $\tilde D$ is its degree matrix. With multi-channel features $H$ and weights $W$:
+Here $\theta_0$ and $\theta_1$ are the two filter parameters. The step from the middle to the right uses $L - I = -D^{-1/2} A D^{-1/2}$.
+
+Tie parameters with $\theta = \theta_0 = -\theta_1$ to get $\theta (I + D^{-1/2} A D^{-1/2}) x$. The operator $I + D^{-1/2} A D^{-1/2}$ has eigenvalues in $[0, 2]$, so stacking layers can explode or vanish (repeatedly multiplying by numbers up to 2 grows, by numbers near 0 shrinks). The **renormalisation trick** replaces it with $\tilde D^{-1/2} \tilde A \tilde D^{-1/2}$ where $\tilde A = A + I$ (add a self-loop to every node) and $\tilde D$ is its degree matrix. With multi-channel features $H$ and weights $W$:
 
 $$
 H^{(l+1)} = \sigma\left(\hat A H^{(l)} W^{(l)}\right), \qquad \hat A = \tilde D^{-1/2} \tilde A \tilde D^{-1/2}.
 $$
 
-Per node: $h_i' = \sigma\left(\sum_{j \in N(i) \cup \{i\}} \frac{1}{\sqrt{\tilde d_i \tilde d_j}} W h_j\right)$. The symmetric normalisation means a hub neighbour contributes less per edge, and a hub node receives a damped sum. Spectrally, $\hat A$ is a low-pass filter: it keeps smooth components and attenuates high-frequency ones. That single fact explains both why GCNs work on homophilous graphs and why they over-smooth.
+Here $H^{(l)}$ is the matrix of node representations at layer $l$ (one row per node), $W^{(l)}$ is the learned weight matrix of layer $l$, and $\sigma$ is a nonlinearity such as ReLU.
 
-### The message-passing view: GraphSAGE and GAT
+Per node:
 
-All modern GNNs fit one template. For layer $l$:
+$$
+h_i' = \sigma\left(\sum_{j \in N(i) \cup \{i\}} \frac{1}{\sqrt{\tilde d_i \tilde d_j}} W h_j\right)
+$$
+
+Here $N(i)$ is the set of neighbours of $i$ and $\tilde d_i$ is the degree of $i$ counting the self-loop. The symmetric normalisation means a hub neighbour contributes less per edge, and a hub node receives a damped sum.
+
+**A worked example.** Take a path of three nodes, 1 to 2 to 3. With self-loops the degrees are $\tilde d = (2, 3, 2)$, and
+
+$$
+\hat A \approx \begin{pmatrix} 0.5 & 0.408 & 0 \\ 0.408 & 0.333 & 0.408 \\ 0 & 0.408 & 0.5 \end{pmatrix}
+$$
+
+(for example $\hat A_{12} = 1/\sqrt{2 \times 3} \approx 0.408$). Now apply it to the rough, alternating signal $x = (1, -1, 1)$:
+
+- node 1: $0.5 \times 1 + 0.408 \times (-1) = 0.092$;
+- node 2: $0.408 - 0.333 + 0.408 = 0.483$;
+- node 3: $0.092$.
+
+The sign flips are gone after one step. Apply it instead to the smooth signal $x = (\sqrt 2, \sqrt 3, \sqrt 2) \approx (1.414, 1.732, 1.414)$: node 1 gets $0.5 \times 1.414 + 0.408 \times 1.732 \approx 1.414$, and the whole vector comes back unchanged. That smooth vector is the eigenvector of $\hat A$ with eigenvalue 1.
+
+**Why it matters.** Spectrally, $\hat A$ is a low-pass filter: it keeps smooth components and attenuates high-frequency ones. That single fact explains both why GCNs work on homophilous graphs (neighbours really are similar, so averaging removes noise) and why they over-smooth (average too many times and every node looks the same; see Section 8).
+
+### 5. The message-passing view: GraphSAGE and GAT
+
+**The idea in one sentence.** Almost every GNN layer does the same three things: each neighbour sends a message, the node aggregates the messages with an order-independent function, and the node updates its own vector from the old vector plus the aggregate.
+
+**Building intuition.** Picture each node as a person at a party. In each round, every person hears a short summary from each friend (message), pools what they heard (aggregate), and revises their own opinion (update). After two rounds, you have indirectly heard from friends of friends. That is a two-layer GNN.
+
+The diagram below shows one layer for one node.
+
+```mermaid
+flowchart LR
+    N1[Neighbour j1 vector] --> M[Message function psi]
+    N2[Neighbour j2 vector] --> M
+    N3[Neighbour j3 vector] --> M
+    M --> A[Aggregate: sum, mean, max or attention]
+    S[Own vector at layer l] --> U[Update function phi]
+    A --> U
+    U --> O[Own vector at layer l plus 1]
+```
+
+**The template.** All modern GNNs fit one template. For layer $l$:
 
 $$
 m_i^{(l)} = \mathrm{AGG}\left(\{\psi(h_i^{(l)}, h_j^{(l)}, e_{ij}) : j \in N(i)\}\right), \qquad h_i^{(l+1)} = \phi\left(h_i^{(l)}, m_i^{(l)}\right).
 $$
 
-The aggregator must be permutation-invariant (sum, mean, max, attention). Sum is the most expressive: GIN (Xu et al., 2019) shows sum aggregation with an injective update matches the 1-Weisfeiler-Lehman test, while mean and max cannot distinguish some multisets. In recsys this expressiveness argument matters less than degree robustness, and mean or degree-normalised sums usually win.
+Here $h_i^{(l)}$ is node $i$'s vector at layer $l$, $e_{ij}$ holds optional edge features (such as edge type or weight), $\psi$ builds a message from a neighbour, $\mathrm{AGG}$ combines the messages into $m_i^{(l)}$, and $\phi$ produces the new vector.
 
-**GraphSAGE** (Hamilton et al., 2017) made GNNs inductive and samplable:
+**Choosing the aggregator.** The aggregator must be permutation-invariant (sum, mean, max, attention), because neighbours have no natural order. Sum is the most expressive: GIN (Xu et al., 2019) shows sum aggregation with an injective update matches the 1-Weisfeiler-Lehman test (a classic algorithm for telling graphs apart by repeatedly hashing neighbour multisets), while mean and max cannot distinguish some multisets.
+
+A tiny example: node A has one neighbour with feature 1; node B has two neighbours, both with feature 1. Mean gives 1 for both and max gives 1 for both, so A and B look identical. Sum gives 1 and 2, so they differ.
+
+In recsys this expressiveness argument matters less than degree robustness, and mean or degree-normalised sums usually win. With sum, a user with 5,000 clicks gets a vector hundreds of times larger than a user with 10, which destabilises training.
+
+**GraphSAGE: inductive and samplable.** GraphSAGE (Hamilton et al., 2017) made GNNs inductive and samplable:
 
 $$
 h_i^{(l+1)} = \sigma\left(W^{(l)} \left[ h_i^{(l)} \,\Vert\, \mathrm{AGG}\left(\{h_j^{(l)} : j \in S(i)\}\right) \right]\right),
 $$
 
-with $S(i)$ a fixed-size uniform sample of neighbours, concatenation of self and neighbourhood (which preserves the node's own signal and partly resists over-smoothing), and optional L2 normalisation of outputs. Because the parameters are aggregation functions over features rather than per-node embeddings, a new node with features and a few edges gets an embedding immediately. This is the property that matters for cold-start items.
+Here $S(i)$ is a fixed-size uniform sample of neighbours, $\Vert$ is concatenation, and $W^{(l)}$ is the layer's weight matrix. Three design choices matter:
 
-**GAT** (Velickovic et al., 2018) learns edge weights:
+- **Sampling.** A fixed-size $S(i)$ bounds compute, whether the node has 3 neighbours or 3 million.
+- **Concatenation of self and neighbourhood**, which preserves the node's own signal and partly resists over-smoothing.
+- **Optional L2 normalisation of outputs**, which keeps vector lengths comparable.
+
+Because the parameters are aggregation functions over features rather than per-node embeddings, a new node with features and a few edges gets an embedding immediately. This is the property that matters for cold-start items. Compare with DeepWalk (Section 2), which must retrain to embed a new node. **Inductive** means "can embed nodes not seen in training"; **transductive** means it cannot.
+
+**GAT: learned edge weights.** GAT (Velickovic et al., 2018) learns edge weights:
 
 $$
 e_{ij} = \mathrm{LeakyReLU}\left(a^\top [W h_i \Vert W h_j]\right), \qquad \alpha_{ij} = \mathrm{softmax}_{j \in N(i)}(e_{ij}), \qquad h_i' = \sigma\left(\sum_j \alpha_{ij} W h_j\right),
 $$
 
-with multiple heads concatenated or averaged. Brody et al. (2022, GATv2) showed the original form computes only **static** attention: because $a$ is applied linearly before the nonlinearity, the ranking of neighbours $j$ is the same for every query node $i$. GATv2 moves the nonlinearity inside, $a^\top \mathrm{LeakyReLU}(W[h_i \Vert h_j])$, giving dynamic attention. In noisy engagement graphs, attention is useful for down-weighting accidental clicks, but in practice a well-chosen edge weight (dwell time, recency, debiased CTR) often captures most of the benefit at a fraction of the cost.
+Here $W$ is a shared projection, $a$ is a learned attention vector, $e_{ij}$ is a raw compatibility score, and $\alpha_{ij}$ are attention weights that sum to 1 over $i$'s neighbours. Multiple heads are concatenated or averaged.
 
-### PinSage: GNNs at billions of nodes
+**A subtle flaw: static attention.** Brody et al. (2022, GATv2) showed the original form computes only **static** attention: because $a$ is applied linearly before the nonlinearity, the ranking of neighbours $j$ is the same for every query node $i$. To see why, split $a$ into two halves, so $a^\top [W h_i \Vert W h_j] = a_1^\top W h_i + a_2^\top W h_j$. The first term is the same for all neighbours of $i$, and LeakyReLU is monotonic, so the order of neighbours is decided by $a_2^\top W h_j$ alone. If neighbour X beats neighbour Y for one node, it beats Y for every node. GATv2 moves the nonlinearity inside, $a^\top \mathrm{LeakyReLU}(W[h_i \Vert h_j])$, giving dynamic attention.
 
-PinSage (Ying et al., 2018) trained a GraphSAGE-style model on a Pinterest graph of about 3 billion nodes and 18 billion edges. The ideas that made it work are more important than the architecture:
+**Trade-offs.** In noisy engagement graphs, attention is useful for down-weighting accidental clicks, but in practice a well-chosen edge weight (dwell time, recency, debiased CTR) often captures most of the benefit at a fraction of the cost.
 
-1. **Importance-based neighbourhoods.** Instead of uniform neighbour sampling, run short random walks from each node and define its neighbourhood as the top-$T$ nodes by visit count (approximate PPR). This yields a fixed-size neighbourhood, can reach beyond one hop, filters noisy edges, and supplies **importance weights** used in a weighted-mean aggregator ("importance pooling"). The paper reports this was a large share of the gain.
-2. **Producer-consumer minibatching.** CPUs sample neighbourhoods and fetch features while GPUs run the model; the graph and features stay in CPU memory.
-3. **Max-margin loss with curriculum hard negatives.** Positives are item pairs from engagement (a user saved item $j$ right after engaging item $i$). The loss is $\max(0, z_q \cdot z_n - z_q \cdot z_p + \Delta)$. Random negatives are too easy at billions of items; hard negatives are items ranked roughly 2,000 to 5,000 by PPR from the query, related but not the positive. Training starts with random negatives only and adds hard negatives epoch by epoch (curriculum), because hard negatives from the start slow convergence.
-4. **MapReduce inference.** Naively computing each node's embedding from its own sampled computation tree recomputes the shared lower layers billions of times. Instead, compute layer 1 for all nodes in one MapReduce pass, join, compute layer 2 for all nodes, and so on: each node's representation per layer is computed once. Inference over billions of nodes then completes in hours on a cluster, and the embeddings are served through ANN like any two-tower item embedding.
+| Layer | Neighbour weights | Inductive | Main strength | Main cost |
+|---|---|---|---|---|
+| GCN | Fixed by degree | Yes with features, but full-graph by design | Simple low-pass filter | Needs whole neighbourhood |
+| GraphSAGE | Uniform over a sample | Yes | Bounded compute, cold start | Sampling variance |
+| GAT | Learned, static | Yes | Down-weights noisy edges | Extra compute per edge |
+| GATv2 | Learned, dynamic | Yes | Query-dependent weights | Same, slightly more |
+| GIN | Sum, injective update | Yes | Maximal 1-WL expressiveness | Sensitive to degree |
 
-The deeper lesson: PinSage succeeded because it reused the Pixie random-walk machinery for both neighbourhood construction and hard negative mining, and because inference was designed as a batch data job, not an online service.
+### 6. PinSage: GNNs at billions of nodes
 
-### LightGCN: subtracting the neural network
+**The idea in one sentence.** PinSage showed that a GraphSAGE-style model can run on a web-scale graph if you pick neighbours by random-walk importance, keep the graph on CPUs and the model on GPUs, mine hard negatives carefully, and run inference as a batch job.
+
+**Building intuition.** A naive GNN at Pinterest scale fails in four places: huge neighbourhoods, a graph too big for a GPU, negatives that teach nothing, and inference that repeats work billions of times. PinSage has one idea for each. PinSage (Ying et al., 2018) trained a GraphSAGE-style model on a Pinterest graph of about 3 billion nodes and 18 billion edges. The ideas that made it work are more important than the architecture.
+
+The diagram below shows how the pieces fit together.
+
+```mermaid
+flowchart TD
+    G[Pin-board graph in CPU memory] --> RW[Short random walks per node]
+    RW --> NB[Top T visited nodes as neighbourhood with importance weights]
+    RW --> HN[PPR rank 2000 to 5000 as hard negatives]
+    NB --> CPU[CPU workers sample and fetch features]
+    CPU --> GPU[GPU runs model with importance pooling]
+    HN --> L[Max-margin loss with curriculum]
+    GPU --> L
+    L --> MR[Layer-wise MapReduce inference]
+    MR --> ANN[Embeddings served through ANN]
+```
+
+**1. Importance-based neighbourhoods.** Instead of uniform neighbour sampling, run short random walks from each node and define its neighbourhood as the top-$T$ nodes by visit count (approximate PPR). This:
+
+- yields a fixed-size neighbourhood;
+- can reach beyond one hop;
+- filters noisy edges;
+- supplies **importance weights** used in a weighted-mean aggregator ("importance pooling"), so a neighbour visited 40 times counts more than one visited twice.
+
+The paper reports this was a large share of the gain.
+
+**2. Producer-consumer minibatching.** CPUs sample neighbourhoods and fetch features while GPUs run the model; the graph and features stay in CPU memory. The GPU never waits for graph access because the next batch is prepared while the current one trains.
+
+**3. Max-margin loss with curriculum hard negatives.** Positives are item pairs from engagement (a user saved item $j$ right after engaging item $i$). The loss is
+
+$$
+\max(0, \; z_q \cdot z_n - z_q \cdot z_p + \Delta)
+$$
+
+Here $z_q$ is the query item's embedding, $z_p$ the positive item's, $z_n$ a negative item's, and $\Delta$ the margin. The loss is zero once the positive beats the negative by at least $\Delta$.
+
+A worked example with $\Delta = 0.1$ and $z_q \cdot z_p = 0.8$:
+
+- a random negative with $z_q \cdot z_n = 0.1$ gives $\max(0, 0.1 - 0.8 + 0.1) = 0$: no loss, no gradient, nothing learned;
+- a hard negative with $z_q \cdot z_n = 0.75$ gives $\max(0, 0.75 - 0.8 + 0.1) = 0.05$: the model is pushed to separate them.
+
+Random negatives are too easy at billions of items. Hard negatives are items ranked roughly 2,000 to 5,000 by PPR from the query: related but not the positive. Training starts with random negatives only and adds hard negatives epoch by epoch (curriculum), because hard negatives from the start slow convergence.
+
+**4. MapReduce inference.** Naively computing each node's embedding from its own sampled computation tree recomputes the shared lower layers billions of times. Instead, compute layer 1 for all nodes in one MapReduce pass, join, compute layer 2 for all nodes, and so on: each node's representation per layer is computed once.
+
+A rough count shows the saving. With two layers and $T = 50$ neighbours, the naive approach needs, per node, 50 layer-2 inputs, each built from 50 layer-1 inputs: about $50 + 50 \times 50 = 2{,}550$ neighbour reads. The layer-wise approach needs 50 reads per node per layer, so 100. That is about 25 times less work, and the gap grows with depth. Inference over billions of nodes then completes in hours on a cluster, and the embeddings are served through ANN like any two-tower item embedding (see [ANN search and vector indexing](./07_ann_search_and_vector_indexing.md)).
+
+**The deeper lesson.** PinSage succeeded because it reused the Pixie random-walk machinery (Section 3) for both neighbourhood construction and hard negative mining, and because inference was designed as a batch data job, not an online service.
+
+### 7. LightGCN: subtracting the neural network
+
+**The idea in one sentence.** For collaborative filtering on ID embeddings, the best GCN is one with no weight matrices and no nonlinearities: just repeatedly average embeddings over the user-item graph and combine the layers.
+
+**Building intuition.** If your nodes have no content features, only IDs, then each node's starting vector is simply a learned row in an embedding table. A weight matrix applied on top of a freely learned vector adds nothing the table could not learn by itself. What the graph *does* add is smoothing: a user's vector is pulled towards the items they engaged, and those items' vectors towards their other users.
 
 NGCF (Wang et al., 2019) applied GCN-style propagation with feature transforms and nonlinearities to ID embeddings for collaborative filtering. LightGCN (He et al., 2020) ablated it and found that removing the per-layer weight matrices and activations improved recall substantially. The model becomes
 
@@ -147,68 +374,244 @@ $$
 e_u^{(k+1)} = \sum_{i \in N(u)} \frac{1}{\sqrt{|N(u)|}\sqrt{|N(i)|}} e_i^{(k)}, \qquad e_i^{(k+1)} = \sum_{u \in N(i)} \frac{1}{\sqrt{|N(i)|}\sqrt{|N(u)|}} e_u^{(k)},
 $$
 
-with final representation a layer combination $e_u = \sum_{k=0}^{K} \alpha_k e_u^{(k)}$, $\alpha_k = 1/(K+1)$ by default, score $e_u^\top e_i$, and BPR loss. The only trainable parameters are the layer-0 ID embeddings. In matrix form, with $\hat A$ the normalised bipartite adjacency (no self-loops),
+Here $e_u^{(k)}$ and $e_i^{(k)}$ are the user and item embeddings after $k$ propagation steps, $N(u)$ is the set of items user $u$ engaged, $N(i)$ is the set of users who engaged item $i$, and $|\cdot|$ counts them.
+
+The final representation is a layer combination
+
+$$
+e_u = \sum_{k=0}^{K} \alpha_k e_u^{(k)}, \qquad \alpha_k = \frac{1}{K+1} \text{ by default},
+$$
+
+with score $e_u^\top e_i$ and BPR loss (Bayesian personalised ranking: for each user, a pairwise logistic loss that pushes an engaged item's score above a sampled non-engaged item's score). The only trainable parameters are the layer-0 ID embeddings. In matrix form, with $\hat A$ the normalised bipartite adjacency (no self-loops),
 
 $$
 E = \sum_{k=0}^{K} \alpha_k \hat A^k E^{(0)}.
 $$
 
-Why removing parts helps:
+Here $E^{(0)}$ stacks all layer-0 user and item embeddings and $E$ the final ones.
+
+**A worked example.** User $u$ engaged two items. Item $i_1$ is popular within this tiny graph (4 users); item $i_2$ was engaged only by $u$. Let $e_{i_1}^{(0)} = (1, 0)$, $e_{i_2}^{(0)} = (0, 1)$ and $e_u^{(0)} = (0.2, 0.2)$.
+
+- Weight on $i_1$: $1/\sqrt{2 \times 4} \approx 0.354$. Weight on $i_2$: $1/\sqrt{2 \times 1} \approx 0.707$.
+- One propagation step: $e_u^{(1)} = 0.354\,(1, 0) + 0.707\,(0, 1) = (0.354, 0.707)$.
+- With $K = 1$ and $\alpha_0 = \alpha_1 = 0.5$: $e_u = 0.5\,(0.2, 0.2) + 0.5\,(0.354, 0.707) \approx (0.277, 0.454)$.
+
+The niche item pulls twice as hard as the popular one, which is the symmetric normalisation damping hubs. The layer-0 term keeps some of the user's own identity.
+
+**Why removing parts helps.**
 
 - **Inputs are IDs, not features.** A one-hot ID times an embedding table already is a free linear transform. Stacking $W^{(l)}$ on top adds nothing representationally, only parameters and optimisation difficulty. GCNs were designed for nodes with rich features where transforms and nonlinearities extract signal.
 - **Optimisation.** With BPR on sparse data, the extra layers overfit and train worse; the paper shows training loss is also lower for LightGCN, so it is not just regularisation.
 - **Layer combination** does three jobs: it mitigates over-smoothing (layer 0 keeps node-specific information), it lets different-hop signals contribute (1-hop is collaborative similarity, 2-hop is user-user or item-item similarity), and it behaves like a truncated personalised PageRank, $\sum_k \alpha_k \hat A^k$, as in APPNP (Klicpera et al., 2019).
 
-LightGCN is effectively matrix factorisation with a graph-smoothing regulariser on the embeddings. Gains over well-tuned MF are real on sparse academic benchmarks (Gowalla, Yelp, Amazon-Book) but shrink when MF or iALS is tuned carefully (Rendle et al., 2022, *Revisiting the Performance of iALS on Item Recommendation Benchmarks*). That debate is worth knowing.
+**A debate worth knowing.** LightGCN is effectively matrix factorisation with a graph-smoothing regulariser on the embeddings. Gains over well-tuned MF are real on sparse academic benchmarks (Gowalla, Yelp, Amazon-Book) but shrink when MF or iALS is tuned carefully (Rendle et al., 2022, *Revisiting the Performance of iALS on Item Recommendation Benchmarks*). In an interview, citing this shows you know that baselines are often under-tuned in papers.
 
-### Over-smoothing and over-squashing
+### 8. Over-smoothing and over-squashing
 
-**Over-smoothing.** Repeated application of $\hat A$ converges to its dominant eigenvector. For $\hat A = \tilde D^{-1/2} \tilde A \tilde D^{-1/2}$ on a connected non-bipartite graph, $\hat A^k x \to (u_1^\top x) u_1$ with $u_1 \propto \tilde D^{1/2} \mathbf{1}$. After normalising by degree, every node ends up with the same representation. A cleaner measure is the Dirichlet energy $\sum_{(i,j)} \Vert h_i/\sqrt{\tilde d_i} - h_j/\sqrt{\tilde d_j}\Vert^2$, which decays geometrically with depth at rate governed by the spectral gap. In small-world engagement graphs the diameter is tiny (often 4 to 6), so three or four layers already mix much of the graph. Remedies: residual or initial connections (APPNP, GCNII), layer combination (LightGCN, JK-Net), normalisation such as PairNorm, and simply staying at 2 to 3 layers.
+**The idea in one sentence.** Stacking many GNN layers fails in two different ways: representations of all nodes converge to the same thing (over-smoothing), and information from far away cannot squeeze through narrow parts of the graph (over-squashing).
 
-**Over-squashing** (Alon and Yahav, 2021; Topping et al., 2022) is a different failure. The $L$-hop receptive field grows exponentially, but its information must pass through fixed-width vectors and through bottleneck edges. The sensitivity $\partial h_i^{(L)}/\partial x_j$ is bounded by a term proportional to $(\hat A^L)_{ij}$, which is tiny for distant nodes reachable only through bridges. Topping et al. tie bottlenecks to negative Ricci curvature. Remedies: graph rewiring (add edges, for example PPR-based or curvature-based), virtual nodes, or graph transformers with global attention. Over-smoothing says representations become too similar; over-squashing says long-range information cannot arrive at all. More depth makes both worse.
+**Building intuition.** Over-smoothing is like repeatedly mixing paint: mix red and blue once and you can still tell which bucket was which; mix everything ten times and every bucket is the same purple. Over-squashing is like a game of telephone through a single bridge: two large groups connected by one person, who has to summarise everything one side knows into one short message for the other side.
 
-### Scaling: sampling, clustering, precomputation
+**Over-smoothing.** Repeated application of $\hat A$ converges to its dominant eigenvector. For $\hat A = \tilde D^{-1/2} \tilde A \tilde D^{-1/2}$ on a connected non-bipartite graph,
 
-Full-batch GCN needs $\hat A$ and all activations in memory: infeasible beyond tens of millions of nodes. Minibatch training of $L$ layers on node $i$ needs its $L$-hop neighbourhood, which explodes: with average degree 100 and $L = 3$, $10^6$ nodes per seed. Three families of fixes:
+$$
+\hat A^k x \to (u_1^\top x)\, u_1, \qquad u_1 \propto \tilde D^{1/2} \mathbf{1}
+$$
 
-- **Neighbour sampling** (GraphSAGE, PinSage). Fan-outs $(s_1, \ldots, s_L)$ bound the tree at $\prod_l s_l$ leaves. With $(25, 10)$, at most 250 two-hop nodes per seed; a 1,024-seed batch touches up to about 280,000 node feature rows. Variance from sampling acts partly as regularisation. Layer-wise samplers (FastGCN, LADIES) sample per layer instead of per node to avoid the multiplicative blow-up.
-- **Subgraph training** (Cluster-GCN, Chiang et al., 2019; GraphSAINT, Zeng et al., 2020). Partition the graph with METIS into dense clusters, train full GCN on a random union of a few clusters per step. Cost is linear in edges inside the batch; between-cluster edges are dropped, which biases the estimate, hence the random union of clusters to restore some of them. GraphSAINT samples subgraphs and applies normalisation corrections for unbiasedness.
-- **Precomputed propagation** (SGC, Wu et al., 2019; SIGN, Frasca et al., 2020). If the propagation is linear, precompute $X, \hat A X, \hat A^2 X, \ldots$ once with sparse matrix multiplies in a batch job, then train an MLP on the concatenation. Training becomes ordinary tabular minibatching with no graph access. SIGN also allows different operators (PPR, triangle-based adjacency). LightGCN-style models fall in this family when features are fixed. This is the most production-friendly approach and often loses little.
+Here $u_1$ is the eigenvector with eigenvalue 1 (normalised to length 1), $\mathbf{1}$ is the all-ones vector, and $u_1^\top x$ is how much of $x$ lies along $u_1$. After normalising by degree, every node ends up with the same representation.
 
-For serving, the same choices recur: online k-hop sampling at request time is expensive and tail-latency dangerous; the common pattern is batch inference of node embeddings (MapReduce, as in PinSage) plus ANN, with inductive updates for new nodes.
+Continue the three-node path from Section 4, with $\tilde d = (2, 3, 2)$ and $x = (1, -1, 1)$. The limit is proportional to $\sqrt{\tilde d}$, and dividing each node's value by $\sqrt{\tilde d_i}$ gives the same number for every node: $(1 \cdot \sqrt 2 - 1 \cdot \sqrt 3 + 1 \cdot \sqrt 2)/7 \approx 0.157$ at nodes 1, 2 and 3. All the original information about which node had which sign is gone.
 
-A few numbers to keep in your head when sizing a graph platform. A graph of 1 billion nodes and 20 billion edges stored as CSR with 4-byte neighbour ids is about 80 GB of adjacency, small enough for one large-memory machine (which is why Pixie can be single-node). Node features are usually the bigger problem: 1 billion nodes with 256 fp16 features is 512 GB, so features live in a sharded feature store or are compressed (product quantisation, hashed ids). In distributed GNN training (DistDGL, PyG with a remote feature store, AliGraph, GraphLearn), the bottleneck is almost never GPU FLOPs; it is feature fetching across the network for sampled neighbourhoods. The standard mitigations are graph partitioning that keeps most sampled neighbours local, caching the features of high-degree nodes (they appear in most sampled neighbourhoods, so a small cache gives a high hit rate), and pipelining sampling with compute as PinSage did.
+A cleaner measure is the Dirichlet energy
 
-### Heterogeneous graphs: metapaths, R-GCN, HGT
+$$
+\sum_{(i,j)} \left\Vert \frac{h_i}{\sqrt{\tilde d_i}} - \frac{h_j}{\sqrt{\tilde d_j}} \right\Vert^2
+$$
 
-Real recsys graphs have multiple node types (user, item, query, creator, advertiser) and edge types (click, purchase, follow, authored, bids-on). Treating them as one homogeneous graph mixes semantics: a "follow" edge and a "purchase" edge should not share weights.
+summed over edges $(i, j)$. It measures how different neighbours are; it decays geometrically with depth at a rate governed by the spectral gap (the distance between the top eigenvalue and the next one). In small-world engagement graphs the diameter is tiny (often 4 to 6), so three or four layers already mix much of the graph.
 
-**Metapaths.** A metapath is a typed path schema, such as User-Item-User (users who engaged the same item) or User-Item-Creator-Item (items by creators of items you engaged). metapath2vec (Dong et al., 2017) runs walks constrained to a metapath and trains skip-gram with type-aware negative sampling. HAN (Wang et al., 2019) applies node-level attention within each metapath-induced graph and semantic-level attention across metapaths. Metapaths encode domain knowledge cheaply and are interpretable, but someone has to choose them, and the number of plausible metapaths grows combinatorially.
+Remedies for over-smoothing:
 
-**R-GCN** (Schlichtkrull et al., 2018) gives each relation its own transform:
+- residual or initial connections (APPNP, GCNII), which feed the original features back in at every layer;
+- layer combination (LightGCN, JK-Net), which keeps early-layer outputs in the final vector;
+- normalisation such as PairNorm, which keeps the total pairwise distance between nodes constant;
+- simply staying at 2 to 3 layers.
+
+**Over-squashing.** Over-squashing (Alon and Yahav, 2021; Topping et al., 2022) is a different failure. The $L$-hop receptive field grows exponentially, but its information must pass through fixed-width vectors and through bottleneck edges. The sensitivity
+
+$$
+\frac{\partial h_i^{(L)}}{\partial x_j}
+$$
+
+(how much node $i$'s output after $L$ layers changes when node $j$'s input changes) is bounded by a term proportional to $(\hat A^L)_{ij}$, which is tiny for distant nodes reachable only through bridges. Topping et al. tie bottlenecks to negative Ricci curvature, a geometric measure that is negative on edges like bridges where neighbourhoods do not overlap. Remedies: graph rewiring (add edges, for example PPR-based or curvature-based), virtual nodes (one extra node connected to everyone), or graph transformers with global attention.
+
+The diagram below contrasts the two failures.
+
+```mermaid
+flowchart TD
+    D[More GNN layers] --> OS[Over-smoothing]
+    D --> OQ[Over-squashing]
+    OS --> OS1[Repeated averaging, low-pass filter]
+    OS1 --> OS2[All node vectors become similar]
+    OQ --> OQ1[Exponential receptive field through narrow bridges]
+    OQ1 --> OQ2[Distant signal never arrives]
+    OS2 --> F1[Fix: residuals, layer combination, PairNorm, shallow]
+    OQ2 --> F2[Fix: rewiring, virtual nodes, global attention]
+```
+
+**A common confusion.** Over-smoothing says representations become too similar; over-squashing says long-range information cannot arrive at all. More depth makes both worse, but the fixes differ: residuals help smoothing yet do nothing for a bottleneck, while rewiring helps the bottleneck and can make smoothing worse.
+
+### 9. Scaling: sampling, clustering, precomputation
+
+**The idea in one sentence.** GNN training at scale is limited by the size of multi-hop neighbourhoods and by feature fetching, and there are three families of fixes: sample neighbours, train on subgraphs, or precompute the propagation once and train an ordinary MLP.
+
+**Building intuition.** Full-batch GCN needs $\hat A$ and all activations in memory: infeasible beyond tens of millions of nodes. Minibatch training of $L$ layers on node $i$ needs its $L$-hop neighbourhood, which explodes: with average degree 100 and $L = 3$, $10^6$ nodes per seed (a **seed** is a node whose embedding is being trained in the batch). Three families of fixes follow.
+
+**Neighbour sampling (GraphSAGE, PinSage).** Fan-outs $(s_1, \ldots, s_L)$ bound the tree at $\prod_l s_l$ leaves, where $s_l$ is the number of neighbours sampled at hop $l$. With $(25, 10)$, at most $25 \times 10 = 250$ two-hop nodes per seed. Counting the seed, its 25 one-hop and its 250 two-hop nodes, a 1,024-seed batch touches up to $1{,}024 \times 276 \approx 280{,}000$ node feature rows. Variance from sampling acts partly as regularisation. Layer-wise samplers (FastGCN, LADIES) sample per layer instead of per node to avoid the multiplicative blow-up.
+
+**Subgraph training (Cluster-GCN, Chiang et al., 2019; GraphSAINT, Zeng et al., 2020).** Partition the graph with METIS (a standard graph-partitioning tool that minimises edges cut between parts) into dense clusters, and train full GCN on a random union of a few clusters per step. Cost is linear in edges inside the batch; between-cluster edges are dropped, which biases the estimate, hence the random union of clusters to restore some of them. GraphSAINT samples subgraphs and applies normalisation corrections for unbiasedness.
+
+**Precomputed propagation (SGC, Wu et al., 2019; SIGN, Frasca et al., 2020).** If the propagation is linear, precompute $X, \hat A X, \hat A^2 X, \ldots$ once with sparse matrix multiplies in a batch job, then train an MLP on the concatenation. Here $X$ is the node feature matrix and $\hat A^k X$ is features smoothed over $k$ hops. Training becomes ordinary tabular minibatching with no graph access. SIGN also allows different operators (PPR, triangle-based adjacency). LightGCN-style models fall in this family when features are fixed. This is the most production-friendly approach and often loses little.
+
+The diagram below shows the precomputation pattern.
+
+```mermaid
+flowchart LR
+    X[Node features X] --> P1[Batch job: sparse multiplies]
+    A[Normalised adjacency] --> P1
+    P1 --> F[Concatenate X, AX, A2X, A3X per node]
+    F --> T[Store as a feature table]
+    T --> M[Train plain MLP with ordinary minibatches]
+    M --> E[Node embeddings or predictions]
+```
+
+The table below compares the three families.
+
+| Family | Examples | Graph access during training | Bias | Production fit |
+|---|---|---|---|---|
+| Neighbour sampling | GraphSAGE, PinSage, FastGCN, LADIES | Every step | Unbiased but noisy | Good, needs a sampling service |
+| Subgraph training | Cluster-GCN, GraphSAINT | Every step, local | Dropped cross-cluster edges unless corrected | Medium |
+| Precomputed propagation | SGC, SIGN | None after precompute | Linear propagation only | Best |
+
+**Serving.** For serving, the same choices recur: online k-hop sampling at request time is expensive and tail-latency dangerous; the common pattern is batch inference of node embeddings (MapReduce, as in PinSage) plus ANN, with inductive updates for new nodes (Section 17 covers this in detail).
+
+**Sizing numbers to keep in your head.**
+
+- **Adjacency.** A graph of 1 billion nodes and 20 billion edges stored as CSR (compressed sparse row: one array of neighbour ids plus one offset per node) with 4-byte neighbour ids is about $20 \times 10^9 \times 4 = 80$ GB of adjacency, small enough for one large-memory machine (which is why Pixie can be single-node).
+- **Features.** Node features are usually the bigger problem: 1 billion nodes with 256 fp16 features is $10^9 \times 256 \times 2$ bytes $= 512$ GB, so features live in a sharded feature store or are compressed (product quantisation, hashed ids).
+- **The real bottleneck.** In distributed GNN training (DistDGL, PyG with a remote feature store, AliGraph, GraphLearn), the bottleneck is almost never GPU FLOPs; it is feature fetching across the network for sampled neighbourhoods.
+
+The standard mitigations are graph partitioning that keeps most sampled neighbours local, caching the features of high-degree nodes (they appear in most sampled neighbourhoods, so a small cache gives a high hit rate), and pipelining sampling with compute as PinSage did. See [Recsys training infrastructure](./35_recsys_training_infrastructure.md) for the wider training-platform view.
+
+### 10. Heterogeneous graphs: metapaths, R-GCN, HGT
+
+**The idea in one sentence.** When a graph has several node and edge types, give each type its own parameters or its own walk pattern, so that a "follow" and a "purchase" are not treated as the same thing.
+
+**Building intuition.** Real recsys graphs have multiple node types (user, item, query, creator, advertiser) and edge types (click, purchase, follow, authored, bids-on). Treating them as one homogeneous graph mixes semantics: a "follow" edge and a "purchase" edge should not share weights. Following a creator says "I want to see more from this person"; buying a blender says nothing about wanting more blenders.
+
+The diagram below shows a small heterogeneous schema and two metapaths over it.
+
+```mermaid
+flowchart LR
+    U[User] -->|clicks or buys| I[Item]
+    C[Creator] -->|authored| I
+    U -->|follows| C
+    Q[Query] -->|clicked result| I
+    A[Advertiser] -->|bids on| Q
+```
+
+**Metapaths.** A metapath is a typed path schema, such as User-Item-User (users who engaged the same item) or User-Item-Creator-Item (items by creators of items you engaged). In the schema above, User-Item-Creator-Item reads: from a user, go to an item they bought, then to its creator, then to another item by that creator.
+
+- **metapath2vec** (Dong et al., 2017) runs walks constrained to a metapath and trains skip-gram with type-aware negative sampling (negatives are drawn from the same node type as the positive).
+- **HAN** (Wang et al., 2019) applies node-level attention within each metapath-induced graph and semantic-level attention across metapaths, so it learns which metapaths matter most.
+
+Metapaths encode domain knowledge cheaply and are interpretable, but someone has to choose them, and the number of plausible metapaths grows combinatorially.
+
+**R-GCN: one transform per relation.** R-GCN (Schlichtkrull et al., 2018) gives each relation its own transform:
 
 $$
 h_i^{(l+1)} = \sigma\left(W_0^{(l)} h_i^{(l)} + \sum_{r \in R} \sum_{j \in N_r(i)} \frac{1}{c_{i,r}} W_r^{(l)} h_j^{(l)}\right).
 $$
 
-With hundreds of relations (a knowledge graph), per-relation matrices overfit and blow up parameter count, so R-GCN uses **basis decomposition** $W_r = \sum_{b=1}^{B} a_{rb} V_b$ (relations share $B$ bases with relation-specific coefficients) or block-diagonal decomposition.
+Here $R$ is the set of relation types, $N_r(i)$ the neighbours of $i$ under relation $r$, $c_{i,r}$ a normalising constant (often $|N_r(i)|$), $W_r^{(l)}$ the weight matrix for relation $r$, and $W_0^{(l)}$ a self-connection weight.
 
-**HGT** (Hu et al., 2020) is a heterogeneous transformer: keys, queries and values are projected with node-type-specific matrices, and attention includes an edge-type-specific matrix, $\mathrm{ATT}(i, j) \propto \left(K_{\tau(j)} h_j\right)^\top W^{\mathrm{ATT}}_{\phi(e)} \left(Q_{\tau(i)} h_i\right)$, plus a relative temporal encoding of edge timestamps. Parameters scale with the number of types, not the number of metapaths, and the model learns which implicit metapaths matter.
+With hundreds of relations (a knowledge graph), per-relation matrices overfit and blow up parameter count, so R-GCN uses **basis decomposition**
 
-Production judgement: start with a small set of edge types and type-specific projections (R-GCN-style with basis sharing); add attention only if edge-type mixtures vary sharply across nodes. Heterogeneity also complicates sampling: sample per edge type with separate fan-outs, otherwise the dominant edge type (clicks) crowds out the rare but informative one (purchases).
+$$
+W_r = \sum_{b=1}^{B} a_{rb} V_b
+$$
 
-### Temporal graphs: snapshots, TGAT and TGN
+where relations share $B$ basis matrices $V_b$ with relation-specific scalar coefficients $a_{rb}$, or block-diagonal decomposition.
+
+**A worked parameter count.** With 200 relations and hidden size 128, full per-relation matrices need $200 \times 128 \times 128 = 3{,}276{,}800$ parameters per layer. With $B = 10$ bases you need $10 \times 128 \times 128 = 163{,}840$ for the bases plus $200 \times 10 = 2{,}000$ coefficients, about 166,000 in total: roughly 20 times fewer. Rare relations also borrow strength from common ones through the shared bases.
+
+**HGT: a heterogeneous transformer.** HGT (Hu et al., 2020) projects keys, queries and values with node-type-specific matrices, and attention includes an edge-type-specific matrix:
+
+$$
+\mathrm{ATT}(i, j) \propto \left(K_{\tau(j)} h_j\right)^\top W^{\mathrm{ATT}}_{\phi(e)} \left(Q_{\tau(i)} h_i\right)
+$$
+
+Here $\tau(i)$ is the type of node $i$, $\phi(e)$ the type of edge $e$, $K_{\tau}$ and $Q_{\tau}$ are key and query projections for that node type, and $W^{\mathrm{ATT}}_{\phi(e)}$ is a learned matrix for that edge type. HGT also adds a relative temporal encoding of edge timestamps. Parameters scale with the number of types, not the number of metapaths, and the model learns which implicit metapaths matter.
+
+| Approach | Who decides what matters | Parameters scale with | Strength | Weakness |
+|---|---|---|---|---|
+| metapath2vec, HAN | Human picks metapaths | Number of metapaths | Interpretable, cheap | Combinatorial choice |
+| R-GCN with bases | Learned per relation | Number of relations, shared bases | Simple, robust | No per-node mixing |
+| HGT | Learned attention | Number of node and edge types | Learns implicit metapaths | Costlier, harder to tune |
+
+**Production judgement.** Start with a small set of edge types and type-specific projections (R-GCN-style with basis sharing); add attention only if edge-type mixtures vary sharply across nodes. Heterogeneity also complicates sampling: sample per edge type with separate fan-outs, otherwise the dominant edge type (clicks) crowds out the rare but informative one (purchases). If a user has 1,000 clicks and 5 purchases and you sample 20 neighbours uniformly, you expect $20 \times 5 / 1{,}005 \approx 0.1$ purchases in the sample; with a separate purchase fan-out of 5, you keep all five.
+
+### 11. Temporal graphs: snapshots, TGAT and TGN
+
+**The idea in one sentence.** Engagement graphs are streams of timestamped events, so you either cut them into periodic snapshots or model each event in continuous time, and in both cases you must never let the model see the future.
+
+**Building intuition.** A user's taste on Monday morning depends on what they did on Sunday night, not on what they will do on Tuesday. A static graph flattens three years of clicks into one picture and loses that ordering. Temporal graph models keep it.
 
 Engagement graphs are event streams, not static objects. Two modelling choices:
 
 - **Discrete-time snapshots.** Build a graph per day, run a GNN per snapshot, and model evolution with an RNN over snapshot embeddings (EvolveGCN and relatives). Simple, compatible with batch pipelines, but loses intra-snapshot ordering and lags by one snapshot.
-- **Continuous-time dynamic graphs.** Treat each interaction $(u, v, t, e)$ as an event. TGAT (Xu et al., 2020) uses attention over temporal neighbours with a functional time encoding $\Phi(\Delta t) = [\cos(\omega_1 \Delta t + b_1), \ldots, \cos(\omega_d \Delta t + b_d)]$. TGN (Rossi et al., 2020) generalises it with a per-node **memory** $s_i(t)$ updated by a GRU whenever $i$ participates in an event, from a message built from both endpoints' memories, the time gap and the edge features; an embedding module then attends over recent temporal neighbours on top of the memory.
+- **Continuous-time dynamic graphs.** Treat each interaction $(u, v, t, e)$ as an event: user or node $u$ interacted with $v$ at time $t$ with edge features $e$.
 
-The critical rule in temporal GNNs is **no information from the future**: when predicting an event at time $t$, sampled neighbours and memories must only reflect events strictly before $t$. TGN's training processes batches in time order and updates memory with a batch's events only after predicting them, which introduces a staleness within a batch (larger batches are faster but stale). In recsys, a TGN-style memory is conceptually close to a streaming user state (see [User modeling and embeddings](./13_user_modeling_and_embeddings.md)): the main argument for the graph version is that item and creator nodes also carry evolving memory, so a creator's sudden trend propagates to their audiences within minutes.
+**TGAT.** TGAT (Xu et al., 2020) uses attention over temporal neighbours with a functional time encoding
 
-Many production teams get most of the temporal benefit more cheaply: time-decayed edge weights, recency-bounded neighbour sampling ("only edges in the last 30 days"), and a sequence model for the user side with a static graph embedding for items.
+$$
+\Phi(\Delta t) = [\cos(\omega_1 \Delta t + b_1), \ldots, \cos(\omega_d \Delta t + b_d)]
+$$
 
-### Graph candidate generation and People You May Know
+Here $\Delta t$ is how long ago a neighbour interaction happened, and the frequencies $\omega_k$ and phases $b_k$ are learned. Like positional encodings in transformers, low frequencies capture "weeks ago versus months ago" and high frequencies capture "seconds ago versus minutes ago".
+
+**TGN.** TGN (Rossi et al., 2020) generalises TGAT with a per-node **memory** $s_i(t)$, a vector summarising node $i$'s history. The memory is updated by a GRU whenever $i$ participates in an event, from a message built from both endpoints' memories, the time gap and the edge features; an embedding module then attends over recent temporal neighbours on top of the memory.
+
+The diagram below shows how one event flows through TGN.
+
+```mermaid
+flowchart LR
+    E[New event: u, v, time, features] --> P[Predict using memories from before this time]
+    P --> L[Loss on the event]
+    E --> MS[Message from both memories, time gap, edge features]
+    MS --> G[GRU updates memory of u and v]
+    G --> MEM[Node memory store]
+    MEM --> EMB[Embedding module attends over recent neighbours]
+    EMB --> P
+```
+
+**The critical rule: no information from the future.** When predicting an event at time $t$, sampled neighbours and memories must only reflect events strictly before $t$. If you are predicting a click at 10:00, a neighbour interaction at 09:55 is allowed; one at 10:05 is leakage, even if it sits in the same training batch.
+
+TGN's training processes batches in time order and updates memory with a batch's events only after predicting them, which introduces a staleness within a batch (larger batches are faster but stale). For example, with a batch of 200 events, the 150th event is predicted with memories that do not yet include events 1 to 149 of the same batch.
+
+**Relation to user modelling.** In recsys, a TGN-style memory is conceptually close to a streaming user state (see [User modeling and embeddings](./13_user_modeling_and_embeddings.md)): the main argument for the graph version is that item and creator nodes also carry evolving memory, so a creator's sudden trend propagates to their audiences within minutes.
+
+**The cheaper path.** Many production teams get most of the temporal benefit more cheaply:
+
+- time-decayed edge weights (for example, an edge's weight halves every 14 days);
+- recency-bounded neighbour sampling ("only edges in the last 30 days");
+- a sequence model for the user side with a static graph embedding for items.
+
+### 12. Graph candidate generation and People You May Know
+
+**The idea in one sentence.** Link prediction asks which edges will appear next, and in production it is a recsys funnel: cheap structural heuristics and embeddings generate candidates, and a pairwise ranker trained on suggestion acceptances picks the final list.
+
+**Building intuition.** If Alice and Bob have 12 mutual friends, they probably know each other. That one observation, counting shared neighbours, is surprisingly hard to beat. The refinements are about which shared neighbours count most and how to do it for a billion users.
 
 Link prediction asks: given the graph at time $t$, which edges will appear after $t$? It powers PYMK, follow recommendations, item-to-item retrieval and "users like you" candidate sources.
 
@@ -217,10 +620,26 @@ Link prediction asks: given the graph at time $t$, which edges will appear after
 - Common neighbours: $\mathrm{CN}(u,v) = |N(u) \cap N(v)|$.
 - Jaccard: $|N(u) \cap N(v)| / |N(u) \cup N(v)|$.
 - Adamic-Adar: $\mathrm{AA}(u,v) = \sum_{w \in N(u) \cap N(v)} \frac{1}{\log |N(w)|}$. A shared friend who has 20 friends is far more informative than a shared "friend" who is a celebrity with 10 million followers; the log damps hubs.
-- Resource allocation: $\sum_{w} 1/|N(w)|$, a harsher hub penalty that often beats Adamic-Adar on social graphs.
-- Katz index: $\sum_{l \ge 1} \beta^l (A^l)_{uv}$, all paths, geometrically discounted; personalised PageRank is the random-walk analogue.
+- Resource allocation: $\sum_{w} 1/|N(w)|$ over the same shared neighbours, a harsher hub penalty that often beats Adamic-Adar on social graphs.
+- Katz index: $\sum_{l \ge 1} \beta^l (A^l)_{uv}$, all paths, geometrically discounted; here $(A^l)_{uv}$ counts paths of length $l$ from $u$ to $v$ and $\beta < 1$ shrinks long paths. Personalised PageRank is the random-walk analogue.
 
-On the OGB link-prediction leaderboards (Hu et al., 2020) such heuristics remain surprisingly competitive, and the best learned methods for link prediction explicitly inject pairwise structural features. That is because plain node-embedding GNNs compute $h_u$ and $h_v$ independently and score $h_u^\top h_v$; they cannot count common neighbours between $u$ and $v$, and two automorphic nodes get identical embeddings even if one is adjacent to the target and the other is not. SEAL (Zhang and Chen, 2018) fixes this by running a GNN on the enclosing subgraph around the pair with node labels encoding distance to both endpoints; NBFNet and ELPH/BUDDY (Chamberlain et al., 2023) recover pairwise features more efficiently. The trade-off is the classic one: pairwise models are cross-encoders (accurate, cannot be indexed for ANN), node-embedding models are bi-encoders (indexable, less accurate).
+**A worked example.** Alice has 50 friends, Bob has 30, and they share two: Wen, who has 20 friends, and a celebrity with 10 million followers.
+
+| Heuristic | Calculation | Value |
+|---|---|---|
+| Common neighbours | two shared | 2 |
+| Jaccard | $2 / (50 + 30 - 2)$ | 0.026 |
+| Adamic-Adar | $1/\ln 20 + 1/\ln 10^7 = 0.334 + 0.062$ | 0.396 |
+| Resource allocation | $1/20 + 1/10^7$ | 0.0500001 |
+
+Adamic-Adar gives Wen more than five times the weight of the celebrity; resource allocation gives Wen half a million times more. Both say "this pair is linked through Wen", which is the right reading.
+
+**Why learned models struggle here.** On the OGB link-prediction leaderboards (Hu et al., 2020) such heuristics remain surprisingly competitive, and the best learned methods for link prediction explicitly inject pairwise structural features. That is because plain node-embedding GNNs compute $h_u$ and $h_v$ independently and score $h_u^\top h_v$; they cannot count common neighbours between $u$ and $v$, and two automorphic nodes (nodes that look identical under some symmetry of the graph) get identical embeddings even if one is adjacent to the target and the other is not.
+
+- **SEAL** (Zhang and Chen, 2018) fixes this by running a GNN on the enclosing subgraph around the pair with node labels encoding distance to both endpoints.
+- **NBFNet** and **ELPH/BUDDY** (Chamberlain et al., 2023) recover pairwise features more efficiently.
+
+The trade-off is the classic one: pairwise models are cross-encoders (accurate, cannot be indexed for ANN), node-embedding models are bi-encoders (indexable, less accurate). See [Cross-encoders, late interaction and distillation](./08_cross_encoders_late_interaction_and_distillation.md) for the same trade-off in text retrieval.
 
 **The production PYMK funnel** therefore looks like the rest of recsys (see [Recommender systems end to end](./14_recommender_systems_end_to_end.md)):
 
@@ -236,20 +655,36 @@ flowchart LR
     R --> P[Policy filters privacy and blocks]
 ```
 
-Friends-of-friends (FoF) generation is the workhorse, but computing it for every user is the expensive part: a user with 500 friends each having 500 friends yields 250,000 two-hop paths. Production systems cap per-intermediate fan-out, prioritise intermediates by tie strength, and precompute FoF in batch with incremental updates for new edges. The ranker uses pairwise features (common neighbour counts, Adamic-Adar, shared groups, interaction recency, embedding similarity) and is trained on impressions of PYMK suggestions with accept/connect labels, not on raw future edges, because the product objective is acceptance of a suggestion.
+Friends-of-friends (FoF) generation is the workhorse, but computing it for every user is the expensive part: a user with 500 friends each having 500 friends yields $500 \times 500 = 250{,}000$ two-hop paths. Production systems cap per-intermediate fan-out, prioritise intermediates by tie strength, and precompute FoF in batch with incremental updates for new edges. The ranker uses pairwise features (common neighbour counts, Adamic-Adar, shared groups, interaction recency, embedding similarity) and is trained on impressions of PYMK suggestions with accept/connect labels, not on raw future edges, because the product objective is acceptance of a suggestion.
 
 **Negative sampling for link prediction** determines what the model learns:
 
 - Uniform random node pairs are trivially easy (most are far apart); models trained on them learn "degree and distance", which heuristics already know.
-- Degree-proportional negatives (corrupting an endpoint with probability $\propto d^{0.75}$, as in word2vec) stop the model from just scoring popularity.
+- Degree-proportional negatives (corrupting an endpoint with probability $\propto d^{0.75}$, as in word2vec, where $d$ is the node's degree) stop the model from just scoring popularity.
 - Hard negatives: 2- or 3-hop non-neighbours, or high-PPR non-edges (PinSage's rank 2,000 to 5,000 trick). Beware false negatives: a 2-hop non-edge in a social graph is often a future edge, so a fraction of "hard negatives" are actually unlabelled positives.
 - For PYMK specifically, the best negatives are impressed-but-not-accepted suggestions; they match the serving distribution.
 
-Social graphs add constraints that interviews love: reciprocity (if $A$ follows $B$, $B$ following $A$ is highly likely and trivially predictable, so exclude reverse edges or treat them separately), privacy (do not surface a hidden connection through recommendations; contact-book-derived candidates may need consent), and harm (do not recommend an abuser to a victim through a shared contact). These are policy filters, but the Staff answer names them unprompted.
+**Constraints interviews love.** Social graphs add constraints that interviews love, and the Staff answer names them unprompted:
 
-### Knowledge graph embeddings: TransE to RotatE
+- **Reciprocity.** If $A$ follows $B$, $B$ following $A$ is highly likely and trivially predictable, so exclude reverse edges or treat them separately.
+- **Privacy.** Do not surface a hidden connection through recommendations; contact-book-derived candidates may need consent.
+- **Harm.** Do not recommend an abuser to a victim through a shared contact.
 
-A knowledge graph is a set of triples $(h, r, t)$: (Inception, directed_by, Christopher_Nolan). KG embedding learns vectors so that a scoring function $f(h, r, t)$ is high for true triples. Training uses negative triples made by corrupting the head or tail, with a margin or logistic loss and, in RotatE, **self-adversarial negative sampling** that weights each negative by its current model score (softmax with temperature), so hard negatives dominate the gradient.
+These are policy filters (see [Responsible AI, fairness and LLM security](./33_responsible_ai_fairness_and_llm_security.md)).
+
+### 13. Knowledge graph embeddings: TransE to RotatE
+
+**The idea in one sentence.** Knowledge graph embeddings give every entity a vector and every relation a geometric operation (a translation, a scaling or a rotation), chosen so that applying the relation to the head entity lands near the tail entity for true facts.
+
+**Building intuition.** A knowledge graph is a set of triples $(h, r, t)$: head, relation, tail. For example, (Inception, directed_by, Christopher_Nolan). KG embedding learns vectors so that a scoring function $f(h, r, t)$ is high for true triples. The simplest idea, TransE, says: the vector for Inception plus the vector for directed_by should land close to the vector for Christopher_Nolan, much as "king minus man plus woman" lands near "queen" in word embeddings.
+
+A tiny example in two dimensions: let Paris $= (1, 0)$, capital_of $= (0, 1)$ and France $= (1, 1)$. Then Paris plus capital_of $= (1, 1)$, exactly France, so the TransE score $-\Vert h + r - t\Vert$ is 0, the best possible. For a false triple with Germany $= (3, 1)$, the score is $-\Vert (1,1) - (3,1)\Vert = -2$.
+
+**Training.** Training uses negative triples made by corrupting the head or tail (replace Christopher_Nolan with a random entity), with a margin or logistic loss. RotatE adds **self-adversarial negative sampling**, which weights each negative by its current model score (softmax with temperature), so hard negatives dominate the gradient.
+
+For example, three negatives with current scores 2, 0 and $-2$ and temperature 1 get weights $e^2, e^0, e^{-2}$ divided by their sum $8.52$: about 0.87, 0.12 and 0.02. The negative the model currently finds most plausible gets almost all the attention.
+
+**The model family.**
 
 | Model | Score | Relation patterns it can model |
 |---|---|---|
@@ -258,15 +693,49 @@ A knowledge graph is a set of triples $(h, r, t)$: (Inception, directed_by, Chri
 | ComplEx | $\mathrm{Re}\langle h, r, \bar t \rangle$ in $\mathbb{C}^d$ | Symmetry, antisymmetry, inversion; not composition |
 | RotatE | $-\Vert h \circ r - t \Vert$, unit-modulus $r$ in $\mathbb{C}^d$ | Symmetry, antisymmetry, inversion, composition |
 
-Why TransE fails on symmetry: if $h + r \approx t$ and $t + r \approx h$, adding gives $2r \approx 0$, so $r \approx 0$ and $h \approx t$, collapsing the two entities. Why it fails on 1-to-N relations: if (Nolan, directed, Inception) and (Nolan, directed, Interstellar) both hold, then Inception $\approx$ Interstellar $\approx$ Nolan $+ r$, so all films by a director collapse together. TransH and TransR project entities into relation-specific spaces to relieve this. RotatE (Sun et al., 2019) represents each relation as an element-wise rotation $r_k = e^{i\theta_k}$; symmetry is $\theta_k \in \{0, \pi\}$, inversion is the conjugate rotation, composition is addition of angles. DistMult cannot distinguish $(h, r, t)$ from $(t, r, h)$, a fatal flaw for "parent_of". Debated point worth knowing: Ruffinelli et al. (2020) showed that with a careful training setup (loss, negatives, regularisation, tuning) older models such as RESCAL and ComplEx close most of the gap to newer ones, so leaderboard ordering is partly a tuning artefact.
+Here $\langle h, r, t \rangle = \sum_k h_k r_k t_k$ is the trilinear product, $\bar t$ is the complex conjugate of $t$, $\mathrm{Re}$ takes the real part, $\circ$ is element-wise multiplication, and "unit-modulus" means every coordinate of $r$ is a complex number of length 1. The relation patterns are:
 
-KG embeddings are evaluated with filtered MRR and Hits@k on link prediction: for each test triple, rank the true tail among all entities after **filtering** other known true triples, otherwise the model is penalised for ranking a different correct answer first. Benchmarks FB15k and WN18 leaked through inverse relations (a test triple's inverse was in training), which is why FB15k-237 and WN18RR exist: a simple rule "if (t, r_inverse, h) is in training, predict it" scored near state of the art on the originals.
+- **symmetry**: $(a, r, b)$ implies $(b, r, a)$, as in married_to;
+- **antisymmetry**: $(a, r, b)$ implies not $(b, r, a)$, as in parent_of;
+- **inversion**: $r_2$ is the reverse of $r_1$, as in parent_of and child_of;
+- **composition**: $r_3$ is $r_1$ followed by $r_2$, as in mother's husband is father;
+- **1-to-N**: one head has many tails, as in a director with many films.
 
-### Knowledge graphs in search and recommendation
+**Why TransE fails on symmetry.** If $h + r \approx t$ and $t + r \approx h$, adding gives $2r \approx 0$, so $r \approx 0$ and $h \approx t$, collapsing the two entities.
 
-Most KG value in production is not KG embeddings; it is **entity-centric plumbing**.
+**Why TransE fails on 1-to-N relations.** If (Nolan, directed, Inception) and (Nolan, directed, Interstellar) both hold, then Inception $\approx$ Interstellar $\approx$ Nolan $+ r$, so all films by a director collapse together. TransH and TransR project entities into relation-specific spaces to relieve this.
 
-**Entity linking** maps text spans to KG entities in three stages: mention detection (which spans are entities), candidate generation (alias table lookup with prior $P(e \mid \text{mention})$ from anchor text and click logs, plus fuzzy and embedding-based retrieval), and disambiguation (score candidates by context, often with a bi-encoder retrieving entities from their descriptions and a cross-encoder reranking, as in BLINK, Wu et al., 2020). The alias prior alone is a strong baseline: "jaguar" maps to the car brand for most queries, to the animal on a wildlife site. Query entity linking is harder than document linking because queries are short, lowercase and misspelt, so search systems rely heavily on click-derived priors (a query that clicks the Wikipedia page of an entity links to it).
+**RotatE.** RotatE (Sun et al., 2019) represents each relation as an element-wise rotation $r_k = e^{i\theta_k}$ in the complex plane. Then:
+
+- symmetry is $\theta_k \in \{0, \pi\}$ (rotating twice by $\pi$ returns you to the start);
+- inversion is the conjugate rotation (rotate by $-\theta_k$);
+- composition is addition of angles (rotate by $\theta_1$, then $\theta_2$, equals rotating by $\theta_1 + \theta_2$).
+
+**DistMult's flaw.** DistMult cannot distinguish $(h, r, t)$ from $(t, r, h)$, because the trilinear product is unchanged when you swap $h$ and $t$. That is a fatal flaw for "parent_of".
+
+**A debated point worth knowing.** Ruffinelli et al. (2020) showed that with a careful training setup (loss, negatives, regularisation, tuning) older models such as RESCAL and ComplEx close most of the gap to newer ones, so leaderboard ordering is partly a tuning artefact.
+
+**Evaluation and the benchmark leak.** KG embeddings are evaluated with filtered MRR (mean reciprocal rank) and Hits@k on link prediction: for each test triple, rank the true tail among all entities after **filtering** other known true triples, otherwise the model is penalised for ranking a different correct answer first.
+
+For example, the test triple is (Nolan, directed, Tenet). The model ranks Inception first, Interstellar second and Tenet third. Raw reciprocal rank is $1/3$. But (Nolan, directed, Inception) and (Nolan, directed, Interstellar) are both true triples in the data, so filtering removes them and Tenet's filtered rank is 1, a reciprocal rank of 1.
+
+Benchmarks FB15k and WN18 leaked through inverse relations (a test triple's inverse was in training), which is why FB15k-237 and WN18RR exist: a simple rule "if (t, r_inverse, h) is in training, predict it" scored near state of the art on the originals.
+
+### 14. Knowledge graphs in search and recommendation
+
+**The idea in one sentence.** Most production value from knowledge graphs comes not from KG embeddings but from entity-centric plumbing: linking text to entities, then using those entities for answers, query understanding, expansion, ranking features and cold-start recommendations.
+
+**Building intuition.** When a user types "nolan movies", the search engine does far better if it knows "nolan" means the person Christopher Nolan, that he is a director, and that "movies" asks for entities of type film connected to him. Getting from a string to that structured understanding is entity linking; everything else builds on it.
+
+**Entity linking** maps text spans to KG entities in three stages:
+
+1. **Mention detection.** Decide which spans are entities.
+2. **Candidate generation.** Look up an alias table with prior $P(e \mid \text{mention})$ from anchor text and click logs, plus fuzzy and embedding-based retrieval. Here $P(e \mid \text{mention})$ is the probability that a given surface string refers to entity $e$.
+3. **Disambiguation.** Score candidates by context, often with a bi-encoder retrieving entities from their descriptions and a cross-encoder reranking, as in BLINK (Wu et al., 2020).
+
+**A worked example.** Suppose the alias table says "jaguar" refers to the car brand 70% of the time, the animal 25% and a band 5%. The alias prior alone is a strong baseline: "jaguar" maps to the car brand for most queries, to the animal on a wildlife site. For the query "jaguar top speed in the wild", context words ("in the wild") should overturn the prior and pick the animal; that is the disambiguator's job.
+
+Query entity linking is harder than document linking because queries are short, lowercase and misspelt, so search systems rely heavily on click-derived priors (a query that clicks the Wikipedia page of an entity links to it).
 
 **Uses in search** (see [Search: query understanding and relevance](./16_search_query_understanding_and_relevance.md)):
 
@@ -275,26 +744,66 @@ Most KG value in production is not KG embeddings; it is **entity-centric plumbin
 - **Query expansion and rewriting.** Aliases and canonical names expand recall ("NYC" to "New York City"); entity relations drive related searches.
 - **Ranking features.** Entity match between query and document is a strong, explainable relevance feature, robust to vocabulary mismatch.
 
-**Uses in recommendation.** Item-attribute graphs (item, brand, category, actor, director) connect cold items to warm ones through shared entities and give explanations ("because you watched films by this director"). **KGAT** (Wang et al., 2019) builds a collaborative knowledge graph, the union of user-item interactions and item-entity triples, and runs attentive propagation where attention scores use a TransR-style relation-aware term, jointly trained with a TransR loss. RippleNet propagates user preferences outward over KG relations. The honest production verdict: KG-enhanced recommenders help mainly for cold-start items and explanation; for warm items with abundant engagement, the engagement graph dominates and KG gains on benchmarks are often within tuning noise. A cheaper first step is to use KG entities as categorical features in a two-tower or ranker.
+**Uses in recommendation.** Item-attribute graphs (item, brand, category, actor, director) connect cold items to warm ones through shared entities and give explanations ("because you watched films by this director"). A brand-new film with no views is still linked to its director and cast, who have plenty of engagement.
 
-**The cost nobody budgets for:** KGs are incomplete (most entities miss most attributes), stale (prices, availability, roles change), and need curation, deduplication and conflict resolution forever. Licensing a public KG (Wikidata) covers head entities; tail and domain-specific entities (product SKUs, local businesses) require extraction pipelines from your own catalogue, which today are increasingly LLM-based with human review for high-traffic entities.
+- **KGAT** (Wang et al., 2019) builds a collaborative knowledge graph, the union of user-item interactions and item-entity triples, and runs attentive propagation where attention scores use a TransR-style relation-aware term, jointly trained with a TransR loss.
+- **RippleNet** propagates user preferences outward over KG relations, like ripples spreading from the items a user engaged.
 
-### GraphRAG and knowledge graphs with LLMs
+**The honest production verdict.** KG-enhanced recommenders help mainly for cold-start items and explanation; for warm items with abundant engagement, the engagement graph dominates and KG gains on benchmarks are often within tuning noise. A cheaper first step is to use KG entities as categorical features in a two-tower or ranker.
 
-Vector RAG retrieves chunks similar to the question. It struggles with two question classes: **multi-hop** questions whose evidence is spread across documents linked by entities ("which suppliers of our top-selling brand also had recalls?"), and **global sensemaking** questions about a whole corpus ("what are the main themes in these support tickets?") where no single chunk is similar to the question.
+**The cost nobody budgets for.** KGs are:
 
-GraphRAG (Edge et al., 2024, Microsoft) addresses the second class with an expensive indexing pipeline:
+- **incomplete** (most entities miss most attributes);
+- **stale** (prices, availability, roles change);
+- **expensive to maintain**: they need curation, deduplication and conflict resolution forever.
+
+Licensing a public KG (Wikidata) covers head entities; tail and domain-specific entities (product SKUs, local businesses) require extraction pipelines from your own catalogue, which today are increasingly LLM-based with human review for high-traffic entities.
+
+### 15. GraphRAG and knowledge graphs with LLMs
+
+**The idea in one sentence.** Graphs help LLM retrieval on two question types that plain vector search handles badly, multi-hop questions and whole-corpus questions, but building the graph with an LLM is expensive, so check your question mix first and prefer an existing curated KG used as a tool.
+
+**Building intuition.** Vector RAG (retrieval-augmented generation) retrieves chunks similar to the question. It struggles with two question classes:
+
+- **Multi-hop** questions whose evidence is spread across documents linked by entities ("which suppliers of our top-selling brand also had recalls?"). No single chunk mentions both the brand's sales and the recall; you have to hop from brand to suppliers to recall notices.
+- **Global sensemaking** questions about a whole corpus ("what are the main themes in these support tickets?") where no single chunk is similar to the question.
+
+**GraphRAG.** GraphRAG (Edge et al., 2024, Microsoft) addresses the second class with an expensive indexing pipeline:
 
 1. An LLM extracts entities, relations and claims from every chunk.
-2. Duplicate entities are merged into a graph; community detection (Leiden) builds a hierarchy of communities.
+2. Duplicate entities are merged into a graph; community detection (Leiden, an algorithm that groups densely connected nodes) builds a hierarchy of communities.
 3. An LLM writes a summary for every community at every level.
-4. **Global search** answers a question map-reduce style over community summaries; **local search** starts from entities linked in the question and gathers their neighbourhood, relations and source chunks.
+4. **Global search** answers a question map-reduce style over community summaries (each summary produces a partial answer, then the partial answers are combined); **local search** starts from entities linked in the question and gathers their neighbourhood, relations and source chunks.
 
-The trade-offs a Staff candidate should state: indexing costs LLM calls proportional to corpus size (often orders of magnitude more tokens than embedding the corpus), the graph inherits extraction errors (entity merge mistakes are silent and compounding), and incremental updates are awkward because community structure and summaries shift as documents arrive. Lighter variants (LightRAG, entity-linked chunk graphs, HippoRAG's PPR over an extracted KG) trade some global-summary ability for much cheaper indexing. For local multi-hop questions, a well-tuned hybrid retriever plus query decomposition by an agent is often competitive; evaluate on your question mix before building a graph. Where a curated KG already exists (product catalogue, entity graph), the strongest pattern is usually **KG as a tool**: the LLM generates a structured query (SPARQL, Cypher or an API call), gets exact facts, and grounds its answer, which beats both pure vector retrieval and LLM-extracted graphs for factual precision. See [LLMs for search and recommendation](./19_llms_for_search_and_recommendation.md).
+**The trade-offs a Staff candidate should state.**
 
-### Link-prediction evaluation and leakage
+- **Indexing cost.** Indexing costs LLM calls proportional to corpus size, often orders of magnitude more tokens than embedding the corpus. As an illustration, a corpus of 1 million chunks of 500 tokens is 500 million tokens to embed once with a small encoder; if extraction wraps each chunk in a 1,500-token prompt and produces 500 tokens of output, that is about 2 billion tokens through a large LLM, before any community summaries.
+- **Error propagation.** The graph inherits extraction errors, and entity merge mistakes are silent and compounding: if two different "J. Smith" entities are merged, every community and summary built on them is wrong.
+- **Updates.** Incremental updates are awkward because community structure and summaries shift as documents arrive.
 
-Graph models fail offline-to-online translation more often than any other family, and evaluation leakage is the usual cause.
+**Lighter variants.** LightRAG, entity-linked chunk graphs, and HippoRAG's PPR over an extracted KG trade some global-summary ability for much cheaper indexing. For local multi-hop questions, a well-tuned hybrid retriever plus query decomposition by an agent is often competitive (see [LLM agents, tool use and reasoning](./29_llm_agents_tool_use_and_reasoning.md)); evaluate on your question mix before building a graph.
+
+**KG as a tool.** Where a curated KG already exists (product catalogue, entity graph), the strongest pattern is usually **KG as a tool**: the LLM generates a structured query (SPARQL, Cypher or an API call), gets exact facts, and grounds its answer, which beats both pure vector retrieval and LLM-extracted graphs for factual precision. See [LLMs for search and recommendation](./19_llms_for_search_and_recommendation.md).
+
+The decision flow below summarises when to use which approach.
+
+```mermaid
+flowchart TD
+    Q[What questions do users ask] --> K[Curated KG exists]
+    K -->|yes, factual lookups| T[KG as a tool: LLM writes structured query]
+    K -->|no| G[Mostly global sensemaking]
+    G -->|yes| GR[GraphRAG with community summaries]
+    G -->|no, local multi-hop| H[Hybrid retriever plus query decomposition first]
+    H -->|still failing| L[Lighter graph: entity-linked chunks or HippoRAG]
+```
+
+### 16. Link-prediction evaluation and leakage
+
+**The idea in one sentence.** Graph models leak more easily than any other model family, because the thing you are predicting (an edge) can sneak into the input (the graph used for message passing), so every split must control what graph and what timestamp each embedding was computed from.
+
+**Building intuition.** Suppose you hold out the edge "Alice follows Bob" as a test positive, but leave it in the graph the GNN propagates over. Alice's embedding is then partly built from Bob's embedding. Of course the model scores Alice-Bob highly: it is looking at the answer. Offline metrics soar; online, where the edge does not exist yet, nothing improves.
+
+Graph models fail offline-to-online translation more often than any other family, and evaluation leakage is the usual cause. The common forms:
 
 - **Test edges still in the message-passing graph.** If you hold out edge $(u, v)$ as a test positive but leave it in the adjacency used for propagation, $h_u$ is computed from $h_v$ directly. The model scores the test edge highly because it can see it. Splits must remove test (and validation) edges from the graph used to compute embeddings at evaluation time.
 - **Training edges used both as messages and supervision.** If an edge is both in the message-passing graph and a training target, the model learns to detect "is this edge in my neighbourhood", which does not generalise. Standard practice (used by PyG's `RandomLinkSplit` with `disjoint_train_ratio`) splits training edges into message-passing edges and supervision edges.
@@ -304,33 +813,99 @@ Graph models fail offline-to-online translation more often than any other family
 - **Easy negatives.** AUC against uniform random negatives is often above 0.95 for any reasonable model and says nothing. Report ranking metrics (Recall@K, MRR, Hits@K) against all candidates or against hard negatives, as OGB's HeaRT benchmark (Li et al., 2023) advocates.
 - **Degree bias.** Aggregate metrics are dominated by high-degree nodes. Slice by degree bucket; cold nodes are where graph models are supposed to help.
 
-The leakage audit question "what graph was used to compute the embedding of the query node when scoring this test edge, and what timestamp was it frozen at?" catches most of these at once (see [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md)).
+The diagram below shows a leak-free temporal split.
 
-### Serving graph embeddings and freshness
+```mermaid
+flowchart LR
+    H[All events up to time T] --> MP[Message-passing graph frozen at T]
+    H --> FT[Node features frozen at T]
+    H --> SUP[Training edges split: messages versus supervision]
+    MP --> EMB[Embeddings for evaluation]
+    FT --> EMB
+    F[Edges formed between T and T plus delta] --> TGT[Test targets: new links only]
+    EMB --> EV[Ranking metrics against hard negatives, sliced by degree]
+    TGT --> EV
+```
 
-Three serving patterns, in increasing cost:
+**A worked example of why random-negative AUC is meaningless.** A trivial scorer that ranks pairs by "do they share at least one neighbour" will beat almost every random pair, because in a sparse social graph of a billion users a random pair almost never shares a friend. Its AUC against random negatives can be near 1. Yet ask it to rank Alice's 300 friends-of-friends, which all share at least one neighbour, and it cannot tell them apart. Recall@10 over that realistic candidate set is the number that predicts online impact.
+
+**The one audit question.** The leakage audit question "what graph was used to compute the embedding of the query node when scoring this test edge, and what timestamp was it frozen at?" catches most of these at once (see [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md)).
+
+### 17. Serving graph embeddings and freshness
+
+**The idea in one sentence.** Almost every production graph model is served as precomputed embeddings plus an ANN index, often with a light online user layer, because live multi-hop graph queries are slow and graph embeddings have freshness and versioning problems of their own.
+
+**Building intuition.** Training a GNN is a batch problem; serving one is a latency problem. A live three-hop query is slowest exactly when it hits a celebrity with millions of contacts, so teams move as much work as possible offline.
+
+**Three serving patterns, in increasing cost.**
 
 1. **Batch embeddings plus ANN.** A daily or hourly job computes embeddings for all nodes (layer-wise MapReduce or SIGN-style precomputation), publishes them to a feature store and ANN index (see [ANN search and vector indexing](./07_ann_search_and_vector_indexing.md)). Simple, cheap, robust. Staleness equals the refresh interval plus pipeline lag.
 2. **Batch item embeddings, online user embedding.** Items (which change slowly) come from the batch GNN; the user embedding is computed at request time by an inductive aggregator over the user's recent engagements, using those precomputed item embeddings as inputs. This is a one-hop GraphSAGE layer evaluated online, and it is just a two-tower user tower with a graph-trained item tower. Most production "GNN recommenders" end up here.
 3. **Online k-hop sampling.** Query a graph store at request time for neighbourhoods and run the GNN. Tail latency grows with hub fan-out and multi-hop dependency chains; reserve for small graphs or high-value requests.
 
-Freshness problems specific to graphs:
+The diagram below shows pattern 2, the most common.
+
+```mermaid
+flowchart LR
+    subgraph Offline
+        G[Engagement graph] --> GNN[Batch GNN inference]
+        GNN --> IE[Item embeddings, one version]
+        IE --> IDX[ANN index]
+    end
+    subgraph Online
+        R[Request with recent engagements] --> LK[Look up item embeddings]
+        LK --> AG[One-hop aggregator builds user vector]
+        AG --> Q[ANN query]
+    end
+    IE --> LK
+    IDX --> Q
+    Q --> C[Candidates to ranker]
+```
+
+**Freshness problems specific to graphs.**
 
 - **Cold nodes.** A new item has no edges, so its graph embedding is undefined in transductive models. Inductive models use content features and whatever few edges exist; a common pattern is a content-only tower that predicts the GNN embedding (distillation), used until the item accumulates edges.
 - **Version alignment.** Retraining changes the embedding space. User and item embeddings must come from the same model version; mixing versions in an index silently destroys retrieval quality. Publish embeddings atomically per version, or train with an alignment loss to the previous version so partial refreshes are safe.
 - **Neighbour drift.** In inductive serving, a node's embedding changes when its neighbours' embeddings change even if the node itself did not. Hourly refresh of items without refreshing their neighbours produces subtle inconsistencies; refresh in layer order.
 - **Feedback loops.** Graph candidates trained on engagement with graph candidates amplify existing communities (filter bubbles, rich-get-richer for hubs). Exploration and diversity constraints on graph candidate sources matter more than for content-based sources.
 
-### When graphs do not beat a good two-tower
+**A worked example of version mixing.** Version 7 of the model places "running shoes" near $(0.9, 0.1)$. Version 8, retrained from scratch, happens to rotate the space by 90 degrees, so running shoes now sit near $(-0.1, 0.9)$. If the index still holds version 7 items but the user vector comes from version 8, a running fan's vector, now near $(-0.1, 0.9)$, has a dot product with the version 7 running shoes of $-0.09 + 0.09 = 0$. The best match scores no better than an unrelated item, and nothing errors or alerts. That is why the version must be published atomically.
 
-This is the judgement question at Staff and Principal level. A two-tower whose user tower consumes the recent engagement sequence with a strong item tower (content plus ID) already captures one-hop structure, and with in-batch negatives it implicitly learns item-item co-engagement (see [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md) and [User modeling and embeddings](./13_user_modeling_and_embeddings.md)). Graphs add value where:
+### 18. When graphs do not beat a good two-tower
+
+**The idea in one sentence.** A strong two-tower model with a sequence-based user tower already captures most one-hop graph structure, so a graph model earns its cost only where data is sparse, cold items have edges but weak content, the signal is genuinely multi-hop, or the graph contains information the towers never see.
+
+**Building intuition.** This is the judgement question at Staff and Principal level. A two-tower whose user tower consumes the recent engagement sequence with a strong item tower (content plus ID) already captures one-hop structure: "this user engaged these items" is literally its input. With in-batch negatives it implicitly learns item-item co-engagement, because items that appear in the same users' histories get pulled together (see [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md) and [User modeling and embeddings](./13_user_modeling_and_embeddings.md)). A GNN on the same user-item graph is therefore often re-learning what the two-tower already knows.
+
+**Graphs add value where:**
 
 - **Users or items are sparse.** Users with three interactions benefit from 2-hop smoothing; users with 3,000 do not.
 - **Cold items have weak content features but some edges** (board saves, co-listing, shared creator).
 - **The signal is inherently relational and multi-hop.** Social recommendations, PYMK, fraud rings, entity-centric search.
 - **There is a graph that is not in the logs of the user tower**: social edges, KG relations, query-click graphs from another surface.
 
-Graphs rarely help where engagement is dense, content features are rich (modern multimodal encoders), freshness requirements are tight, or the receptive field you would add is already covered by sequence modelling. Industry experience is mixed and debated: PinSage-style item embeddings delivered large wins at Pinterest, while many teams report that GNN embeddings used as extra features in an already strong ranker add a fraction of a percent. A disciplined path is: (1) add cheap graph features (co-engagement counts, Adamic-Adar, PPR scores, node2vec embeddings) to the existing ranker; (2) add a graph candidate source (Pixie-style walks or item-item co-engagement) and measure incremental unique coverage; (3) only then train a GNN embedding and test whether it beats the two-tower as a retriever or as a teacher for the item tower.
+**Graphs rarely help where** engagement is dense, content features are rich (modern multimodal encoders), freshness requirements are tight, or the receptive field you would add is already covered by sequence modelling.
+
+**Industry experience is mixed and debated.** PinSage-style item embeddings delivered large wins at Pinterest, while many teams report that GNN embeddings used as extra features in an already strong ranker add a fraction of a percent.
+
+**A disciplined path.** Spend effort in this order; each step must show a measured gain before the next.
+
+1. Add cheap graph features (co-engagement counts, Adamic-Adar, PPR scores, node2vec embeddings) to the existing ranker.
+2. Add a graph candidate source (Pixie-style walks or item-item co-engagement) and measure incremental unique coverage: how many good candidates it surfaces that no existing source already returns.
+3. Only then train a GNN embedding and test whether it beats the two-tower as a retriever or as a teacher for the item tower.
+
+**Why it matters in practice.** Interviewers at this level care less about the GAT equation than about whether you can say, with numbers, when a graph is worth its pipeline, serving and leakage costs.
+
+### Key takeaways
+
+- Your logs already contain several graphs (user-item, co-engagement, social, query-click, knowledge graph); clean projections with per-user caps, inverse-user-frequency weights and lift or PMI thresholds before modelling.
+- Random-walk methods are matrix factorisation in disguise (NetMF); Pixie shows that walks with restart can serve real-time recommendations directly, and PinSage reuses the same walks for neighbourhoods and hard negatives.
+- A GCN layer is a one-hop low-pass filter; that explains both why it works on homophilous graphs and why deep stacks over-smooth. Over-squashing is a separate bottleneck failure with different fixes.
+- For ID-only collaborative filtering, LightGCN shows that removing weights and nonlinearities helps; it is MF with graph smoothing, and well-tuned MF or iALS narrows the gap.
+- At scale the bottleneck is neighbourhood explosion and feature fetching, not GPU FLOPs; sampling, cluster training and especially SIGN-style precomputation make GNNs production-friendly.
+- Link prediction is a funnel: heuristics such as Adamic-Adar are strong, node-embedding models cannot count common neighbours, and the ranker should learn from impressed suggestions with acceptance labels plus policy filters.
+- KG value in production is mostly entity linking and entity-centric features; KG embeddings and GraphRAG have real but narrower uses, and a curated KG used as an LLM tool is usually the most precise pattern.
+- Most graph failures are leakage (test edges in the propagation graph, random splits, future features) or serving issues (version mixing, cold nodes); a temporal split, version-atomic publishing and a cheap-features-first path protect you.
 
 ## Question bank
 

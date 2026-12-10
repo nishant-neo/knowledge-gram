@@ -29,96 +29,582 @@ The thing nobody tells you is that most experimentation disasters are not statis
 
 ## Primer: what you must own
 
-### Probability you use every day
+This primer covers the probability and statistics that sit under every launch decision in search, recommendation and ads: reasoning with base rates, shrinking noisy estimates, calibrating predictions, running trustworthy A/B tests, comparing rankers with interleaving, evaluating policies from logged data, and exploring with bandits. It is organised in four parts: probability tools (Sections 1 to 5), A/B testing at scale (Sections 6 to 14), ranker-specific evaluation and bandits (Sections 15 to 18), and finally how Bayesian and frequentist thinking fit together (Section 19). Each section opens with the idea in one sentence, builds intuition with a small worked example, and only then introduces the formula, with every symbol defined where it appears. If a formula feels dense, read the plain-language explanation around it first.
 
-**Bayes' rule and base rates.** For hypothesis $H$ and evidence $E$:
+### 1. Bayes' rule and base rates
+
+**The idea in one sentence.** How much you should believe a flag depends not only on how accurate the detector is, but also on how rare the thing it detects is.
+
+**Building intuition.** Imagine a click-fraud detector that catches 99% of fraudulent clicks (its recall) and wrongly flags only 1% of legitimate clicks (its false-positive rate). That sounds excellent. Now run it on traffic where only 0.1% of clicks are actually fraudulent.
+
+Take one million clicks and follow them through the detector:
+
+- 0.1% of them, 1,000 clicks, are fraudulent. The detector flags 99% of these: 990 clicks.
+- The other 999,000 clicks are legitimate. The detector wrongly flags 1% of these: 9,990 clicks.
+- In total 10,980 clicks are flagged, and only 990 of them are fraud.
+
+So the chance that a flagged click is really fraud is $990 / 10{,}980 \approx 9\%$. More than nine out of ten flags are false alarms, even though the detector is "99% accurate".
+
+The diagram below traces the same million clicks through the detector.
+
+```mermaid
+flowchart LR
+    A[1,000,000 clicks] --> B[1,000 fraudulent]
+    A --> C[999,000 legitimate]
+    B -->|99 percent flagged| D[990 true flags]
+    C -->|1 percent flagged| E[9,990 false flags]
+    D --> F[10,980 flagged in total]
+    E --> F
+    F --> G[Only about 9 percent are fraud]
+```
+
+**The formula.** Bayes' rule writes this counting argument in general form. For a hypothesis $H$ (for example "this click is fraud") and evidence $E$ (for example "the detector flagged it"):
 
 $$
 P(H \mid E) = \frac{P(E \mid H)\,P(H)}{P(E \mid H)\,P(H) + P(E \mid \neg H)\,P(\neg H)}.
 $$
 
-In ads and trust work the prior $P(H)$ is tiny (fraud, conversions, rare intents), so even an accurate classifier yields a low posterior. A click-fraud detector with 99% recall and 1% false-positive rate, applied where 0.1% of clicks are fraudulent, gives $P(\text{fraud} \mid \text{flag}) = 0.00099 / (0.00099 + 0.00999) \approx 9\%$. Precision is a property of the classifier *and* the population.
+Here $P(H)$ is the **prior**, how common the hypothesis is before seeing evidence; $P(E \mid H)$ is the probability of the evidence when the hypothesis is true (the recall); $P(E \mid \neg H)$ is the probability of the evidence when the hypothesis is false (the false-positive rate); $\neg H$ means "not $H$"; and $P(H \mid E)$ is the **posterior**, what we should believe after seeing the evidence.
 
-**Conditional expectation and the tower rule.** $\mathbb{E}[Y] = \mathbb{E}[\mathbb{E}[Y \mid X]]$ and the law of total variance
+Plugging in the fraud numbers: $P(E \mid H)\,P(H) = 0.99 \times 0.001 = 0.00099$ and $P(E \mid \neg H)\,P(\neg H) = 0.01 \times 0.999 = 0.00999$, so
+
+$$
+P(\text{fraud} \mid \text{flag}) = \frac{0.00099}{0.00099 + 0.00999} \approx 9\%.
+$$
+
+**Why it matters in practice.** In ads and trust work the prior $P(H)$ is tiny: fraud, conversions and rare intents are all uncommon events. So even an accurate classifier yields a low posterior. The lesson to say out loud in an interview is that **precision is a property of the classifier *and* the population**. The same model will show very different precision on a high-fraud traffic source than on a clean one, and a precision number quoted without the base rate is meaningless.
+
+**A common confusion.** People often read "99% recall" as "99% of flags are right". Recall is $P(\text{flag} \mid \text{fraud})$; what the business usually wants is $P(\text{fraud} \mid \text{flag})$. Bayes' rule is the bridge between the two, and the prior is what makes them differ.
+
+### 2. Conditional expectation and the law of total variance
+
+**The idea in one sentence.** You can split the variation in any metric into the part explained by some grouping variable and the part left over within groups, and that split explains both variance reduction and why clustered data is noisier than it looks.
+
+**Building intuition.** Suppose daily watch time $Y$ comes from two equally common kinds of users. Light users average 10 minutes, heavy users average 30 minutes, and within each group the variance is 4 (a standard deviation of 2 minutes).
+
+- **Variance within groups.** Inside each group the spread is 4, so the average within-group variance is 4.
+- **Variance between groups.** The group means, 10 and 30, sit 10 minutes either side of the overall mean of 20. Their variance is $10^2 = 100$.
+- **Total variance.** $4 + 100 = 104$.
+
+Almost all of the variation comes from *which kind of user* you sampled, not from day-to-day noise. If you knew each user's type, the noise left to estimate would be just 4 instead of 104.
+
+**The formulas.** The **tower rule** (also called the law of iterated expectations) says
+
+$$
+\mathbb{E}[Y] = \mathbb{E}[\mathbb{E}[Y \mid X]].
+$$
+
+Here $X$ is any variable you can condition on (user type, country, last week's activity), $\mathbb{E}[Y \mid X]$ is the average of $Y$ within the group defined by $X$, and the outer $\mathbb{E}$ averages those group means over the distribution of $X$. In words: the overall average is the average of the group averages. In the example, $\mathbb{E}[Y] = 0.5 \times 10 + 0.5 \times 30 = 20$.
+
+The **law of total variance** is the matching statement for spread:
 
 $$
 \mathrm{Var}(Y) = \mathbb{E}[\mathrm{Var}(Y \mid X)] + \mathrm{Var}(\mathbb{E}[Y \mid X]).
 $$
 
-The second identity is the backbone of variance reduction: if a covariate $X$ explains part of $Y$, the residual $\mathbb{E}[\mathrm{Var}(Y \mid X)]$ is all that remains to be estimated. It is also why clustered data (many impressions per user) has higher variance than the i.i.d. formula suggests: the between-user term $\mathrm{Var}(\mathbb{E}[Y \mid \text{user}])$ does not shrink with more impressions per user.
+Here $\mathrm{Var}(Y \mid X)$ is the variance of $Y$ inside one group, so $\mathbb{E}[\mathrm{Var}(Y \mid X)]$ is the average within-group variance (4 in the example), and $\mathrm{Var}(\mathbb{E}[Y \mid X])$ is the variance of the group means (100 in the example).
 
-**Estimators: bias, variance, consistency.** For estimator $\hat\theta$ of $\theta$, $\mathrm{MSE} = \mathrm{Bias}^2 + \mathrm{Var}$. Unbiasedness is overrated: SNIPS is biased but usually beats IPS on MSE; shrunk CTR estimates are biased but rank cold items better. Consistency (convergence as $n\to\infty$) matters more than finite-sample unbiasedness for estimators you run on billions of rows, while finite-sample variance matters more for the long tail where $n$ is 20.
+The diagram shows the split.
 
-**MLE and MAP.** MLE maximises $\log p(\mathcal{D}\mid\theta)$. MAP maximises $\log p(\mathcal{D}\mid\theta) + \log p(\theta)$. A Gaussian prior on weights is L2 regularisation; a Laplace prior is L1. For a Bernoulli CTR with conjugate prior $\mathrm{Beta}(\alpha,\beta)$, after $c$ clicks in $n$ impressions:
+```mermaid
+flowchart LR
+    A[Total variance of Y: 104] --> B[Within-group part: 4]
+    A --> C[Between-group part: 100]
+    B --> D[Left to estimate after using X]
+    C --> E[Removed if X is known, as in CUPED]
+    C --> F[Does not shrink with more impressions per user]
+```
+
+**Why it matters in practice: variance reduction.** The second identity is the backbone of variance reduction. If a covariate $X$ explains part of $Y$, the residual $\mathbb{E}[\mathrm{Var}(Y \mid X)]$ is all that remains to be estimated. CUPED (Section 8) is exactly this idea applied to A/B tests, with last period's metric playing the role of $X$.
+
+**Why it matters in practice: clustered data.** The same identity explains why clustered data (many impressions per user) has higher variance than the i.i.d. formula suggests. "i.i.d." means independent and identically distributed, the assumption that every row is a fresh, independent draw. Let $X$ be the user. The between-user term $\mathrm{Var}(\mathbb{E}[Y \mid \text{user}])$ does not shrink with more impressions per user: showing a heavy user a thousand more impressions tells you more about that user, but nothing about the next user. Only adding more *users* shrinks it. Section 9 turns this into the delta method.
+
+### 3. Estimators: bias, variance and consistency
+
+**The idea in one sentence.** A good estimator is one with small total error, and that error is the sum of a systematic part (bias squared) and a random part (variance), so a slightly biased but much steadier estimator often wins.
+
+**Building intuition.** Think of two archers. The first aims at the bullseye on average but scatters arrows widely. The second aims a little left of centre but groups arrows tightly. Over many shots the second archer is usually closer to the bullseye.
+
+With numbers: estimator A is unbiased with variance 0.04, so its mean squared error is $0 + 0.04 = 0.04$. Estimator B has bias 0.05 and variance 0.01, so its error is $0.05^2 + 0.01 = 0.0025 + 0.01 = 0.0125$. B is about three times more accurate despite being biased.
+
+**The formula.** For an estimator $\hat\theta$ of a true quantity $\theta$:
+
+$$
+\mathrm{MSE} = \mathrm{Bias}^2 + \mathrm{Var}.
+$$
+
+Here $\mathrm{MSE} = \mathbb{E}[(\hat\theta - \theta)^2]$ is the mean squared error, $\mathrm{Bias} = \mathbb{E}[\hat\theta] - \theta$ is how far off the estimator is on average, and $\mathrm{Var} = \mathbb{E}[(\hat\theta - \mathbb{E}[\hat\theta])^2]$ is how much it wobbles from sample to sample.
+
+**Unbiasedness is overrated.** Two examples recur across this book:
+
+- **SNIPS is biased but usually beats IPS on MSE.** Both estimate how a new policy would perform from logged data (Section 16). SNIPS accepts a small bias in exchange for much lower variance.
+- **Shrunk CTR estimates are biased but rank cold items better.** Pulling a new item's click-through rate toward the category average (Section 4) introduces bias but removes the wild swings that come from tiny samples.
+
+**Consistency versus finite-sample behaviour.** An estimator is **consistent** if it converges to the true value as the sample size $n$ grows ($n\to\infty$). Consistency matters more than finite-sample unbiasedness for estimators you run on billions of rows, because at that scale both bias that vanishes with $n$ and variance are negligible. Finite-sample variance matters more for the long tail, where $n$ is 20 and a single click swings the estimate enormously.
+
+| Regime | Typical $n$ | What dominates error | What to prefer |
+| --- | --- | --- | --- |
+| Head items, global metrics | Billions of rows | Usually nothing; both terms tiny | Any consistent estimator |
+| Long-tail items, rare segments | Around 20 | Variance | Shrinkage, self-normalisation, clipping |
+
+### 4. MLE, MAP and Beta-Binomial shrinkage
+
+**The idea in one sentence.** Maximum likelihood trusts the data alone, while maximum a posteriori blends the data with a prior belief, and for click-through rates that blend is a simple formula that tames tiny samples.
+
+**Building intuition.** A brand-new item gets 3 clicks in 20 impressions. Taken at face value its click-through rate (CTR) is 15%, about seven times the 2% typical of its category. Would you really rank it above an established item with a 5% CTR over a million impressions? Almost certainly not: 3 clicks could easily be luck. What you want is an estimate that starts near the category average and moves toward the item's own rate only as evidence accumulates.
+
+**MLE and MAP.** **Maximum likelihood estimation (MLE)** picks the parameter $\theta$ that makes the observed data most probable: it maximises $\log p(\mathcal{D}\mid\theta)$. **Maximum a posteriori (MAP)** estimation adds a prior: it maximises $\log p(\mathcal{D}\mid\theta) + \log p(\theta)$. Here $\mathcal{D}$ is the observed data, $p(\mathcal{D}\mid\theta)$ is the likelihood of that data under parameter $\theta$, and $p(\theta)$ is the prior, how plausible each $\theta$ was before seeing data.
+
+This connects directly to regularisation you already know. A Gaussian prior on model weights adds a term proportional to $-\lVert\theta\rVert_2^2$ to the objective, which is **L2 regularisation**. A Laplace prior adds a term proportional to $-\lVert\theta\rVert_1$, which is **L1 regularisation**. Regularisation is MAP with a particular prior.
+
+**The Beta-Binomial formula.** For a Bernoulli CTR (each impression is a click or not, with unknown probability $p$), the convenient prior is a Beta distribution, because it is **conjugate**: the posterior is again a Beta, so updating is just arithmetic. Start with prior $\mathrm{Beta}(\alpha,\beta)$ and observe $c$ clicks in $n$ impressions:
 
 $$
 \text{posterior} = \mathrm{Beta}(\alpha + c,\ \beta + n - c), \qquad \mathbb{E}[p \mid \mathcal{D}] = \frac{\alpha + c}{\alpha + \beta + n}.
 $$
 
-With prior mean 2% and strength $\alpha+\beta = 500$ ($\alpha=10,\beta=490$), an item with 3 clicks in 20 impressions has MLE 15% but posterior mean $13/520 = 2.5\%$. This is the single most useful formula in cold-start ranking; empirical Bayes fits $\alpha,\beta$ from the population (method of moments or marginal likelihood), ideally per category.
+Here $\alpha$ behaves like a count of "pseudo-clicks" and $\beta$ like a count of "pseudo-non-clicks" seen before any real data. The prior mean is $\alpha/(\alpha+\beta)$, and the prior **strength** $\alpha+\beta$ says how many impressions' worth of evidence the prior is worth.
 
-**Calibration.** A model is calibrated if $P(Y=1 \mid \hat p = q) = q$. Ranking needs only order; auctions, bid shading, multi-objective blending and budget pacing need calibrated probabilities because they multiply and add them. Measure with reliability diagrams, Expected Calibration Error, and the simple ratio $\sum \hat p / \sum y$ sliced by segment. Fix with Platt scaling (logistic on the logit), isotonic regression (monotone, data-hungry, piecewise constant), or temperature scaling. Negative downsampling at rate $w$ multiplies the odds by $1/w$; the correction is
+**Worked example.** Take prior mean 2% and strength $\alpha+\beta = 500$, so $\alpha=10$ and $\beta=490$.
+
+| Item | Clicks $c$ | Impressions $n$ | MLE $c/n$ | Posterior mean $(\alpha+c)/(\alpha+\beta+n)$ |
+| --- | --- | --- | --- | --- |
+| New item | 3 | 20 | 15% | $13/520 = 2.5\%$ |
+| Established item | 300 | 2,000 | 15% | $310/2{,}500 = 12.4\%$ |
+
+The new item, with the same 15% raw CTR, is pulled almost all the way to the prior because 20 impressions are small next to the prior's 500. The established item keeps most of its signal because 2,000 impressions outweigh the prior. The estimate moves smoothly from prior to data as evidence grows. This is the single most useful formula in cold-start ranking.
+
+The diagram shows how the pieces combine.
+
+```mermaid
+flowchart LR
+    A[Population of items in a category] -->|fit alpha and beta| B[Prior Beta: 10, 490]
+    C[Item data: 3 clicks in 20] --> D[Posterior Beta: 13, 507]
+    B --> D
+    D --> E[Shrunk CTR 2.5 percent used for ranking]
+```
+
+**Where the prior comes from.** You rarely know $\alpha$ and $\beta$ in advance. **Empirical Bayes** fits them from the population of items itself, either by the **method of moments** (choose $\alpha,\beta$ so the Beta's mean and variance match the observed spread of item CTRs, after removing binomial noise) or by maximising the **marginal likelihood** of all items' click counts. Ideally fit a separate prior per category, since a 2% prior suits one category and not another.
+
+**A common confusion.** Shrinkage does not mean "the model distrusts new items forever". The prior's influence fades in proportion to $n/(\alpha+\beta+n)$, so after a few thousand impressions the data dominates.
+
+### 5. Calibration and the downsampling correction
+
+**The idea in one sentence.** A model is calibrated when its predicted probabilities match observed frequencies, and anything that multiplies or adds predictions (auctions, blending, pacing) needs that, not just a correct ordering.
+
+**Building intuition.** A weather forecaster who says "70% chance of rain" on 100 days is calibrated if it rains on about 70 of them. A click model is the same: among all impressions where it predicts 3%, about 3% should be clicked.
+
+Now consider an ad auction that ranks by bid times predicted CTR. Advertiser A bids 2 dollars with predicted CTR 4%; advertiser B bids 1 dollar with predicted CTR 6%. Expected values per impression are 0.08 and 0.06 dollars, so A wins. If the model systematically overpredicts A's kind of ad by 50% (true CTR 2.7%), A's true value is about 0.053 dollars and B should have won. The model ranked ads within each advertiser correctly, but because the auction multiplies probabilities by money, the mis-scaling changed who won and what they paid.
+
+**The definition.** A model is calibrated if
+
+$$
+P(Y=1 \mid \hat p = q) = q.
+$$
+
+Here $\hat p$ is the model's predicted probability, $q$ is any particular value it can output, and $Y$ is the actual outcome (1 for click). In words: among examples where the model says $q$, the positive rate is $q$.
+
+**Who needs it.** Ranking needs only order: any monotone distortion of the scores leaves the ranking unchanged. Auctions, bid shading, multi-objective blending and budget pacing need calibrated probabilities because they multiply and add them.
+
+**How to measure it.**
+
+- **Reliability diagram**: bucket predictions (for example 0 to 1%, 1 to 2%, and so on), and plot the mean prediction against the observed positive rate per bucket. A calibrated model lies on the diagonal.
+- **Expected Calibration Error (ECE)**: the average gap between predicted and observed rate across buckets, weighted by how many examples fall in each bucket.
+- **The simple ratio** $\sum \hat p / \sum y$, sliced by segment (country, device, ad format). If a segment has 1,200 predicted clicks and 1,000 actual clicks, the ratio is 1.2 and the model overpredicts there by 20%. This catches problems that a single global number hides.
+
+**How to fix it.** Three standard post-hoc methods, all fitted on held-out data:
+
+| Method | What it does | Strengths | Weaknesses |
+| --- | --- | --- | --- |
+| Platt scaling | Fits a logistic regression on the model's logit | Two parameters, stable with little data | Can only fix an S-shaped distortion |
+| Isotonic regression | Fits any monotone step function from score to probability | Very flexible | Data-hungry, piecewise constant output |
+| Temperature scaling | Divides the logit by one learned constant before the sigmoid or softmax | One parameter, preserves order | Fixes only over- or under-confidence |
+
+**Negative downsampling and its correction.** Click data is mostly negatives, so pipelines often keep every positive but only a fraction $w$ of negatives. This saves compute but shifts the base rate the model learns. Keeping only a fraction $w$ of negatives multiplies the odds by $1/w$. The correction back to the true distribution is
 
 $$
 p = \frac{w\,p'}{w\,p' + 1 - p'},
 $$
 
-where $p'$ is the model's prediction on the downsampled distribution.
+where $p'$ is the model's prediction on the downsampled distribution, $w$ is the fraction of negatives kept, and $p$ is the corrected probability on the original distribution.
 
-### A/B testing at scale
+**Where the formula comes from.** Odds are $p/(1-p)$. Downsampling multiplies the number of negatives by $w$ and leaves positives alone, so it multiplies the odds by $1/w$: the downsampled odds are $p'/(1-p') = (1/w)\,p/(1-p)$. Solve for $p$: true odds are $w\,p'/(1-p')$, and converting odds $o$ back to a probability with $p = o/(1+o)$ gives $p = w p' / (1 - p' + w p')$, the formula above.
 
-**The basic test.** Two arms, metric mean difference $\hat\Delta = \bar Y_T - \bar Y_C$, standard error $\sqrt{\sigma_T^2/n_T + \sigma_C^2/n_C}$. Under the null, $\hat\Delta/\mathrm{SE}$ is approximately standard normal by the CLT. With billions of rows the CLT is rarely the problem; heavy tails (revenue, watch time) are, so winsorise or cap at a high percentile and pre-register the cap.
+**Worked example.** The true CTR is 1% and we keep $w = 0.1$ of negatives. Per 100 original impressions we keep 1 positive and $99 \times 0.1 = 9.9$ negatives, so the model learns $p' = 1/10.9 \approx 0.0917$. The odds went from $1/99 \approx 0.0101$ to $1/9.9 \approx 0.101$, ten times larger, as predicted. Applying the correction: $w p' = 0.00917$, and $p = 0.00917 / (0.00917 + 0.9083) \approx 0.0100$. We recover the true 1%.
 
-**Power and MDE.** With equal arms of size $n$, two-sided level $\alpha$ and power $1-\beta$:
+The diagram shows where calibration sits in a serving pipeline.
+
+```mermaid
+flowchart LR
+    A[Training data] -->|keep fraction w of negatives| B[Downsampled data]
+    B --> C[Model predicts p prime]
+    C --> D[Downsampling correction]
+    D --> E[Calibration layer: Platt, isotonic or temperature]
+    E --> F[Calibrated p]
+    F --> G[Auction, blending, pacing]
+```
+
+**Why it matters in practice.** Calibration is checked per segment, not just globally. A model can be perfectly calibrated overall while overpredicting on mobile and underpredicting on desktop, and the auction will feel both errors. See [Chapter 11](./11_ctr_prediction.md) for calibration in CTR models.
+
+### 6. The basic A/B test
+
+**The idea in one sentence.** An A/B test compares the average metric in a randomly chosen treatment group with that in a control group, and asks whether the gap is larger than random noise would plausibly produce.
+
+**Building intuition.** Randomly split users into two groups. Control sees the current product; treatment sees the change. Because assignment is random, the only systematic difference between the groups is the change, so any difference in average outcome beyond noise is caused by it.
+
+Worked example: each arm has 1,000,000 users. Revenue per user has a standard deviation of 50 dollars in both arms. Treatment averages 0.15 dollars more per user. The standard error of the difference is $\sqrt{50^2/10^6 + 50^2/10^6} = \sqrt{0.005} \approx 0.0707$ dollars. The observed difference is $0.15/0.0707 \approx 2.12$ standard errors from zero, which gives a two-sided p-value of about 0.034. Under the usual 0.05 threshold, that is significant.
+
+**The formulas.** The estimated effect is
+
+$$
+\hat\Delta = \bar Y_T - \bar Y_C,
+$$
+
+with standard error
+
+$$
+\mathrm{SE} = \sqrt{\sigma_T^2/n_T + \sigma_C^2/n_C}.
+$$
+
+Here $\bar Y_T$ and $\bar Y_C$ are the average metric in treatment and control, $\sigma_T^2$ and $\sigma_C^2$ are the variances of the metric in each arm, and $n_T$ and $n_C$ are the numbers of units in each arm. Under the null hypothesis of no effect, $\hat\Delta/\mathrm{SE}$ is approximately standard normal by the **central limit theorem (CLT)**, which says averages of many independent values are close to normally distributed whatever the shape of the individual values.
+
+**Heavy tails are the real problem.** With billions of rows the CLT is rarely the problem; heavy tails (revenue, watch time) are. One whale spending 100,000 dollars can move a revenue average more than the treatment does, and blow up the variance. The standard fix is to **winsorise** or **cap** at a high percentile, for example replacing every value above the 99.9th percentile with that percentile, and to **pre-register the cap**: choose it before seeing results, so the cap cannot be tuned to manufacture significance.
+
+The diagram shows the flow of one test.
+
+```mermaid
+flowchart LR
+    A[Users] -->|random hash| B[Control]
+    A -->|random hash| C[Treatment]
+    B --> D[Metric per user, capped]
+    C --> E[Metric per user, capped]
+    D --> F[Difference and standard error]
+    E --> F
+    F --> G[z-score and p-value]
+```
+
+### 7. Power and minimum detectable effect
+
+**The idea in one sentence.** Before running a test, compute how many users you need so that a real effect of the size you care about would very likely show up as significant.
+
+**Building intuition.** Detecting a tiny effect in a noisy metric is like hearing a whisper in a loud room: you need many repetitions. Power analysis tells you how many. The smallest effect a test can reliably detect is its **minimum detectable effect (MDE)**.
+
+**The formula.** With equal arms of size $n$, two-sided significance level $\alpha$ and power $1-\beta$:
 
 $$
 n = \frac{2\,(z_{1-\alpha/2} + z_{1-\beta})^2\,\sigma^2}{\delta^2}.
 $$
 
-For $\alpha = 0.05$, power 80%, $(1.96 + 0.84)^2 \approx 7.84$, so $n \approx 16\sigma^2/\delta^2$ per arm (the "rule of 16"). Worked example: impression-level CTR $p = 5\%$, $\sigma^2 = p(1-p) = 0.0475$, relative MDE 1% means $\delta = 0.0005$:
+Here $n$ is the number of units per arm, $\sigma^2$ is the variance of the metric per unit, $\delta$ is the absolute effect you want to detect (the MDE), $\alpha$ is the false-positive rate you accept, $1-\beta$ is the probability of detecting a true effect of size $\delta$ (the power), and $z_q$ is the $q$-quantile of the standard normal distribution.
+
+**The rule of 16.** For $\alpha = 0.05$ and power 80%, $z_{0.975} = 1.96$ and $z_{0.80} = 0.84$, so $(1.96 + 0.84)^2 \approx 7.84$ and $n \approx 16\sigma^2/\delta^2$ per arm. This is the "rule of 16", worth memorising for quick estimates in an interview.
+
+**Worked example.** Impression-level CTR $p = 5\%$ has variance $\sigma^2 = p(1-p) = 0.0475$. A relative MDE of 1% means $\delta = 0.05 \times 0.01 = 0.0005$:
 
 $$
 n = \frac{2 \times 7.84 \times 0.0475}{0.0005^2} \approx 2.98 \times 10^6 \text{ per arm}.
 $$
 
-That number is wrong in practice because impressions are not independent; the correct unit is the user, which leads to the delta method below. MDE scales as $1/\sqrt{n}$: halving the MDE requires four times the traffic, which is why variance reduction is worth so much.
+**Why that number is wrong in practice.** It treats impressions as independent, and they are not: the same user generates many impressions, and their clicks are correlated (Section 2). The correct unit is the user, which leads to the delta method in Section 9 and a larger required sample.
 
-**CUPED.** Given a pre-experiment covariate $X$ (typically the same metric in the pre-period), define
+**MDE scales as $1/\sqrt{n}$.** Rearranging the formula, $\delta \propto \sigma/\sqrt{n}$. Halving the MDE requires four times the traffic: about 11.9 million per arm instead of 2.98 million in the example. Equivalently, halving the variance $\sigma^2$ halves the required traffic. That is why variance reduction is worth so much.
+
+The levers on required sample size are shown below.
+
+```mermaid
+flowchart LR
+    A[Required users per arm] --> B[Larger when variance is high]
+    A --> C[Four times larger when MDE halves]
+    A --> D[Larger for stricter alpha or higher power]
+    B --> E[Cut variance: CUPED, capping]
+    C --> F[Choose an MDE that matters to the business]
+```
+
+### 8. CUPED and CUPAC: variance reduction with pre-experiment data
+
+**The idea in one sentence.** Subtract from each user's metric the part that was predictable from before the experiment started, and the noise drops while the treatment effect stays the same.
+
+**Building intuition.** Some users are heavy clickers and some are light, and that difference dominates the variance of any engagement metric (Section 2). But we already know roughly who is heavy from last month's data. If a user clicked a lot last month, we expect them to click a lot this month regardless of treatment. Adjusting for that expectation removes noise that has nothing to do with the experiment.
+
+Small example: the adjustment coefficient is $\theta = 0.8$ and the average pre-period value is 10. A user with pre-period value $X = 12$ and in-experiment value $Y = 15$ gets the adjusted value $15 - 0.8 \times (12 - 10) = 13.4$. A user with $X = 8$ and $Y = 9$ gets $9 - 0.8 \times (8 - 10) = 10.6$. The adjusted values are closer together than the raw ones because the predictable part has been removed.
+
+**The formula.** Given a pre-experiment covariate $X$ (typically the same metric in the pre-period), define
 
 $$
 Y^{\text{cv}} = Y - \theta\,(X - \mathbb{E}[X]), \qquad \theta^{\star} = \frac{\mathrm{Cov}(Y,X)}{\mathrm{Var}(X)}.
 $$
 
-Then $\mathbb{E}[Y^{\text{cv}}] = \mathbb{E}[Y]$ (no bias, because $X$ is independent of assignment), and $\mathrm{Var}(Y^{\text{cv}}) = \mathrm{Var}(Y)(1 - \rho^2)$ where $\rho = \mathrm{corr}(X,Y)$. With $\rho = 0.7$ variance falls to 51%, roughly halving required sample size. CUPAC (control using predictions as covariates) replaces $X$ with an ML prediction of $Y$ from pre-period features, which is just a better-correlated covariate; the only rule is that nothing in the covariate can be affected by treatment. New users have no pre-period, so CUPED helps least where many launches matter most (onboarding).
+Here $Y$ is the in-experiment metric for a unit, $X$ is the same unit's pre-experiment covariate, $\mathbb{E}[X]$ is its average, $\theta$ is the adjustment coefficient, $\theta^\star$ is the variance-minimising choice (the same as the slope of regressing $Y$ on $X$), and $Y^{\text{cv}}$ is the adjusted ("control variate") metric. CUPED stands for Controlled-experiment Using Pre-Experiment Data.
 
-**Ratio metrics and the delta method.** Many metrics are ratios of sums whose denominator is random: CTR = clicks/impressions with users as the randomisation unit. Let user $i$ have $Y_i$ clicks and $N_i$ impressions, $R = \bar Y/\bar N$. The first-order Taylor expansion of $g(\bar Y,\bar N) = \bar Y/\bar N$ around $(\mu_Y,\mu_N)$ gives
+**Why there is no bias.** $\mathbb{E}[Y^{\text{cv}}] = \mathbb{E}[Y]$ because the subtracted term $X - \mathbb{E}[X]$ has mean zero. Crucially, $X$ is measured before assignment, so it is independent of assignment and has the same distribution in both arms. The difference of adjusted means between arms therefore still estimates the treatment effect.
+
+**Deriving the variance reduction step by step.**
+
+1. Expand: $\mathrm{Var}(Y - \theta X) = \mathrm{Var}(Y) - 2\theta\,\mathrm{Cov}(Y,X) + \theta^2\,\mathrm{Var}(X)$.
+2. Minimise over $\theta$ by setting the derivative to zero: $-2\,\mathrm{Cov}(Y,X) + 2\theta\,\mathrm{Var}(X) = 0$, so $\theta^\star = \mathrm{Cov}(Y,X)/\mathrm{Var}(X)$.
+3. Substitute back: $\mathrm{Var}(Y) - \mathrm{Cov}(Y,X)^2/\mathrm{Var}(X)$.
+4. Write $\mathrm{Cov}(Y,X)^2 = \rho^2\,\mathrm{Var}(Y)\,\mathrm{Var}(X)$, where $\rho = \mathrm{corr}(X,Y)$ is the correlation, to get
+
+$$
+\mathrm{Var}(Y^{\text{cv}}) = \mathrm{Var}(Y)(1 - \rho^2).
+$$
+
+**Worked example.** With $\rho = 0.7$, variance falls to $1 - 0.49 = 51\%$ of the original, roughly halving the required sample size. A test that needed 3 million users per arm now needs about 1.53 million, or equivalently the same traffic detects an effect about 29% smaller (since $\sqrt{0.51} \approx 0.71$).
+
+**CUPAC.** CUPAC (control using predictions as covariates) replaces $X$ with an ML prediction of $Y$ built from pre-period features. It is just a better-correlated covariate: a model that combines many signals usually correlates with $Y$ more strongly than last month's metric alone, so $\rho$ rises and variance falls further. The only rule is that **nothing in the covariate can be affected by treatment**. A feature logged after assignment can absorb part of the treatment effect and bias the result.
+
+The diagram contrasts the two covariate choices.
+
+```mermaid
+flowchart TD
+    A[Pre-experiment period] --> B[Same metric last period]
+    A --> C[Many pre-period features]
+    C --> D[ML model predicts Y]
+    B -->|CUPED| E[Covariate X]
+    D -->|CUPAC| E
+    E --> F[Adjusted metric Y minus theta times centred X]
+    F --> G[Variance times 1 minus rho squared]
+```
+
+**A limitation.** New users have no pre-period, so CUPED helps least where many launches matter most (onboarding). For them the covariate is missing or constant, $\rho$ is near zero, and there is no gain.
+
+### 9. Ratio metrics and the delta method
+
+**The idea in one sentence.** When you randomise users but measure a per-impression ratio such as CTR, the right variance must account for the fact that each user contributes a correlated bundle of impressions, and the delta method gives that variance cheaply.
+
+**Building intuition.** Many metrics are ratios of sums whose denominator is random: CTR = clicks/impressions with users as the randomisation unit. If you randomise users, the independent units are users, not impressions. A heavy user who sees 500 impressions and clicks often moves both the numerator and the denominator together. Treating those 500 impressions as 500 independent coin flips pretends you have far more independent evidence than you do.
+
+**The setup.** Let user $i$ have $Y_i$ clicks and $N_i$ impressions, with $n$ users per arm. The metric is
+
+$$
+R = \bar Y/\bar N,
+$$
+
+where $\bar Y$ and $\bar N$ are the average clicks and impressions per user. Write $\mu_Y$ and $\mu_N$ for their true means, $\sigma_Y^2$ and $\sigma_N^2$ for their per-user variances, and $\sigma_{YN}$ for the per-user covariance of clicks and impressions.
+
+**Deriving the formula.** The **delta method** approximates a smooth function of averages by its first-order Taylor expansion, then takes the variance of that linear approximation.
+
+1. Let $g(\bar Y,\bar N) = \bar Y/\bar N$. Its partial derivatives at $(\mu_Y,\mu_N)$ are $1/\mu_N$ with respect to $\bar Y$ and $-\mu_Y/\mu_N^2 = -R/\mu_N$ with respect to $\bar N$.
+2. The first-order expansion is $\hat R \approx R + \frac{1}{\mu_N}(\bar Y - \mu_Y) - \frac{R}{\mu_N}(\bar N - \mu_N)$.
+3. The variance of a linear combination $a\bar Y + b\bar N$ is $a^2\mathrm{Var}(\bar Y) + 2ab\,\mathrm{Cov}(\bar Y,\bar N) + b^2\mathrm{Var}(\bar N)$, and each of these averages has variance equal to the per-user quantity divided by $n$.
+4. Substituting $a = 1/\mu_N$ and $b = -R/\mu_N$:
 
 $$
 \mathrm{Var}(\hat R) \approx \frac{1}{n\,\mu_N^2}\left(\sigma_Y^2 - 2R\,\sigma_{YN} + R^2\sigma_N^2\right).
 $$
 
-Treating impressions as independent ignores the within-user correlation and typically understates the variance by a factor of 2 to 10 for engaged-user metrics, producing a flood of false positives. Bootstrap at the user level is an alternative; the delta method is cheaper and exact enough at scale.
+**Worked example.** Users average $\mu_N = 10$ impressions and $\mu_Y = 0.5$ clicks, so $R = 5\%$. Engaged users are heterogeneous: $\sigma_N^2 = 100$, $\sigma_Y^2 = 2.5$ and $\sigma_{YN} = 12$. The bracket is $2.5 - 2 \times 0.05 \times 12 + 0.05^2 \times 100 = 2.5 - 1.2 + 0.25 = 1.55$, so $\mathrm{Var}(\hat R) \approx 1.55/(100n) = 0.0155/n$.
 
-**Sample ratio mismatch (SRM).** If allocation is 50/50 and you observe 1,005,000 vs 995,000 users, the chi-square statistic is $2 \times 5000^2/10^6 = 50$ on one degree of freedom, $p \approx 10^{-12}$. The experiment is invalid until explained. Common causes: treatment changes the probability of being logged (crash, latency timeout, bot filtering keyed on behaviour), redirect-based assignment, triggering conditions evaluated after treatment, or residual effects from a previous experiment with the same hash seed.
+The naive impression-level formula treats all $10n$ impressions as independent: $p(1-p)/(10n) = 0.0475/(10n) = 0.00475/n$. The naive variance is about 3.3 times too small, so naive standard errors are about 1.8 times too narrow.
 
-**Novelty and primacy.** Users react to change itself. Novelty inflates early treatment effects (curiosity clicks on a new widget); primacy deflates them (users trained on the old layout). Plot the daily treatment effect, segment by new vs returning users (new users have no prior habit), and run long enough that the curve flattens. For changes intended to shift long-run behaviour, use long-term holdouts or a surrogate index.
+**Why it matters in practice.** Treating impressions as independent ignores the within-user correlation and typically understates the variance by a factor of 2 to 10 for engaged-user metrics, producing a flood of false positives. Tests that look significant at "p = 0.01" may really be at p = 0.2.
 
-**Interference.** SUTVA assumes one unit's outcome does not depend on others' assignments. It fails in: ads auctions with shared budgets (treatment model spends advertiser budget, starving control), two-sided marketplaces (treatment buyers book inventory control buyers would have booked), social features (sharing to control friends), and shared caches or model training (treatment data trains the control model). Bias direction is usually toward overstating treatment effect, because treatment takes resources from control.
+**Alternatives.** Bootstrap at the user level (resample whole users with replacement and recompute the ratio) is an alternative; the delta method is cheaper and exact enough at scale. It needs only five running sums per arm.
 
-Remedies, in rough order of cost:
+The diagram contrasts the two analyses.
+
+```mermaid
+flowchart TD
+    A[Randomise by user] --> B{Analysis unit}
+    B -->|impressions as independent| C[Variance too small]
+    C --> D[Many false positives]
+    B -->|user-level delta method or bootstrap| E[Correct variance]
+    E --> F[Trustworthy p-values]
+```
+
+### 10. Sample ratio mismatch
+
+**The idea in one sentence.** If the arms contain noticeably different numbers of users than the allocation promised, something in the pipeline is broken and the experiment cannot be trusted.
+
+**Building intuition.** Allocation is 50/50 and you observe 1,005,000 users in treatment and 995,000 in control. A 0.5% imbalance sounds harmless. But with two million users, random assignment should put each arm within roughly a thousand users of 1,000,000 (one standard deviation of an arm's count is $\sqrt{2{,}000{,}000 \times 0.25} \approx 707$). A deviation of 5,000 is about seven standard deviations.
+
+**The check.** Use a chi-square goodness-of-fit test:
+
+$$
+\chi^2 = \sum_{\text{arms}} \frac{(O - E)^2}{E} = \frac{5000^2}{10^6} + \frac{5000^2}{10^6} = 50.
+$$
+
+Here $O$ is the observed count in an arm and $E$ the expected count (1,000,000 each). On one degree of freedom, $\chi^2 = 50$ gives $p \approx 10^{-12}$. The experiment is invalid until explained.
+
+**Why it is so serious.** SRM means the users who ended up in each arm are not a random split. If treatment loses users, it typically loses particular users (those on slow devices, those who crashed), so the remaining populations differ and every metric comparison is biased in an unknown direction.
+
+**Common causes.** The diagram groups them.
+
+```mermaid
+flowchart LR
+    A[Sample ratio mismatch] --> B[Treatment changes chance of being logged]
+    B --> B1[Crash or latency timeout]
+    B --> B2[Bot filtering keyed on behaviour]
+    A --> C[Redirect-based assignment]
+    A --> D[Trigger evaluated after treatment]
+    A --> E[Residual effect of earlier experiment with same hash seed]
+```
+
+- Treatment changes the probability of being logged: a crash, a latency timeout, or bot filtering keyed on behaviour that treatment changes.
+- Redirect-based assignment, where one arm loses users during the redirect.
+- Triggering conditions evaluated after treatment, so treatment itself affects who is counted.
+- Residual effects from a previous experiment with the same hash seed, so users carry the earlier experiment's effects into one arm.
+
+**Why it matters in practice.** Run the SRM check automatically on every experiment, before anyone looks at the metrics.
+
+### 11. Novelty and primacy effects
+
+**The idea in one sentence.** Users react to change itself, so the effect you measure in the first days of a test can be larger or smaller than the effect that will persist.
+
+**Building intuition.** Add a shiny new widget to a home page. In week one, curious users click it just because it is new; by week four the curiosity has faded. That is **novelty**: it inflates early treatment effects. Now move the search box. Regular users reach for the old position out of habit and are briefly slower; once retrained, they do fine. That is **primacy**: it deflates early treatment effects because users are trained on the old layout.
+
+Example: a new widget shows +4% clicks in week one, +2% in week two, and +1% in weeks three and four. The durable effect is about +1%; reporting the two-week average of +3% would overstate it threefold.
+
+**How to detect and handle it.**
+
+- **Plot the daily treatment effect** rather than only the cumulative one. A trend up or down signals primacy or novelty.
+- **Segment by new versus returning users.** New users have no prior habit, so their effect approximates the long-run effect without novelty or primacy.
+- **Run long enough that the curve flattens.**
+- **For changes intended to shift long-run behaviour**, use **long-term holdouts** (a small group kept on the old experience for months) or a **surrogate index**, which predicts the long-term outcome from a combination of short-term metrics that historically forecast it. See [Chapter 30](./30_causal_inference_beyond_ab_tests.md) for surrogates.
+
+The diagram shows the two patterns.
+
+```mermaid
+flowchart LR
+    A[Change launched] --> B[Novelty: curiosity clicks]
+    A --> C[Primacy: old habits]
+    B --> D[Early effect too high, then decays]
+    C --> E[Early effect too low, then grows]
+    D --> F[Read effect after the curve flattens]
+    E --> F
+```
+
+### 12. Interference between units
+
+**The idea in one sentence.** Standard A/B analysis assumes that one user's outcome depends only on their own assignment, and when treatment and control share resources that assumption breaks and the measured effect is usually too large.
+
+**Building intuition.** Two ad-ranking models share one advertiser's daily budget of 100 dollars. The treatment model is more aggressive and spends 70 dollars before noon; control can only spend the remaining 30. The test shows treatment generating far more revenue than control. But if you launched treatment to everyone, the advertiser would still spend only 100 dollars. Treatment did not create value; it took budget from control. The A/B test measured a transfer, not a gain.
+
+**The assumption.** The **stable unit treatment value assumption (SUTVA)** says one unit's outcome does not depend on others' assignments. It fails in:
+
+- **Ads auctions with shared budgets**: the treatment model spends advertiser budget, starving control.
+- **Two-sided marketplaces**: treatment buyers book inventory that control buyers would have booked.
+- **Social features**: treatment users share content to control friends.
+- **Shared caches or model training**: treatment data trains the control model.
+
+**Direction of bias.** Bias is usually toward overstating the treatment effect, because treatment takes resources from control: treatment looks better and control looks worse than either would in a world where everyone had the same version.
+
+**Remedies, in rough order of cost.**
 
 - **Budget-split designs**: split each advertiser's budget into treatment and control halves so each arm is its own closed economy.
-- **Cluster randomisation**: randomise by graph cluster, geography or market; costs power because the effective $n$ is the number of clusters.
-- **Switchback**: randomise over time slices within a market; good for dispatch and pricing; requires period length longer than the carryover and analysis that accounts for autocorrelation (drop burn-in windows).
+- **Cluster randomisation**: randomise by graph cluster, geography or market; costs power because the effective $n$ is the number of clusters. A test across 50 cities has an effective sample size near 50, not millions of users.
+- **Switchback**: randomise over time slices within a market; good for dispatch and pricing; requires period length longer than the carryover and analysis that accounts for autocorrelation (drop burn-in windows, the first part of each period where the previous period's effect still lingers).
 - **Two-sided randomisation**: randomise both buyers and sellers to bracket the bias.
 
-**Sequential testing and peeking.** Checking a fixed-horizon test daily and stopping at the first $p<0.05$ inflates the false positive rate: roughly 14% with 5 looks, about 19% with 10, about 25% with 20 (classical results going back to Armitage and colleagues). Fixes: group-sequential designs with alpha spending (O'Brien-Fleming spends almost nothing early), always-valid inference such as the mixture sequential probability ratio test (mSPRT), or a firm commitment to the fixed horizon. Bayesian monitoring is not immune: optional stopping does not change the posterior, but it does change frequentist error rates of the decision rule, and that is what leadership cares about.
+The decision tree below summarises which design fits which situation.
 
-**Multiple testing.** Twenty metrics at $\alpha=0.05$ yield one false "significant" metric per experiment on average. Bonferroni controls family-wise error ($\alpha/m$) and is too conservative for metric dashboards. Benjamini-Hochberg controls the false discovery rate: sort p-values $p_{(1)} \le \dots \le p_{(m)}$, find the largest $k$ with $p_{(k)} \le k q/m$, reject $1..k$. The better structural fix is a metric hierarchy: one pre-declared decision metric, a small set of guardrails, and everything else labelled diagnostic.
+```mermaid
+flowchart TD
+    A[Do arms share a resource?] -->|no| B[Standard user-level A/B]
+    A -->|yes| C{What is shared}
+    C -->|advertiser budget| D[Budget-split design]
+    C -->|social graph or local market| E[Cluster randomisation]
+    C -->|supply in a market over time| F[Switchback]
+    C -->|both buyers and sellers| G[Two-sided randomisation]
+```
 
-### Interleaving for rankers
+**Trade-offs.** Every remedy buys lower bias with lower power or more engineering. Cluster and switchback designs reduce the effective sample size; budget splits need changes in the ad server. Choose the cheapest design that closes the main leakage channel.
 
-Interleaving shows each user one merged list from rankers A and B and credits clicks to the ranker that contributed the clicked item. It is a within-user comparison, so between-user variance cancels, and published industry reports (Chapelle et al. 2012; later Netflix and Airbnb write-ups) found it one to two orders of magnitude more sensitive than A/B on the same traffic. Team-draft interleaving: in each round, a coin decides which team picks first; each team adds its highest-ranked item not already in the list.
+### 13. Sequential testing and peeking
+
+**The idea in one sentence.** Checking a fixed-horizon test repeatedly and stopping the first time it looks significant gives noise many chances to cross the line, so the real false-positive rate is far above 5%.
+
+**Building intuition.** Picture an A/A test, where both arms get the same experience, so any "significant" result is a false positive. The z-statistic wanders randomly as data arrives. On any single day it has a 5% chance of being outside $\pm 1.96$. But if you look every day for 20 days and stop at the first crossing, you win if *any* of those 20 looks crosses. The looks are correlated, so it is not $1 - 0.95^{20} \approx 64\%$, but it is still far above 5%.
+
+**The numbers.** Checking a fixed-horizon test daily and stopping at the first $p<0.05$ inflates the false positive rate:
+
+| Number of looks | Actual false-positive rate |
+| --- | --- |
+| 1 | 5% |
+| 5 | roughly 14% |
+| 10 | about 19% |
+| 20 | about 25% |
+
+These are classical results going back to Armitage and colleagues.
+
+**Fixes.**
+
+- **Group-sequential designs with alpha spending.** Decide in advance how many looks you will take and how much of the 5% error budget each look may "spend". The O'Brien-Fleming boundary spends almost nothing early: early looks require an extreme z-statistic, and the final look uses a threshold close to the usual 1.96.
+- **Always-valid inference**, such as the mixture sequential probability ratio test (mSPRT). It produces p-values and confidence intervals that remain valid no matter when or how often you look, at the cost of somewhat wider intervals at any fixed time.
+- **A firm commitment to the fixed horizon**: compute the sample size up front (Section 7) and do not make decisions before it is reached.
+
+The diagram contrasts the approaches.
+
+```mermaid
+flowchart TD
+    A[Want to look at results early] --> B{Method}
+    B -->|naive daily peeking| C[False positives up to about 25 percent]
+    B -->|group-sequential, alpha spending| D[Pre-planned looks, error held at 5 percent]
+    B -->|mSPRT, always-valid| E[Look any time, error held at 5 percent]
+    B -->|fixed horizon| F[Decide only at planned end]
+```
+
+**A common confusion.** Bayesian monitoring is not immune. Optional stopping does not change the posterior, which is why Bayesians sometimes say peeking is harmless. But it does change the frequentist error rates of the decision rule, for example "ship when the probability that B beats A exceeds 95%", and that is what leadership cares about: how often the platform ships changes that do nothing.
+
+### 14. Multiple testing
+
+**The idea in one sentence.** The more metrics or variants you test, the more false "wins" you get by chance, so you either adjust thresholds or, better, decide in advance which metric makes the decision.
+
+**Building intuition.** Twenty metrics at $\alpha=0.05$ yield one false "significant" metric per experiment on average ($20 \times 0.05 = 1$). On a dashboard with 200 metrics, about 10 will light up green or red on a change that does nothing. Someone will find a story for each.
+
+**Two kinds of correction.**
+
+- **Bonferroni** controls the **family-wise error rate**, the chance of even one false positive, by testing each of $m$ metrics at $\alpha/m$. It is too conservative for metric dashboards: with 200 metrics each needs $p < 0.00025$.
+- **Benjamini-Hochberg (BH)** controls the **false discovery rate (FDR)**, the expected fraction of declared discoveries that are false, at a chosen level $q$. Procedure: sort p-values $p_{(1)} \le \dots \le p_{(m)}$, find the largest $k$ with $p_{(k)} \le k q/m$, reject hypotheses $1..k$.
+
+Here $m$ is the number of tests, $p_{(k)}$ is the $k$-th smallest p-value, and $q$ is the target false discovery rate.
+
+**Worked example.** Five metrics with $q = 0.05$ and sorted p-values 0.004, 0.012, 0.018, 0.30, 0.60.
+
+| Rank $k$ | p-value | BH threshold $kq/m$ | Passes? |
+| --- | --- | --- | --- |
+| 1 | 0.004 | 0.01 | yes |
+| 2 | 0.012 | 0.02 | yes |
+| 3 | 0.018 | 0.03 | yes |
+| 4 | 0.30 | 0.04 | no |
+| 5 | 0.60 | 0.05 | no |
+
+The largest passing $k$ is 3, so BH rejects the first three. Bonferroni tests each at $0.05/5 = 0.01$ and rejects only the first. BH finds more real effects while keeping the expected share of false discoveries at 5%.
+
+**The better structural fix.** Statistical corrections treat the symptom. The cure is a **metric hierarchy**: one pre-declared decision metric, a small set of guardrails (metrics that must not degrade, such as latency or revenue), and everything else labelled diagnostic, used to understand the result but never to decide it. See [Chapter 36](./36_ml_product_sense_and_metric_trees.md) for metric trees.
+
+### 15. Interleaving for rankers
+
+**The idea in one sentence.** Instead of showing different users different rankers, show every user one merged list drawn from both rankers and see which ranker's items they click, so each user acts as their own control.
+
+**Building intuition.** An A/B test compares one group of users on ranker A with a different group on ranker B, so the comparison has to fight through the huge differences between users (Section 2). Interleaving is like a blind taste test where each person sips both drinks: preferences between people no longer matter, only the preference within each person.
+
+Interleaving shows each user one merged list from rankers A and B and credits clicks to the ranker that contributed the clicked item. It is a within-user comparison, so between-user variance cancels, and published industry reports (Chapelle et al. 2012; later Netflix and Airbnb write-ups) found it one to two orders of magnitude more sensitive than A/B on the same traffic. In practice that means comparable conclusions from roughly 10 to 100 times less traffic.
+
+**Team-draft interleaving.** In each round, a coin decides which team picks first; each team adds its highest-ranked item not already in the list. It works like picking teams in a schoolyard.
+
+**Worked example.** Ranker A returns $[a_1, a_2, a_3]$ and ranker B returns $[b_1, a_1, b_2]$; we want 4 results.
+
+1. Round 1, the coin says A first. A adds $a_1$. B's top item $b_1$ is not yet in the list, so B adds $b_1$.
+2. Round 2, the coin says B first. B's next item $a_1$ is already shown, so B adds $b_2$. A then adds $a_2$.
+3. The user sees $[a_1, b_1, b_2, a_2]$, with $a_1$ and $a_2$ credited to A and $b_1$ and $b_2$ to B.
+
+If the user clicks $b_1$ and $b_2$, B wins this impression; if they click $b_1$ and $a_2$, it is a tie. Aggregated over many impressions, the share of wins tells you which ranker users prefer.
+
+The flow is shown below.
+
+```mermaid
+flowchart LR
+    A[Ranker A list] --> C[Team-draft merge]
+    B[Ranker B list] --> C
+    C --> D[One list shown to user]
+    D --> E[Clicks]
+    E --> F[Credit each click to its team]
+    F --> G[Win, loss or tie per impression]
+    G --> H[Aggregate preference for A or B]
+```
+
+**Code.** The implementation below follows the description: the team with fewer picks so far goes next, and ties are broken by a coin flip.
 
 ```python
 import random
@@ -161,49 +647,207 @@ def credit(clicked_docs, team):
     return (a > b) - (a < b)  # +1 A wins, -1 B wins, 0 tie
 ```
 
-Limitations: it measures preference on clicks in a single list, not downstream metrics like revenue, retention, or whole-page effects; it cannot evaluate changes to the candidate set size, UI or latency; and in ads the auction makes "merging" lists semantically awkward. Use interleaving as a fast filter, A/B for the launch decision.
+**Limitations.**
 
-### Counterfactual and off-policy evaluation
+- It measures preference on clicks in a single list, not downstream metrics like revenue, retention, or whole-page effects.
+- It cannot evaluate changes to the candidate set size, UI or latency, because both rankers share one page.
+- In ads the auction makes "merging" lists semantically awkward: prices and eligibility depend on the whole set of competing ads.
 
-Logged data $(x_i, a_i, r_i)$ was produced by a logging policy $\mu(a\mid x)$. We want the value of a target policy $\pi$, $V(\pi) = \mathbb{E}_{x}\mathbb{E}_{a\sim\pi(\cdot\mid x)}[r]$.
+**Why it matters in practice.** Use interleaving as a fast filter, A/B for the launch decision. Interleaving can screen ten candidate rankers in the time one A/B test takes, and the survivors go to a full A/B test. See [Chapter 10](./10_learning_to_rank.md) for ranking models and [Chapter 21](./21_evaluation_metrics_and_the_online_offline_gap.md) for how offline and online evaluation relate.
 
-- **IPS**: $\hat V_{\text{IPS}} = \frac{1}{n}\sum_i \frac{\pi(a_i\mid x_i)}{\mu(a_i\mid x_i)} r_i$. Unbiased if $\mu(a\mid x) > 0$ wherever $\pi(a\mid x)>0$ (support/overlap) and propensities are logged correctly. Variance grows with the weights; for slates the action space is combinatorial and weights explode.
-- **SNIPS**: divide by $\sum_i w_i$ instead of $n$. Biased (order $1/n$), much lower variance, invariant to adding a constant to rewards.
-- **Clipped IPS**: cap $w_i$ at $M$; trades bias for variance.
-- **Direct method (DM)**: fit $\hat q(x,a) \approx \mathbb{E}[r\mid x,a]$, then average $\sum_a \pi(a\mid x)\hat q(x,a)$. Low variance, biased by model misspecification, and the model was trained on $\mu$'s distribution.
-- **Doubly robust**:
+### 16. Counterfactual and off-policy evaluation
+
+**The idea in one sentence.** Off-policy evaluation (OPE) estimates how a new policy would have performed using only data logged under the old policy, by reweighting the logged outcomes toward what the new policy would have chosen.
+
+**Building intuition.** Your current recommender showed some items and logged the rewards (clicks). You want to know how a new recommender would do without launching it. The difficulty is that the log only contains rewards for actions the *old* policy took. If the new policy prefers an item the old one rarely showed, you have few observations of it, and each one must stand in for many.
+
+**The setup.** Logged data $(x_i, a_i, r_i)$ was produced by a logging policy $\mu(a\mid x)$. Here $x_i$ is the context (user, query), $a_i$ the action taken (item shown), $r_i$ the observed reward, and $\mu(a\mid x)$ the probability the logging policy chose action $a$ in context $x$ (the **propensity**). We want the value of a target policy $\pi$:
+
+$$
+V(\pi) = \mathbb{E}_{x}\mathbb{E}_{a\sim\pi(\cdot\mid x)}[r].
+$$
+
+That is, the average reward if contexts arrive as usual but actions are chosen by $\pi$.
+
+**Running example.** One context, two actions. The logging policy picks action 1 with probability 0.8 and action 2 with probability 0.2. The target policy always picks action 2. We have 10 logs: 7 used action 1, and 3 used action 2 with rewards 1, 0 and 0. Each action-2 log gets importance weight $w = \pi/\mu = 1/0.2 = 5$; action-1 logs get weight 0.
+
+**The estimators.**
+
+- **IPS** (inverse propensity scoring):
+
+$$
+\hat V_{\text{IPS}} = \frac{1}{n}\sum_i \frac{\pi(a_i\mid x_i)}{\mu(a_i\mid x_i)} r_i.
+$$
+
+Here $n$ is the number of logs and $w_i = \pi(a_i\mid x_i)/\mu(a_i\mid x_i)$ is the importance weight. Example: $(5 \times 1 + 5 \times 0 + 5 \times 0)/10 = 0.5$. IPS is unbiased if $\mu(a\mid x) > 0$ wherever $\pi(a\mid x)>0$ (support, also called overlap) and propensities are logged correctly. Variance grows with the weights; for slates (ranked lists of several items) the action space is combinatorial and weights explode.
+
+- **SNIPS** (self-normalised IPS): divide by $\sum_i w_i$ instead of $n$. Example: the weights sum to 15, not 10 (by chance action 2 was logged 3 times instead of the expected 2), so SNIPS gives $5/15 \approx 0.33$, correcting for that luck. It is biased (order $1/n$), has much lower variance, and is invariant to adding a constant to rewards.
+
+- **Clipped IPS**: cap $w_i$ at $M$; trades bias for variance. Example with $M = 3$: $(3 \times 1)/10 = 0.3$.
+
+- **Direct method (DM)**: fit a reward model $\hat q(x,a) \approx \mathbb{E}[r\mid x,a]$, then average $\sum_a \pi(a\mid x)\hat q(x,a)$ over contexts. Example: if the model predicts $\hat q(x,2) = 0.4$, DM gives 0.4. Low variance, biased by model misspecification, and the model was trained on $\mu$'s distribution, so it is least accurate exactly where $\pi$ differs most from $\mu$.
+
+- **Doubly robust (DR)**: start from the direct method and add an IPS-weighted correction for the model's errors:
 
 $$
 \hat V_{\text{DR}} = \frac{1}{n}\sum_i \left[\sum_a \pi(a\mid x_i)\,\hat q(x_i,a) + \frac{\pi(a_i\mid x_i)}{\mu(a_i\mid x_i)}\big(r_i - \hat q(x_i,a_i)\big)\right].
 $$
 
-Unbiased if either propensities or the reward model are correct; variance is driven by residuals rather than raw rewards.
+The first term is the model's prediction for the target policy; the second reweights the residuals $r_i - \hat q(x_i,a_i)$. Example: the first term averages 0.4; the residuals for action-2 logs are $0.6, -0.4, -0.4$, so the correction is $5 \times (0.6 - 0.4 - 0.4)/10 = -0.1$, and DR gives 0.3. DR is unbiased if either the propensities or the reward model are correct; variance is driven by residuals rather than raw rewards, which are usually smaller.
 
-**Position bias and click models.** Clicks in ranked lists conflate relevance with examination. The position-based model (PBM) posits $P(c=1\mid d,k) = \theta_k\,\gamma_d$, examination probability at rank $k$ times attractiveness. The cascade model assumes users scan top-down and stop at the first click. Unbiased learning to rank weights each click by $1/\theta_k$. Estimating $\theta_k$ needs intervention: small-scale result randomisation (swap rank 1 with rank $k$), intervention harvesting from naturally occurring ranking variation across experiments, or EM under the PBM. The thing nobody tells you is that $\theta_k$ is not one curve: it differs by device, query class and layout (a carousel is not a list), and a single global curve can be worse than none.
+| Estimator | Example value | Bias | Variance | Needs |
+| --- | --- | --- | --- | --- |
+| IPS | 0.50 | None if overlap and correct propensities | High | Logged propensities |
+| SNIPS | 0.33 | Small, order $1/n$ | Much lower | Logged propensities |
+| Clipped IPS | 0.30 | Grows as $M$ falls | Bounded | Propensities and a cap $M$ |
+| DM | 0.40 | From model misspecification | Low | A reward model |
+| DR | 0.30 | None if either part is right | Driven by residuals | Both |
 
-### Bandits
+The diagram shows how the estimators relate.
 
-Explore-exploit with $K$ arms. Regret after $T$ rounds: $\sum_t (\mu^{\star} - \mu_{a_t})$.
+```mermaid
+flowchart TD
+    A[Logged data with propensities] --> B[IPS: reweight rewards]
+    B --> C[SNIPS: normalise by sum of weights]
+    B --> D[Clipped IPS: cap weights at M]
+    A --> E[Direct method: reward model]
+    B --> F[Doubly robust]
+    E --> F
+```
 
-- **$\epsilon$-greedy**: simple, linear regret if $\epsilon$ fixed; but it produces logged propensities for free, which is precious for OPE.
-- **UCB1**: choose $\arg\max_a \hat\mu_a + \sqrt{2\ln t / n_a}$. Optimism under uncertainty; $O(\log T)$ regret.
-- **Thompson sampling**: sample $\tilde\mu_a$ from each arm's posterior (Beta for Bernoulli) and play the argmax. Also $O(\log T)$ in the Bernoulli case, empirically robust, handles delayed feedback and batching gracefully, and extends to contextual models via approximate posteriors (Laplace, bootstrap ensembles, last-layer Bayesian).
-- **Contextual bandits**: LinUCB, linear Thompson, neural variants; the practical issue is maintaining calibrated uncertainty in deep models.
+**Why it matters in practice.** OPE only works if the logging policy explored and logged its propensities. A deterministic production ranker that always shows the same top item gives zero support for alternatives, and no estimator can recover from that. See [Chapter 26](./26_reinforcement_learning_for_recommendation.md) for OPE in sequential settings.
 
-### Bayesian vs frequentist, practically
+### 17. Position bias and click models
 
-Frequentist tests answer "how surprising is this data if there is no effect?" and give error-rate guarantees on the procedure. Bayesian analysis answers "given a prior, how probable is it that B beats A and by how much?" and supports expected-loss decision rules. In practice: Bayesian with informative priors from the historical distribution of effect sizes is the honest way to deal with the winner's curse (published lifts shrink toward zero); frequentist procedures are easier to audit across thousands of experiments. Many mature platforms combine them: frequentist guardrails and sequential monitoring, empirical-Bayes shrinkage when reporting lift.
+**The idea in one sentence.** A click in a ranked list means "the user looked at this item *and* liked it", so to learn relevance from clicks you must undo the effect of position on whether the item was even looked at.
+
+**Building intuition.** Clicks in ranked lists conflate relevance with examination. The top result gets clicked partly because it is good and partly because everyone sees it. A great result at rank 8 may get few clicks simply because few users scroll that far. Training a ranker naively on clicks teaches it to keep whatever is already on top.
+
+**The position-based model (PBM).** The PBM posits
+
+$$
+P(c=1\mid d,k) = \theta_k\,\gamma_d.
+$$
+
+Here $c$ is the click indicator, $d$ the document, $k$ its rank, $\theta_k$ the probability that a user examines rank $k$, and $\gamma_d$ the attractiveness of the document, the probability of a click given it was examined. Examination probability at rank $k$ times attractiveness.
+
+**Worked example.** Suppose $\theta_1 = 1.0$ and $\theta_3 = 0.5$. A document with attractiveness $\gamma_d = 0.4$ is clicked with probability $0.4$ at rank 1 but only $0.5 \times 0.4 = 0.2$ at rank 3. **Unbiased learning to rank** weights each click by $1/\theta_k$: a click at rank 3 counts as $1/0.5 = 2$ clicks. Then the expected weighted clicks are $0.4$ at either rank, and the bias disappears.
+
+**The cascade model.** The cascade model assumes users scan top-down and stop at the first click. It explains why items below a clicked result get few clicks even when relevant.
+
+**Estimating $\theta_k$.** Estimating $\theta_k$ needs intervention, because from passive logs you cannot tell whether rank 1 is clicked more for being seen or for being good.
+
+- **Small-scale result randomisation**: swap rank 1 with rank $k$ for a small slice of traffic. The same documents appear at both positions, so the click ratio estimates $\theta_k/\theta_1$.
+- **Intervention harvesting**: exploit naturally occurring ranking variation across experiments, where the same document landed at different ranks for similar queries.
+- **EM under the PBM**: treat examination as a hidden variable and alternate between estimating $\theta$ and $\gamma$ with the expectation-maximisation algorithm.
+
+The diagram shows the pipeline.
+
+```mermaid
+flowchart LR
+    A[Raw clicks] --> B[Estimate examination per rank]
+    C[Swap experiments or harvested variation] --> B
+    B --> D[Weight each click by 1 over theta k]
+    D --> E[Unbiased learning to rank]
+```
+
+**The thing nobody tells you.** $\theta_k$ is not one curve: it differs by device, query class and layout (a carousel is not a list), and a single global curve can be worse than none. Mobile users scroll differently from desktop users; navigational queries concentrate attention on rank 1 far more than exploratory ones. Estimate per segment. See [Chapter 10](./10_learning_to_rank.md) for unbiased learning to rank.
+
+### 18. Bandits
+
+**The idea in one sentence.** A bandit algorithm learns which option is best while it is serving traffic, balancing exploiting the current best guess against exploring options that might be better.
+
+**Building intuition.** You have $K$ new headlines for an article (the **arms**). Each impression, you pick one and observe a click or not. Always showing the current leader risks never discovering that a rarely-tried headline is better; showing them uniformly wastes traffic on clear losers. Bandits interpolate.
+
+**Regret.** Performance is measured by regret after $T$ rounds:
+
+$$
+\text{Regret}(T) = \sum_{t=1}^{T} (\mu^{\star} - \mu_{a_t}).
+$$
+
+Here $\mu^\star$ is the expected reward of the best arm, $a_t$ is the arm chosen at round $t$, and $\mu_{a_t}$ is its expected reward. Example: if the best headline has CTR 10% and you show one with 6% for 200 rounds, those rounds add $200 \times 0.04 = 8$ expected clicks of regret.
+
+**The main algorithms.**
+
+- **$\epsilon$-greedy**: with probability $\epsilon$ pick a random arm, otherwise the best so far. Simple, linear regret if $\epsilon$ fixed (it keeps exploring forever); but it produces logged propensities for free, which is precious for OPE (Section 16).
+- **UCB1**: choose $\arg\max_a \hat\mu_a + \sqrt{2\ln t / n_a}$, where $\hat\mu_a$ is arm $a$'s observed mean reward, $n_a$ the number of times it was played, and $t$ the current round. Optimism under uncertainty: arms that are rarely tried get a large bonus. $O(\log T)$ regret.
+- **Thompson sampling**: sample $\tilde\mu_a$ from each arm's posterior (Beta for Bernoulli, exactly as in Section 4) and play the argmax. Also $O(\log T)$ in the Bernoulli case, empirically robust, handles delayed feedback and batching gracefully, and extends to contextual models via approximate posteriors (Laplace, bootstrap ensembles, last-layer Bayesian).
+- **Contextual bandits**: choose arms using features of the user and item; LinUCB, linear Thompson, neural variants. The practical issue is maintaining calibrated uncertainty in deep models.
+
+**Worked UCB1 example.** At round $t = 100$, arm A has been played 50 times with mean 0.10 and arm B 5 times with mean 0.06. With $2\ln 100 \approx 9.21$: A scores $0.10 + \sqrt{9.21/50} \approx 0.10 + 0.43 = 0.53$, and B scores $0.06 + \sqrt{9.21/5} \approx 0.06 + 1.36 = 1.42$. B is played next: its observed mean is lower, but it is so uncertain that it might be better.
+
+**Thompson in words.** Arm A with 10 clicks in 100 has posterior $\mathrm{Beta}(11, 91)$ under a uniform prior: narrow, centred near 11%. Arm B with 1 click in 5 has posterior $\mathrm{Beta}(2, 5)$: wide, centred near 29%. Sampling from each and picking the larger value naturally plays B often until its posterior narrows.
+
+The loop shared by all bandits is shown below.
+
+```mermaid
+flowchart LR
+    A[Current beliefs per arm] --> B[Choose arm: explore or exploit]
+    B --> C[Serve and log propensity]
+    C --> D[Observe reward]
+    D --> E[Update beliefs]
+    E --> A
+```
+
+| Algorithm | Regret | Logs propensities easily | Notes |
+| --- | --- | --- | --- |
+| $\epsilon$-greedy, fixed $\epsilon$ | Linear | Yes | Simplest; great for OPE data |
+| UCB1 | $O(\log T)$ | Deterministic, so no | Optimism under uncertainty |
+| Thompson sampling | $O(\log T)$ for Bernoulli | Estimable by Monte Carlo sampling | Robust to delay and batching |
+| Contextual: LinUCB, linear Thompson, neural | Depends on model | Varies | Needs calibrated uncertainty |
+
+See [Chapter 26](./26_reinforcement_learning_for_recommendation.md) for bandits and reinforcement learning in recommendation.
+
+### 19. Bayesian versus frequentist, practically
+
+**The idea in one sentence.** Frequentist and Bayesian methods answer different questions, and mature experimentation platforms use each where it is strongest.
+
+**Building intuition.** Frequentist tests answer "how surprising is this data if there is no effect?" and give error-rate guarantees on the procedure: run it on many experiments and at most 5% of null changes will be declared wins. Bayesian analysis answers "given a prior, how probable is it that B beats A and by how much?" and supports expected-loss decision rules, such as "ship if the expected loss from being wrong is below 0.1% of revenue".
+
+**The winner's curse.** Among many experiments, the ones that look like big wins are disproportionately those where noise happened to push upward. So published lifts shrink toward zero when re-measured. Bayesian with informative priors from the historical distribution of effect sizes is the honest way to deal with this.
+
+**Worked example.** Past experiments on the platform show true effects roughly normal with mean 0 and standard deviation 1%. A new test reports a lift of 2% with standard error 1%. With a normal prior and normal likelihood, the posterior mean is the observation times the shrinkage factor
+
+$$
+\frac{\tau^2}{\tau^2 + \mathrm{SE}^2} = \frac{1^2}{1^2 + 1^2} = 0.5,
+$$
+
+where $\tau$ is the prior standard deviation of true effects and $\mathrm{SE}$ the standard error of this test. The best estimate of the true lift is $2\% \times 0.5 = 1\%$, half the headline number. This is the same empirical-Bayes idea as the CTR shrinkage in Section 4, applied to experiment results.
+
+**Trade-offs.**
+
+| Aspect | Frequentist | Bayesian |
+| --- | --- | --- |
+| Question answered | How surprising is the data under no effect? | How probable is it that B beats A, and by how much? |
+| Guarantee | Error rates of the procedure | Coherent beliefs given the prior |
+| Strength | Easier to audit across thousands of experiments | Handles winner's curse, supports expected-loss decisions |
+| Weakness | Peeking and multiplicity need explicit correction | Prior choice must be defended; optional stopping still affects error rates |
+
+**What mature platforms do.** Many combine them: frequentist guardrails and sequential monitoring, empirical-Bayes shrinkage when reporting lift.
+
+**The whole evaluation funnel.** The diagram ties the chapter together: cheap offline checks first, then interleaving, then a variance-reduced A/B test that must pass trust checks before anyone reads the decision metric.
 
 ```mermaid
 flowchart LR
     A[Hypothesis] --> B[Offline eval and OPE]
     B --> C[Interleaving filter]
     C --> D[A/B test with CUPED]
-    D --> E{Trust checks SRM AA logging}
-    E -- fail --> F[Debug pipeline]
-    E -- pass --> G[Decision metric and guardrails]
+    D --> E{Trust checks: SRM, AA, logging}
+    E -->|fail| F[Debug pipeline]
+    E -->|pass| G[Decision metric and guardrails]
     G --> H[Launch with long-term holdout]
 ```
+
+### Key takeaways
+
+- Precision depends on the base rate as much as on the classifier: a 99%-recall, 1%-false-positive fraud detector at 0.1% prevalence is right only about 9% of the time.
+- The law of total variance explains both why variance reduction (CUPED, CUPAC) works and why user-clustered data needs user-level analysis such as the delta method.
+- Biased estimators often win on mean squared error: Beta-Binomial shrinkage, $(\alpha + c)/(\alpha + \beta + n)$, is the workhorse for cold-start CTR, and SNIPS usually beats IPS.
+- Ranking needs only order, but auctions, blending and pacing need calibrated probabilities; correct for negative downsampling with $p = w p'/(w p' + 1 - p')$ and check calibration per segment.
+- Size tests with the rule of 16, $n \approx 16\sigma^2/\delta^2$ per arm; halving the MDE costs four times the traffic.
+- Before reading any metric, check for sample ratio mismatch, and design around interference, novelty and primacy.
+- Peeking and many metrics inflate false positives; use sequential methods (alpha spending, mSPRT), Benjamini-Hochberg, and above all one pre-declared decision metric with guardrails.
+- Use interleaving and off-policy evaluation as fast, cheap filters, bandits to learn while serving, and A/B tests with empirical-Bayes shrinkage for the launch decision.
 
 ## Question bank
 

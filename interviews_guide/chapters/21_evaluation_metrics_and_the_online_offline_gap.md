@@ -31,9 +31,15 @@ For the interviewer, this chapter is one of the highest-signal areas in the loop
 
 ## Primer: what you must own
 
-### The evaluation ladder
+This primer covers how ranking, recommendation and ads systems are evaluated, and why a model that wins offline so often fails to win online. It starts with the "evaluation ladder", then works through the offline metrics for each stage of the pipeline (retrieval, ranking, calibration, diversity), then explains the mechanisms behind the online-offline gap, the counterfactual and online methods that close it, and finally how to design a metric system, review a launch and debug a neutral A/B test. Each section opens with the idea in one sentence, builds intuition with a small worked example, and only then gives the formulas. Every symbol is defined where it first appears.
 
-Treat evaluation as a ladder of increasingly expensive, increasingly faithful estimators of the quantity you actually care about: long-run user and business value.
+### 1. The evaluation ladder
+
+**The idea in one sentence.** Every evaluation method is an estimate of the one thing you actually care about, long-run user and business value, and the cheaper methods are the more biased ones.
+
+**Building intuition.** Think of evaluation as a ladder of increasingly expensive, increasingly faithful estimators of the quantity you actually care about: long-run user and business value. At the bottom you compute a metric on yesterday's logs in minutes. At the top you keep a small group of users away from your launches for months and see how their retention differs. Between them sit counterfactual replay, simulation and human ratings, interleaving and A/B tests.
+
+The diagram below shows the ladder from cheapest and fastest on the left to most faithful on the right.
 
 ```mermaid
 flowchart LR
@@ -45,82 +51,218 @@ flowchart LR
   F --> G[North star outcome]
 ```
 
-Each rung is cheaper and faster than the one to its right, and each is biased relative to it. The craft is knowing, for your system, how much each rung's signal predicts the next, and spending budget where the correlation breaks. A mature team can quote numbers like "an offline NDCG@10 gain of 1% has historically mapped to 0.1-0.3% session-time gain with a 60% sign agreement". An immature team cannot, and therefore cannot prioritise.
+Each rung is cheaper and faster than the one to its right, and each is biased relative to it. The craft is knowing, for your system, how much each rung's signal predicts the next, and spending budget where the correlation breaks.
 
-### Ranking and retrieval metrics
+**A small worked example.** Suppose your team has run 50 past experiments that had both an offline NDCG@10 readout and an online session-time readout. You fit a line through them and find that a 1% offline gain has mapped to between 0.1% and 0.3% online, and that in 30 of the 50 experiments the online result had the same sign as the offline one. That is a 60% sign agreement. Now a new model shows +2% offline. Your best guess for online is +0.2% to +0.6% session time, with a real chance (about 40%) that it comes out flat or negative. This tells you whether the A/B test slot is worth spending on it.
 
-Let a query (or request) $q$ have a ranked list of items $d_1, \dots, d_K$ with graded relevance $rel_i$, and let $R_q$ be the set of relevant items.
+A mature team can quote numbers like "an offline NDCG@10 gain of 1% has historically mapped to 0.1-0.3% session-time gain with a 60% sign agreement". An immature team cannot, and therefore cannot prioritise.
 
-**Recall@K** is the fraction of relevant items retrieved in the top $K$:
+**Why it matters in practice.** The ladder turns evaluation from a single gate into a budgeting problem. Cheap rungs filter many ideas; expensive rungs confirm few. If you do not know the exchange rate between rungs, you either ship things that only win offline or waste A/B capacity on ideas the cheap rungs could have killed.
+
+### 2. Ranking and retrieval metrics: recall, precision, MRR and MAP
+
+**The idea in one sentence.** Different list metrics reward different jobs: recall rewards not losing good items, MRR rewards putting one good answer first, and MAP rewards placing all relevant items high.
+
+**Building intuition.** Set up the notation first. Let a query (or request) $q$ have a ranked list of items $d_1, \dots, d_K$ with graded relevance $rel_i$, and let $R_q$ be the set of relevant items. Here $d_i$ is the item at position $i$, $K$ is the cut-off (how many positions we look at), and $rel_i$ is a relevance grade such as 0 (bad) to 4 (perfect).
+
+Take one query with four relevant items in the whole catalogue ($|R_q| = 4$). The model returns five items, and the relevant ones sit at positions 1, 3 and 4.
+
+- Recall@5 is $3/4 = 0.75$: we found three of the four relevant items.
+- Precision@5 is $3/5 = 0.6$: three of the five shown items are relevant.
+- Reciprocal rank is $1/1 = 1$, because the first relevant item is at position 1.
+- Average precision takes precision at each relevant position: P@1 $= 1$, P@3 $= 2/3$, P@4 $= 3/4$. Their sum is $2.417$; dividing by $|R_q| = 4$ gives AP $\approx 0.604$. The fourth relevant item was never retrieved, and it still counts in the denominator, which is how AP penalises missed items.
+
+**Recall@K.** It is the fraction of relevant items retrieved in the top $K$:
 
 $$
 \text{Recall@}K = \frac{|\{d_1,\dots,d_K\} \cap R_q|}{|R_q|}
 $$
 
-It is the right metric for candidate generation, because the job of retrieval is to not lose good items; order within the top $K$ is someone else's job. Choose $K$ to match the actual handoff size to the next stage (often 500-2000), not 10.
+Here the numerator counts relevant items in the top $K$, and the denominator counts all relevant items for the query. It is the right metric for candidate generation, because the job of retrieval is to not lose good items; order within the top $K$ is someone else's job. Choose $K$ to match the actual handoff size to the next stage (often 500-2000), not 10.
 
-**Precision@K** is the fraction of the top $K$ that is relevant. Rarely the primary metric, but useful in sparse-judgement settings.
+**Precision@K.** It is the fraction of the top $K$ that is relevant. It is rarely the primary metric, but useful in sparse-judgement settings, where you have labels only for what was shown and cannot count all relevant items.
 
-**MRR** (mean reciprocal rank) uses only the first relevant item:
+**MRR (mean reciprocal rank).** It uses only the first relevant item:
 
 $$
 \text{MRR} = \frac{1}{|Q|}\sum_{q} \frac{1}{\text{rank}_q}
 $$
 
-Right for navigational search and question answering where one good answer satisfies. Wrong for feeds.
+Here $Q$ is the set of queries, $|Q|$ is how many there are, and $\text{rank}_q$ is the position of the first relevant item for query $q$. For three queries whose first relevant items sit at ranks 1, 3 and 2, MRR is $(1 + 1/3 + 1/2)/3 \approx 0.611$. MRR is right for navigational search and question answering where one good answer satisfies. It is wrong for feeds, where users consume many items and the second, third and tenth items matter too.
 
-**Average precision** for a query averages precision at each relevant position: $\text{AP} = \frac{1}{|R_q|}\sum_{k: d_k \in R_q} \text{P@}k$. **MAP** averages AP over queries. It is binary-relevance and top-heavy; it penalises missed relevant items everywhere in the list.
+**Average precision and MAP.** Average precision for a query averages precision at each relevant position:
 
-**DCG and NDCG** handle graded relevance and position discount:
+$$
+\text{AP} = \frac{1}{|R_q|}\sum_{k: d_k \in R_q} \text{P@}k
+$$
+
+Here the sum runs over the positions $k$ that hold a relevant item, and $\text{P@}k$ is precision at cut-off $k$. **MAP** averages AP over queries. It is binary-relevance (an item is relevant or not, with no grades) and top-heavy; it penalises missed relevant items everywhere in the list.
+
+**Choosing among them.**
+
+| Metric | Rewards | Good fit | Poor fit |
+| --- | --- | --- | --- |
+| Recall@K | Not losing relevant items | Candidate retrieval | Final ranking order |
+| Precision@K | Clean top of list | Sparse judgements | Retrieval with large K |
+| MRR | First good answer high | Navigational search, QA | Feeds |
+| MAP | All relevant items high | Binary-label search | Graded relevance |
+
+### 3. DCG and NDCG: graded relevance with a position discount
+
+**The idea in one sentence.** NDCG gives more credit for highly relevant items and for putting them near the top, then divides by the best possible score so that every query lands between 0 and 1.
+
+**Building intuition.** Users look at position 1 far more than position 10, and a "perfect" result is worth more than a "somewhat relevant" one. DCG (discounted cumulative gain) captures both: each item contributes a gain that grows with its grade, divided by a discount that grows with its position. NDCG (normalised DCG) then divides by the DCG of the ideal order, so a query with many great items and a query with few are put on the same 0-to-1 scale.
+
+**A worked example.** A query returns three items with grades $(2, 0, 3)$. With exponential gain $2^{rel} - 1$, the gains are $3, 0, 7$. The discounts $\log_2(i+1)$ are $1$, $1.585$ and $2$.
+
+- DCG@3 $= 3/1 + 0/1.585 + 7/2 = 6.5$.
+- The ideal order is $(3, 2, 0)$, so IDCG@3 $= 7/1 + 3/1.585 + 0 = 8.893$.
+- NDCG@3 $= 6.5 / 8.893 \approx 0.731$.
+
+With linear gain $rel$ instead, DCG@3 $= 2 + 0 + 3/2 = 3.5$ and IDCG@3 $= 3 + 2/1.585 = 4.262$, so NDCG@3 $\approx 0.821$. Same ranking, different score: the choice of gain function matters.
+
+**The formulas.** DCG and NDCG handle graded relevance and position discount:
 
 $$
 \text{DCG@}K = \sum_{i=1}^{K} \frac{2^{rel_i} - 1}{\log_2(i+1)}, \qquad \text{NDCG@}K = \frac{\text{DCG@}K}{\text{IDCG@}K}
 $$
 
-IDCG is the DCG of the ideal ordering of the *judged* items for that query. Three subtleties interviewers probe: (1) queries with no relevant items have IDCG of zero and must be excluded or set by convention, and this choice changes the mean; (2) the gain $2^{rel}-1$ versus linear $rel$ matters when grades are 0-4; (3) NDCG computed over the model's own retrieved set, with unjudged items treated as irrelevant, rewards models that look like the judged pool (pooling bias).
+Here $rel_i$ is the grade of the item at position $i$, $2^{rel_i} - 1$ is its gain, $\log_2(i+1)$ is the position discount, and IDCG is the DCG of the ideal ordering of the *judged* items for that query.
 
-### Classification metrics for CTR and CVR
+**Three subtleties interviewers probe.**
 
-**AUC** is the probability that a random positive scores above a random negative. It is invariant to any monotone transform of scores, which means it is blind to calibration. For a ranker that feeds an auction or a multi-objective blend, that blindness is a liability.
+1. Queries with no relevant items have IDCG of zero and must be excluded or set by convention (for example NDCG = 0 or 1), and this choice changes the mean. If 10% of queries have no relevant items, scoring them as 1 versus excluding them can shift the average by several points.
+2. The gain $2^{rel}-1$ versus linear $rel$ matters when grades are 0-4. With exponential gain, a grade-4 item is worth 15 and a grade-2 item is worth 3, a 5x gap; with linear gain the gap is only 2x. The example above shows the scores diverge.
+3. NDCG computed over the model's own retrieved set, with unjudged items treated as irrelevant, rewards models that look like the judged pool (pooling bias). Judges labelled the items earlier systems returned; a new model that surfaces different, possibly better, items gets them counted as zeros.
 
-**GAUC** (group AUC) computes AUC per user (or per request) and averages with weights, typically impressions or clicks:
+**A common confusion.** NDCG is normalised per query, not across queries. A query with NDCG 0.9 is not necessarily "better served" than one with 0.7 in absolute terms; it is closer to its own ideal.
+
+### 4. Classification metrics for CTR and CVR: AUC and GAUC
+
+**The idea in one sentence.** AUC measures how well a model orders positives above negatives across the whole dataset, while GAUC measures it inside each user, which is where ranking decisions are actually made.
+
+**Building intuition.** CTR (click-through rate) and CVR (conversion rate) models output a probability per impression. **AUC** (area under the ROC curve) is the probability that a random positive scores above a random negative. You can compute it by counting pairs.
+
+Take two positives with scores 0.9 and 0.4, and three negatives with scores 0.8, 0.3 and 0.2. There are $2 \times 3 = 6$ positive-negative pairs. The 0.9 positive beats all three negatives; the 0.4 positive beats 0.3 and 0.2. That is 5 correct pairs out of 6, so AUC $\approx 0.833$.
+
+AUC is invariant to any monotone transform of scores (squaring them, halving them, applying a sigmoid), which means it is blind to calibration. For a ranker that feeds an auction or a multi-objective blend, that blindness is a liability, because those consumers use the actual probability values, not just their order.
+
+**Why global AUC misleads.** Consider two users. User A is a heavy clicker; the model gives all their impressions high scores. User B rarely clicks; all their scores are low.
+
+- User A: positives at 0.9 and 0.8, negative at 0.85. Within A, AUC $= 1/2 = 0.5$.
+- User B: positive at 0.15, negatives at 0.2 and 0.1. Within B, AUC $= 1/2 = 0.5$.
+
+Inside each user the model is no better than a coin flip. But pool everything: positives $\{0.9, 0.8, 0.15\}$, negatives $\{0.85, 0.2, 0.1\}$. Of the 9 pairs, 0.9 wins 3, 0.8 wins 2 and 0.15 wins 1, so global AUC $= 6/9 \approx 0.667$. The model earned credit purely for knowing that A clicks more than B.
+
+**GAUC.** Group AUC computes AUC per user (or per request) and averages with weights, typically impressions or clicks:
 
 $$
 \text{GAUC} = \frac{\sum_u w_u \, \text{AUC}_u}{\sum_u w_u}
 $$
 
-Global AUC rewards a model for separating heavy clickers from light clickers, which is a between-user signal that does not change any ranking decision inside a single request. GAUC removes that, and in practice correlates better with online ranking gains. Users with only positives or only negatives are dropped, which silently biases GAUC toward active users.
+Here $u$ indexes users (or requests), $\text{AUC}_u$ is the AUC computed only on that user's impressions, and $w_u$ is the user's weight. In the example, with impression weights of 3 each, GAUC $= (3 \times 0.5 + 3 \times 0.5)/6 = 0.5$, which honestly reports no within-user skill.
 
-**Log loss** is $-\frac{1}{N}\sum_i [y_i \log p_i + (1-y_i)\log(1-p_i)]$. It is a strictly proper scoring rule: it is minimised in expectation by reporting the true probability. It mixes ranking quality and calibration.
+Global AUC rewards a model for separating heavy clickers from light clickers, which is a between-user signal that does not change any ranking decision inside a single request. GAUC removes that, and in practice correlates better with online ranking gains.
 
-**Normalised entropy (NE)** divides log loss by the entropy of the background rate $\bar p$:
+**A common confusion.** Users with only positives or only negatives are dropped, because their AUC is undefined. This silently biases GAUC toward active users, who are the ones most likely to have both clicks and non-clicks. Report the fraction of users and impressions that survived.
+
+### 5. Log loss and normalised entropy
+
+**The idea in one sentence.** Log loss scores the predicted probabilities themselves, and normalised entropy rescales it so you can compare it across days and segments with different base rates.
+
+**Building intuition.** Log loss charges a penalty of $-\log p$ for the probability $p$ the model gave to what actually happened. If a click occurs and the model said 0.9, the penalty is $-\ln 0.9 \approx 0.105$. If it said 0.1, the penalty is $-\ln 0.1 \approx 2.303$, twenty-two times worse. Confident mistakes are very expensive.
+
+**Log loss.** It is
+
+$$
+\text{LogLoss} = -\frac{1}{N}\sum_i \big[y_i \log p_i + (1-y_i)\log(1-p_i)\big]
+$$
+
+Here $N$ is the number of impressions, $y_i \in \{0, 1\}$ is the label (1 for click), and $p_i$ is the predicted probability. It is a strictly proper scoring rule: it is minimised in expectation by reporting the true probability. It mixes ranking quality and calibration.
+
+**Why raw log loss is hard to compare.** A day with a 1% CTR has much lower log loss than a day with a 5% CTR even for an identical model, because rare events are easier to predict as "no". So raw log loss changes when traffic mix changes, not just when the model improves.
+
+**Normalised entropy (NE).** It divides log loss by the entropy of the background rate $\bar p$:
 
 $$
 \text{NE} = \frac{-\frac{1}{N}\sum_i [y_i \log p_i + (1-y_i)\log(1-p_i)]}{-[\bar p \log \bar p + (1-\bar p)\log(1-\bar p)]}
 $$
 
-NE of 1.0 means "no better than predicting the base rate". It makes log loss comparable across days and segments whose base CTR differs, which raw log loss is not. Production rule of thumb from large ads systems: NE improvements of 0.1-0.2% relative are meaningful and often ship; 1% is a large win.
+Here $\bar p$ is the average observed CTR in the evaluation set, and the denominator is the log loss you would get by predicting $\bar p$ for every impression.
 
-**Calibration.** Define calibration ratio as $\sum p_i / \sum y_i$ (predicted over observed). Expected calibration error bins predictions:
+**A worked example.** Let the base CTR be $\bar p = 0.02$. The denominator is $-(0.02 \ln 0.02 + 0.98 \ln 0.98) = 0.0782 + 0.0198 = 0.0980$ nats. If the model's log loss is 0.0950, then NE $= 0.0950 / 0.0980 \approx 0.969$, about 3% better than predicting the base rate.
+
+NE of 1.0 means "no better than predicting the base rate". It makes log loss comparable across days and segments whose base CTR differs, which raw log loss is not. Production rule of thumb from large ads systems: NE improvements of 0.1-0.2% relative are meaningful and often ship; 1% is a large win. In the example, moving NE from 0.969 to about 0.968 is a 0.1% relative improvement.
+
+### 6. Calibration
+
+**The idea in one sentence.** A model is calibrated when, among impressions it scores at 3%, about 3% actually convert, and calibration matters whenever predictions are multiplied, added or compared to a threshold.
+
+**Building intuition.** Imagine a weather forecaster who says "30% chance of rain" on 100 days. If it rains on about 30 of them, the forecaster is calibrated. A ranker can order items perfectly and still be badly calibrated, for example by predicting exactly double the true probability everywhere. AUC would not notice; an ad auction would.
+
+**Calibration ratio.** Define calibration ratio as $\sum p_i / \sum y_i$ (predicted over observed). Here $\sum p_i$ is the total of predicted probabilities, which is the number of clicks the model expects, and $\sum y_i$ is the number of clicks that happened. If the model expects 1,200 clicks and 1,000 happen, the ratio is 1.2: the model over-predicts by 20%. Compute it per segment (country, platform, ad type), because a ratio of 1.0 overall can hide 1.3 in one segment and 0.8 in another.
+
+**Expected calibration error (ECE).** ECE bins predictions and compares the average prediction to the average outcome in each bin:
 
 $$
 \text{ECE} = \sum_{b=1}^{B} \frac{n_b}{N}\,\left|\bar y_b - \bar p_b\right|
 $$
 
-ECE depends on binning (equal-width bins put almost everything in the first bin at 1% CTR; use equal-mass bins or log-spaced bins). Log loss decomposes (Murphy-style) into a calibration term, a resolution term and an irreducible uncertainty term, which is why you can improve log loss purely by recalibrating.
+Here $B$ is the number of bins, $n_b$ is the number of impressions in bin $b$, $N$ is the total, $\bar p_b$ is the mean prediction in the bin and $\bar y_b$ is the observed rate in the bin.
 
-Where calibration matters: anything that multiplies or adds predictions. Ads ($\text{eCPM} = \text{bid} \times p_{ctr} \times p_{cvr}$), multi-objective blends ($w_1 p_{click} + w_2 p_{like} + \dots$), thresholding (notifications), and budget pacing. Where it does not: a pure single-objective sort.
+For example, with two bins: bin 1 has 900 impressions, mean prediction 0.010 and observed rate 0.012; bin 2 has 100 impressions, mean prediction 0.10 and observed rate 0.07. ECE $= 0.9 \times 0.002 + 0.1 \times 0.03 = 0.0018 + 0.003 = 0.0048$.
 
-### Beyond accuracy: coverage, diversity, novelty, serendipity
+**A common confusion.** ECE depends on binning. Equal-width bins (0-0.1, 0.1-0.2, ...) put almost everything in the first bin at 1% CTR, so ECE says almost nothing. Use equal-mass bins (each holds the same number of impressions) or log-spaced bins.
 
-- **Catalogue coverage**: fraction of items recommended at least once over a period. Also the Gini coefficient of impressions across items. Low coverage signals popularity collapse and starves new-item learning.
-- **Intra-list diversity (ILD)**: mean pairwise distance within a slate, $\frac{2}{K(K-1)}\sum_{i<j}(1 - \cos(e_i, e_j))$. Depends entirely on the embedding you choose; use a fixed, independent embedding or category taxonomy so the metric does not move when the model changes its own representation.
-- **Novelty**: mean self-information of recommended items, $-\log_2 p(i)$, where $p(i)$ is item popularity. Rewards long-tail exposure.
+**Calibration inside log loss.** Log loss decomposes (Murphy-style) into a calibration term, a resolution term and an irreducible uncertainty term. Calibration measures how far predictions are from observed rates; resolution measures how well the model separates different outcomes; uncertainty is the entropy of the base rate, which no model can remove. This is why you can improve log loss purely by recalibrating, for example with a post-hoc isotonic or Platt layer, without changing the order of a single item.
+
+**Where calibration matters.** Anything that multiplies or adds predictions:
+
+- Ads: $\text{eCPM} = \text{bid} \times p_{ctr} \times p_{cvr}$, where eCPM is expected revenue per impression (conventionally per thousand impressions). Ad A bids 10 dollars per conversion with $p_{ctr} = 0.02$ and $p_{cvr} = 0.1$, giving 0.020. Ad B bids 5 dollars with $p_{ctr} = 0.03$ and $p_{cvr} = 0.1$, giving 0.015, so A should win. If B's CTR is over-predicted by 50% (0.045), its eCPM becomes 0.0225 and B wrongly wins, and the price charged changes too.
+- Multi-objective blends ($w_1 p_{click} + w_2 p_{like} + \dots$), where a mis-scaled head silently changes the effective weights.
+- Thresholding, such as sending a notification only when $p > 0.05$.
+- Budget pacing, which forecasts spend from predicted rates.
+
+Where it does not matter: a pure single-objective sort, where only the order is used.
+
+### 7. Beyond accuracy: coverage, diversity, novelty, serendipity
+
+**The idea in one sentence.** Accuracy metrics score each item in isolation, so you also need set-level and catalogue-level metrics that reveal when the system is narrowing onto the same few popular items.
+
+**Building intuition.** A feed can be highly "accurate" by showing every user the same twenty hits. Each click is real, but the catalogue starves, new items never collect labels, and users slowly get bored. The metrics below catch that drift.
+
+- **Catalogue coverage**: fraction of items recommended at least once over a period. If a catalogue has 10,000 items and 1,200 were shown at least once last week, coverage is 12%. Also track the Gini coefficient of impressions across items (0 means every item gets equal impressions; values near 1 mean a few items get almost all of them). Low coverage signals popularity collapse and starves new-item learning.
+- **Intra-list diversity (ILD)**: mean pairwise distance within a slate:
+
+$$
+\text{ILD} = \frac{2}{K(K-1)}\sum_{i<j}\big(1 - \cos(e_i, e_j)\big)
+$$
+
+Here $K$ is the slate size, $e_i$ is the embedding of item $i$, and $\frac{2}{K(K-1)}$ divides by the number of pairs. For a three-item slate with pairwise cosines 0.9, 0.2 and 0.3, the distances are 0.1, 0.8 and 0.7, and ILD $= 1.6 / 3 \approx 0.533$. ILD depends entirely on the embedding you choose; use a fixed, independent embedding or category taxonomy so the metric does not move when the model changes its own representation.
+
+- **Novelty**: mean self-information of recommended items, $-\log_2 p(i)$, where $p(i)$ is item popularity (the share of interactions the item receives). An item seen in 1 of 8 interactions carries 3 bits; one seen in 1 of 1,024 carries 10 bits. Novelty rewards long-tail exposure.
 - **Serendipity**: relevant and unexpected. Operationally: fraction of positively engaged items that a baseline (e.g., popularity or the user's history-similarity model) would not have recommended. Hard to measure offline; usually needs surveys or long-term retention signals.
 
-These are not decoration. They are the leading indicators of feedback-loop damage that a short A/B test cannot see.
+**Why it matters in practice.** These are not decoration. They are the leading indicators of feedback-loop damage that a short A/B test cannot see. A two-week test measures what users do with this week's slate; coverage and novelty tell you what the training data will look like in three months.
 
-### Choosing metrics per stage
+### 8. Choosing metrics per stage
+
+**The idea in one sentence.** Each stage of a recommendation pipeline has a different job, so each needs a different primary metric.
+
+**Building intuition.** A pipeline narrows millions of items to a handful. Retrieval must keep good items in the pool; pre-ranking must agree cheaply with the heavy ranker; the heavy ranker must order and calibrate; re-ranking must shape the whole slate. Judging a retriever by NDCG@10 is like judging a talent scout by who wins the final: it blames the scout for decisions made later.
+
+The diagram below maps each stage to the metric that fits its job.
+
+```mermaid
+flowchart LR
+  A[Retrieval: millions to thousands] --> B[Pre-ranking: thousands to hundreds]
+  B --> C[Heavy ranking: hundreds to tens]
+  C --> D[Re-ranking and slate]
+  A -.-> A1[Recall at handoff K]
+  B -.-> B1[Agreement with heavy ranker]
+  C -.-> C1[GAUC, NE, calibration]
+  D -.-> D1[Diversity, coverage, constraints]
+```
 
 | Stage | Primary offline metric | Why | Common mistake |
 |---|---|---|---|
@@ -130,22 +272,105 @@ These are not decoration. They are the leading indicators of feedback-loop damag
 | Re-ranking and slate | Diversity, coverage, constraint satisfaction, value per slate | Optimises set-level properties | Evaluating items independently |
 | Ads | NE, calibration ratio per segment, revenue replay | Calibrated eCPM drives auction | Optimising AUC and breaking pricing |
 
-### Why offline gains do not transfer
+**A worked example for pre-ranking.** Suppose the heavy ranker's top 50 (N = 50) for a request are known. The pre-ranker passes its top 300 (M = 300) forward. If 46 of the heavy ranker's top 50 are inside the pre-ranker's top 300, the pre-rank recall is $46/50 = 92\%$. The 4 missing items are good items the heavy ranker never got to see.
 
-This is the core of the chapter. The mechanisms, roughly in order of how often they bite:
+### 9. Why offline gains do not transfer
 
-1. **Selection (exposure) bias.** Logged data contains labels only for items the production policy chose to show. A new model that ranks unseen items highly is evaluated as if those items were negatives, or not evaluated at all. Offline metrics therefore favour models that imitate the logging policy. This is the single biggest reason that "more different" models look worse offline and better online, and "more similar" models the reverse.
-2. **Position bias.** Clicks depend on rank: $P(\text{click}) \approx P(\text{examine} \mid \text{pos})\,P(\text{relevant})$. A model that learns position as a proxy will look great offline and do nothing online. Mitigate with position as a training feature set to a constant at serving, a separate shallow position tower, or IPS weighting with estimated propensities from randomisation (e.g., RandPair or top-k swap experiments).
+**The idea in one sentence.** Offline metrics are computed on data that the current production model created, under conditions that differ from live serving, so they systematically mismeasure any model that behaves differently from production.
+
+**Building intuition.** This is the core of the chapter. Picture judging a new restaurant critic by comparing their picks to the dishes your regulars already ordered. A critic who recommends the same dishes scores well. A critic who recommends a great dish nobody has tried scores badly, because there is no record of anyone enjoying it. That is the online-offline gap in one picture.
+
+The diagram below groups the eight mechanisms by where they come from.
+
+```mermaid
+flowchart TD
+  G[Offline gain does not appear online]
+  subgraph DataProblems
+    A[Selection bias]
+    B[Position bias]
+    C[Feedback loops]
+    D[Distribution shift]
+  end
+  subgraph MeasurementProblems
+    E[Metric mismatch]
+    F[Leakage]
+  end
+  subgraph LiveSystemProblems
+    H[System effects]
+    I[Interference and marketplace]
+  end
+  DataProblems --> G
+  MeasurementProblems --> G
+  LiveSystemProblems --> G
+```
+
+The mechanisms, roughly in order of how often they bite:
+
+1. **Selection (exposure) bias.** Logged data contains labels only for items the production policy chose to show. A new model that ranks unseen items highly is evaluated as if those items were negatives, or not evaluated at all. Offline metrics therefore favour models that imitate the logging policy. This is the single biggest reason that "more different" models look worse offline and better online, and "more similar" models the reverse. Example: if production showed 20 items per request and the new model's top 5 include 2 items never shown, those 2 have no labels and count as zero, capping the new model's offline score.
+2. **Position bias.** Clicks depend on rank:
+
+$$
+P(\text{click}) \approx P(\text{examine} \mid \text{pos})\,P(\text{relevant})
+$$
+
+Here $P(\text{examine} \mid \text{pos})$ is the chance a user even looks at a given position, and $P(\text{relevant})$ is the chance they click once they look. If position 1 is examined 60% of the time and position 5 only 15%, an equally relevant item gets four times the clicks at the top. A model that learns position as a proxy will look great offline and do nothing online. Mitigate with position as a training feature set to a constant at serving, a separate shallow position tower, or IPS weighting with estimated propensities from randomisation (e.g., RandPair or top-k swap experiments).
+
 3. **Feedback loops.** The production model generated the training data for the candidate model. The candidate learns to agree with the incumbent. Popular items get more exposure, more labels, higher scores. Over months, this narrows coverage and inflates offline metrics while degrading long-term satisfaction.
 4. **Distribution shift.** Training on last month, serving next week: new items, trends, seasonality, and the shift caused by the new model itself (it changes what users see, therefore what they do).
-5. **Metric mismatch.** Offline target is click; business cares about long dwell, retention, or revenue. Offline unit is item; online unit is session or user. Offline averages over impressions (heavy users dominate); online decision metric is per-user (each user counts once).
+5. **Metric mismatch.** Offline target is click; business cares about long dwell, retention, or revenue. Offline unit is item; online unit is session or user. Offline averages over impressions (heavy users dominate); online decision metric is per-user (each user counts once). Example: one user with 900 impressions and nine users with 10 each; an impression-weighted offline metric gives the heavy user 90% of the weight, while a per-user online metric gives them 10%.
 6. **Leakage.** Features computed with future information (post-impression counters, label-derived features, non-point-in-time joins), or random splits that put the same session in train and test. Leakage yields offline gains that are physically impossible to realise online.
 7. **System effects.** Latency increases (a 20 ms p99 regression can wipe out a ranking gain), timeouts falling back to a worse model, caching, candidate-set differences between offline replay and online serving, and features that are fresh offline but stale online (training-serving skew; see [Production ML systems](./22_production_ml_systems.md)).
-8. **Interference and marketplace effects.** In ads and two-sided markets, changing one user's ranking changes budget depletion, prices and supply for others. A/B tests randomised by user are biased when treatment and control share budget or inventory.
+8. **Interference and marketplace effects.** In ads and two-sided markets, changing one user's ranking changes budget depletion, prices and supply for others. A/B tests randomised by user are biased when treatment and control share budget or inventory. If treatment spends an advertiser's daily budget by noon, control users see fewer of that advertiser's ads, and the measured difference exaggerates the true effect.
 
-### Counterfactual and replay evaluation
+The feedback loop deserves its own picture, because it is why offline metrics drift upward while the product gets worse.
 
-Given logs $(x_i, a_i, r_i, \mu(a_i \mid x_i))$ from logging policy $\mu$, estimate the value of a target policy $\pi$.
+```mermaid
+flowchart LR
+  A[Production model ranks items] --> B[Users see and click top items]
+  B --> C[Logs contain labels mostly for shown items]
+  C --> D[Next model trains on those logs]
+  D --> E[Next model agrees with incumbent]
+  E --> A
+  E --> F[Coverage narrows, offline metrics inflate]
+```
+
+**Why it matters in practice.** When someone shows you an offline win, your first question is which of these eight mechanisms could have produced it without any real improvement. Selection bias and leakage are the usual suspects.
+
+### 10. Counterfactual and replay evaluation
+
+**The idea in one sentence.** Counterfactual evaluation uses logs collected under the old policy to estimate how a new policy would have performed, by reweighting each logged event according to how much more or less likely the new policy is to take the logged action.
+
+**Building intuition.** Imagine a café that, for a month, chose a daily special by flipping a fair coin between soup and salad, and recorded how many customers were happy. Now the owner asks: "What if I had always served soup?" You do not need a new month of data. You look only at the days soup was served, and because soup was served on half the days, each soup day "stands in" for two days of the always-soup policy. That reweighting is the whole trick.
+
+A small worked example. The logging policy $\mu$ picks between two actions, A and B, uniformly, so $\mu(A \mid x) = \mu(B \mid x) = 0.5$. The target policy $\pi$ always picks A. We have four logged events:
+
+| Event | Logged action | Reward | Weight $\pi / \mu$ |
+|---|---|---|---|
+| 1 | A | 1 | 1 / 0.5 = 2 |
+| 2 | B | 1 | 0 / 0.5 = 0 |
+| 3 | A | 0 | 2 |
+| 4 | A | 1 | 2 |
+
+- **IPS** (defined below): $(2 \cdot 1 + 0 + 2 \cdot 0 + 2 \cdot 1) / 4 = 4/4 = 1.0$. The true value of "always A" in this sample is about $2/3$, so the estimate is noisy. With only four events, the weights make it overshoot.
+- **SNIPS** divides by the sum of weights, $2+0+2+2 = 6$, instead of $n = 4$: $4/6 \approx 0.667$. Much closer.
+- **Clipped IPS** with cap $M = 1.5$: weights become 1.5, so $(1.5 + 0 + 0 + 1.5)/4 = 0.75$.
+- **Replay** keeps only events where the logged action equals what $\pi$ would pick (events 1, 3, 4) and averages their rewards: $(1+0+1)/3 \approx 0.667$.
+- **DR** with a reward model $\hat r(x, A) = 0.6$: each event contributes $0.6$ plus a correction. Event 1: $0.6 + 2(1 - 0.6) = 1.4$. Event 2: $0.6 + 0 = 0.6$. Event 3: $0.6 + 2(0 - 0.6) = -0.6$. Event 4: $1.4$. Average: $(1.4 + 0.6 - 0.6 + 1.4)/4 = 0.7$.
+
+**The setup.** Given logs $(x_i, a_i, r_i, \mu(a_i \mid x_i))$ from logging policy $\mu$, estimate the value of a target policy $\pi$. Here $x_i$ is the context (user, query, time), $a_i$ is the action the production system took (the item or ranking shown), $r_i$ is the observed reward (click, purchase), and $\mu(a_i \mid x_i)$ is the probability the logging policy assigned to that action, called the **propensity**.
+
+The flow below shows how the estimators relate to each other and what each one needs.
+
+```mermaid
+flowchart LR
+  A[Serving logs with propensities] --> B[IPS: reweight rewards]
+  B --> C[SNIPS: normalise by total weight]
+  B --> D[Clipped IPS: cap weights]
+  A --> E[Reward model fit on logs]
+  E --> F[Doubly robust: model plus IPS correction]
+  B --> F
+  A --> G[Replay: keep matching actions]
+```
 
 **Inverse propensity scoring (IPS):**
 
@@ -153,11 +378,11 @@ $$
 \hat V_{\text{IPS}}(\pi) = \frac{1}{n}\sum_{i=1}^{n} \frac{\pi(a_i \mid x_i)}{\mu(a_i \mid x_i)}\, r_i
 $$
 
-Unbiased if $\mu(a \mid x) > 0$ wherever $\pi(a \mid x) > 0$ and propensities are correct. Variance scales with the importance weights, which explode for deterministic rankers and large action spaces.
+Here $n$ is the number of logged events, $\pi(a_i \mid x_i)$ is the probability the target policy would take the logged action, and the ratio $w_i = \pi(a_i \mid x_i) / \mu(a_i \mid x_i)$ is the **importance weight**. IPS is unbiased if $\mu(a \mid x) > 0$ wherever $\pi(a \mid x) > 0$ (the logging policy must sometimes try everything the target policy would do) and the propensities are correct. Its variance scales with the importance weights, which explode for deterministic rankers and large action spaces: if $\mu$ showed an item with probability 0.001, a single click on it gets weight 1,000.
 
-**Self-normalised IPS (SNIPS)** divides by $\sum_i w_i$ instead of $n$: slightly biased, much lower variance, and invariant to adding a constant to rewards.
+**Self-normalised IPS (SNIPS)** divides by $\sum_i w_i$ instead of $n$: slightly biased, much lower variance, and invariant to adding a constant to rewards. The last property matters because plain IPS gives a different answer if you encode "no click" as 0 versus -1, which is absurd.
 
-**Clipped IPS** caps $w_i \le M$: trades bias for variance.
+**Clipped IPS** caps $w_i \le M$: trades bias for variance. Capping stops one rare event dominating the estimate, at the cost of systematically under-crediting actions the logging policy rarely took.
 
 **Doubly robust (DR)** combines a reward model $\hat r(x,a)$ with IPS correction:
 
@@ -165,33 +390,112 @@ $$
 \hat V_{\text{DR}}(\pi) = \frac{1}{n}\sum_i \Big[ \sum_a \pi(a \mid x_i)\hat r(x_i, a) + \frac{\pi(a_i \mid x_i)}{\mu(a_i \mid x_i)}\big(r_i - \hat r(x_i, a_i)\big) \Big]
 $$
 
-Unbiased if either the propensities or the reward model is correct; variance lower than IPS when $\hat r$ is decent.
+Here $\hat r(x, a)$ is a model's prediction of the reward for action $a$ in context $x$. The first term is the "direct method": what the reward model thinks $\pi$ would earn. The second term is an IPS-weighted correction for the reward model's error on the actions actually logged. DR is unbiased if either the propensities or the reward model is correct (hence "doubly" robust); its variance is lower than IPS when $\hat r$ is decent, because the correction only has to reweight the residual $r_i - \hat r$, which is small when the model is good.
 
-**Replay (rejection sampling)** for uniformly randomised logs: keep only events where the target policy's choice matches the logged action, and average their rewards (Li et al., 2011). Unbiased under uniform logging, but discards most data; needs a randomised traffic bucket.
+**Replay (rejection sampling)** for uniformly randomised logs: keep only events where the target policy's choice matches the logged action, and average their rewards (Li et al., 2011). It is unbiased under uniform logging, but discards most data (with $K$ uniform actions you keep about $1/K$ of events) and needs a randomised traffic bucket.
 
-**Slates and rankings.** Full-slate propensities are astronomically small. Practical estimators factorise: the pseudo-inverse estimator (Swaminathan et al., 2017) assumes additive slot rewards; position-based click models give per-position propensities. In production, the pragmatic path is: run a small exploration bucket (0.5-2% of traffic) with controlled randomisation (e.g., shuffle within top-k, or epsilon-greedy insertions), log propensities, and use it for both unbiased evaluation and debiased training.
+**Slates and rankings.** Full-slate propensities are astronomically small: the chance of showing one exact ordering of 10 items out of 1,000 candidates is effectively zero, so weights are unusable. Practical estimators factorise. The pseudo-inverse estimator (Swaminathan et al., 2017) assumes additive slot rewards, meaning the slate's reward is the sum of per-slot contributions. Position-based click models give per-position propensities. In production, the pragmatic path is: run a small exploration bucket (0.5-2% of traffic) with controlled randomisation (e.g., shuffle within top-k, or epsilon-greedy insertions), log propensities, and use it for both unbiased evaluation and debiased training.
 
-The thing nobody tells you: the logging propensity is a production artefact. If you do not log the exact score, temperature, candidate set and randomisation seed at serving time, you cannot reconstruct it later, and no amount of modelling cleverness will save the estimator.
+| Estimator | Bias | Variance | Needs |
+|---|---|---|---|
+| IPS | Unbiased with correct propensities and full support | High | Logged propensities |
+| SNIPS | Slight | Much lower | Logged propensities |
+| Clipped IPS | Grows as cap $M$ shrinks | Bounded by $M$ | Logged propensities, a cap |
+| Doubly robust | Unbiased if either part is correct | Lower than IPS with decent $\hat r$ | Propensities and a reward model |
+| Replay | Unbiased under uniform logging | High, discards most data | Uniformly randomised bucket |
 
-### Interleaving
+**The thing nobody tells you.** The logging propensity is a production artefact. If you do not log the exact score, temperature, candidate set and randomisation seed at serving time, you cannot reconstruct it later, and no amount of modelling cleverness will save the estimator.
 
-Team-draft interleaving merges two rankers' lists into one, attributing each click to the ranker that contributed the item. It is 10-100x more sensitive than an A/B test for ranking quality because each user is their own control. It answers "which ranker do users prefer at the margin" and not "does this increase revenue or retention", and it does not capture slate-level or long-term effects. Use it as a fast filter before A/B.
+### 11. Interleaving
 
-### Simulation
+**The idea in one sentence.** Interleaving shows each user a single merged list built from two rankers and counts whose items get clicked, so every user directly compares the two rankers.
 
-User simulators (rule-based, model-based, or increasingly LLM-based agents) let you evaluate long-horizon policies and feedback loops without production traffic. Their weakness is that the simulator is itself a model of user behaviour learned from the same biased logs. Use simulation to compare *relative* policy behaviour on mechanisms (does this policy collapse diversity over 100 steps?) rather than to predict absolute online numbers.
+**Building intuition.** In an A/B test, half the users taste coffee A and half taste coffee B, and you compare average ratings across two different groups of people. Their tastes differ a lot, so you need many people to see a small difference. Interleaving is a blind side-by-side taste test: each person gets both cups and says which they prefer. Because each person is their own control, the person-to-person noise cancels out.
 
-### Online evaluation: A/B tests, holdouts and long-term holdbacks
+**How team-draft interleaving works.** Team-draft interleaving merges two rankers' lists into one, attributing each click to the ranker that contributed the item. It works like picking teams in a playground: a coin flip decides which ranker picks first in each round, and each ranker adds its highest-ranked item not already in the merged list.
+
+A small worked example. Ranker A returns `[d1, d2, d3, d4]`; ranker B returns `[d2, d5, d1, d6]`.
+
+1. Round 1: the coin says A picks first. A adds d1 (team A). B's top item not yet used is d2, so B adds d2 (team B).
+2. Round 2: the coin says B first. B's next unused item is d5 (team B). A's next unused item is d3 (team A).
+3. The merged list shown to the user is `[d1, d2, d5, d3]`.
+
+The user clicks d2 and d5. Both belong to team B, so this impression counts as a win for B. Over many impressions you report the fraction of impressions B wins versus A wins.
+
+The diagram shows the flow from two rankers to a preference verdict.
+
+```mermaid
+flowchart LR
+  A[Ranker A list] --> C[Team-draft merge with coin flips]
+  B[Ranker B list] --> C
+  C --> D[One merged list shown to user]
+  D --> E[Clicks credited to contributing team]
+  E --> F[Win rate of A versus B]
+```
+
+**Why it matters in practice.** Interleaving is 10-100x more sensitive than an A/B test for ranking quality because each user is their own control. A ranking change that needs four weeks of a large A/B bucket can often be resolved by interleaving in days with a fraction of the traffic.
+
+**Its limits.** It answers "which ranker do users prefer at the margin" and not "does this increase revenue or retention". It does not capture slate-level effects (such as the whole page becoming more diverse) or long-term effects, because the user never experiences either ranker on its own. Use it as a fast filter before A/B: interleave many candidates, then A/B-test only the winners.
+
+### 12. Simulation
+
+**The idea in one sentence.** A user simulator is a model that plays the role of users, so you can run a recommendation policy for many steps and watch what happens without touching production traffic.
+
+**Building intuition.** Pilots train in flight simulators. The simulator is not the real sky, but it is good enough to tell you whether a manoeuvre is dangerous. You would never use it to predict the exact fuel consumption of tomorrow's flight. Recommender simulators are the same: useful for comparing behaviours, unreliable for absolute numbers.
+
+User simulators come in three flavours: rule-based (hand-written behaviour such as "clicks the first relevant item with probability 0.3"), model-based (a click or dwell model trained on logs), or increasingly LLM-based agents that read item descriptions and "decide" as a persona would. They let you evaluate long-horizon policies and feedback loops, which one-step offline metrics cannot see.
+
+A small worked example. You simulate two policies for 100 steps on 1,000 simulated users. Policy P1 starts with 800 distinct items shown per day and ends at 790. Policy P2 starts at 800 and ends at 150, because it keeps reinforcing whatever got clicked early. Even if the simulator's click rates are off by 30%, the qualitative finding (P2 collapses diversity) is trustworthy enough to act on. A claim like "P1 will lift online CTR by 1.8%" is not.
+
+The loop below is what a simulator lets you run offline, and why it inherits the biases of its training logs.
+
+```mermaid
+flowchart LR
+  A[Biased production logs] --> B[Train user simulator]
+  B --> C[Simulated user responds]
+  D[Candidate policy] --> E[Recommend items]
+  E --> C
+  C -->|simulated feedback| D
+  C --> F[Track diversity and engagement over many steps]
+```
+
+**The weakness.** The simulator is itself a model of user behaviour learned from the same biased logs. It has never seen how users react to items the production policy never showed, so it will tend to reward policies that resemble the incumbent, which is the same selection bias from section 9.
+
+**How to use it.** Use simulation to compare *relative* policy behaviour on mechanisms (does this policy collapse diversity over 100 steps?) rather than to predict absolute online numbers.
+
+### 13. Online evaluation: A/B tests, holdouts and long-term holdbacks
+
+**The idea in one sentence.** An A/B test is the final judge, but for ranking systems it has specific traps (the right unit, ratio metrics, variance, novelty, and long-term drift) that you must handle to trust its answer.
+
+**Building intuition.** Think of an A/B test as a clinical trial for your ranker. A trial needs the right patients randomised the right way, enough of them to see the effect, follow-up long enough to see whether the benefit lasts, and a control group kept untreated for long-term comparison. Each bullet below maps to one of those needs.
 
 Fundamentals live in [Probability, statistics and experimentation](./01_probability_statistics_and_experimentation.md); here, what matters specifically for ranking systems:
 
-- **Unit of randomisation** is usually the user. Use the same unit for analysis; ratio metrics (CTR = clicks / impressions) need the delta method because impressions are random and correlated within user.
-- **Variance reduction** with CUPED (pre-period covariate adjustment) commonly gives 20-50% variance reduction on engagement metrics, equivalent to 1.25-2x traffic.
-- **Novelty and primacy effects**: visible UI or ranking changes cause transient behaviour. Plot the treatment effect by day-since-exposure, not by calendar day.
-- **Long-term holdbacks**: keep 1-5% of users on a frozen or "launch-reverted" experience for 3-12 months. The cumulative effect of a quarter's launches is often 30-60% of the sum of individual A/B readouts, because of overlap, novelty decay and metric gaming. Without a holdback you will never know.
-- **Surrogate indices**: combine short-term outcomes $S$ into a predictor of long-term outcome $Y$ (e.g., 6-month retention), trained on historical experiments or observational data, under the assumption that the treatment affects $Y$ only through $S$ (Athey et al., 2019, *The Surrogate Index*). The assumption is strong; validate it on past experiments where you have both.
+- **Unit of randomisation** is usually the user. Use the same unit for analysis. Ratio metrics (CTR = clicks / impressions) need the delta method because impressions are random and correlated within user. Concretely: if you randomise users but compute standard errors as if each impression were independent, a heavy user with 500 impressions counts as 500 independent observations, and your confidence interval comes out far too narrow. The delta method computes the variance of the ratio from per-user totals of clicks and impressions, so each user is one observation.
+- **Variance reduction** with CUPED (Controlled-experiment Using Pre-Experiment Data: subtract the part of each user's metric predicted by their pre-period behaviour) commonly gives 20-50% variance reduction on engagement metrics, equivalent to 1.25-2x traffic. The arithmetic: the sample size you need is proportional to variance, so cutting variance by 20% is like having $1/0.8 = 1.25$ times the traffic, and cutting it by 50% is like having $1/0.5 = 2$ times.
+- **Novelty and primacy effects**: visible UI or ranking changes cause transient behaviour. Novelty means users click more at first because something is new; primacy means users initially resist change and engage less. Plot the treatment effect by day-since-exposure, not by calendar day, because users enter the experiment on different dates and calendar-day plots mix fresh and seasoned users.
+- **Long-term holdbacks**: keep 1-5% of users on a frozen or "launch-reverted" experience for 3-12 months. The cumulative effect of a quarter's launches is often 30-60% of the sum of individual A/B readouts, because of overlap, novelty decay and metric gaming. For example, ten launches that each read +1% sum to +10%, but the holdback typically shows only +3% to +6%. Without a holdback you will never know.
+- **Surrogate indices**: combine short-term outcomes $S$ into a predictor of long-term outcome $Y$ (e.g., 6-month retention), trained on historical experiments or observational data, under the assumption that the treatment affects $Y$ only through $S$ (Athey et al., 2019, *The Surrogate Index*). Here $S$ might be two-week engagement signals such as active days and sessions, and $Y$ is the outcome you actually care about but cannot wait for. The assumption is strong; validate it on past experiments where you have both.
 
-### Metric system design
+The timeline below shows how these pieces fit together over the life of a launch.
+
+```mermaid
+flowchart LR
+  A[Pre-period data for CUPED] --> B[Two to four week A/B test]
+  B --> C[Read effect by day since exposure]
+  C --> D[Surrogate index predicts long-term outcome]
+  D --> E[Launch decision]
+  E --> F[Long-term holdback of 1 to 5 percent]
+  F --> G[Quarterly cumulative readout]
+```
+
+**A common confusion.** "We randomised by user, so we can compute CTR per impression and use a t-test." No. The analysis unit must match the randomisation unit, or the variance is understated and you will ship false positives.
+
+### 14. Metric system design
+
+**The idea in one sentence.** A good metric system is layered: one slow north star for long-term value, a fast decision metric that tracks it, guardrails you must not break, and diagnostics that explain movements.
+
+**Building intuition.** Think of a car dashboard. The destination is the north star: you check it rarely. The speedometer is the decision metric: you act on it every minute. Warning lights are guardrails: you stop if one turns red, regardless of speed. The engine diagnostics port tells a mechanic why something happened. You would not drive using only the destination, or only the warning lights.
 
 A healthy metric system for a surface has four layers:
 
@@ -202,15 +506,69 @@ A healthy metric system for a surface has four layers:
 | Guardrails | Must not regress beyond threshold | Crash rate, latency p99, reports, unfollows, creator-side exposure Gini, revenue |
 | Diagnostics | Explain why | CTR, completion rate, coverage, per-source recall |
 
-Two properties to demand of any decision metric. **Sensitivity**: can a realistic change move it detectably within two weeks at your traffic? Measure it as the fraction of historical experiments that reached significance. **Directionality**: does movement in it agree in sign with the north star on experiments where both were measured? A metric that is sensitive but not directional is worse than useless; it gives you confident wrong answers.
+The diagram shows how the layers feed a launch decision.
 
-**Goodhart's law** in recsys looks like: optimising CTR produces clickbait; optimising watch time produces autoplay loops and late-night binges; optimising likes produces outrage. The defence is a portfolio: a decision metric that includes a quality component (survey satisfaction, dwell above a threshold, negative feedback penalty), explicit counter-metrics, and periodic re-validation of directionality.
+```mermaid
+flowchart TD
+  A[Diagnostics: CTR, completion, coverage] -->|explain| B[Decision metric: satisfied watch time per user]
+  B -->|validated to predict| C[North star: retention, active days]
+  D[Guardrails: latency, crashes, reports, revenue] -->|veto if breached| E[Launch decision]
+  B --> E
+```
 
-### Launch review criteria
+**Two properties to demand of any decision metric.**
 
-A launch memo that a Principal would sign has: the pre-registered decision metric and minimum detectable effect; results with confidence intervals, not just p-values; guardrails with their thresholds and readouts; segment analysis (new vs tenured users, platforms, geos, cold-start items) with multiple-comparison awareness; the novelty curve; the cost (serving, training, latency) and the exchange rate used to trade it off; an offline-to-online consistency check; and a holdback plan. "Stat-sig positive on the primary metric" is necessary, not sufficient.
+- **Sensitivity**: can a realistic change move it detectably within two weeks at your traffic? Measure it as the fraction of historical experiments that reached significance. For example, if 40 of your last 200 ranking experiments reached significance on the metric, its sensitivity is 20%. A metric at 2% is too slow to steer by.
+- **Directionality**: does movement in it agree in sign with the north star on experiments where both were measured? For example, among 30 past experiments with a long enough readout to measure retention, the decision metric moved in the same direction as retention in 27, which is 90% agreement.
 
-### Debugging a neutral A/B test
+A metric that is sensitive but not directional is worse than useless; it gives you confident wrong answers.
+
+**Goodhart's law** ("when a measure becomes a target, it ceases to be a good measure") in recsys looks like: optimising CTR produces clickbait; optimising watch time produces autoplay loops and late-night binges; optimising likes produces outrage. The defence is a portfolio: a decision metric that includes a quality component (survey satisfaction, dwell above a threshold, negative feedback penalty), explicit counter-metrics, and periodic re-validation of directionality.
+
+| Metric optimised alone | Failure mode | Counter-measure |
+|---|---|---|
+| CTR | Clickbait | Dwell above a threshold, negative feedback penalty |
+| Watch time | Autoplay loops, late-night binges | Survey satisfaction in the decision metric, explicit counter-metrics |
+| Likes | Outrage content | Reports and unfollows as guardrails |
+
+### 15. Launch review criteria
+
+**The idea in one sentence.** A launch decision needs more than a significant p-value: it needs a pre-committed metric, effect sizes with uncertainty, guardrails, segments, costs and a plan to check the effect later.
+
+**Building intuition.** A pilot does not take off just because the engine started. They run a checklist, because each item catches a different way the flight can fail. A launch memo is the same kind of checklist for a model change.
+
+A launch memo that a Principal would sign has:
+
+1. **The pre-registered decision metric and minimum detectable effect (MDE).** Pre-registered means written down before the test started, so nobody can pick the metric that happened to move. The MDE is the smallest effect the test was powered to detect.
+2. **Results with confidence intervals, not just p-values.** "+0.8% watch time, 95% CI [+0.3%, +1.3%]" tells you the plausible range; "p = 0.01" does not.
+3. **Guardrails with their thresholds and readouts.**
+4. **Segment analysis** (new vs tenured users, platforms, geos, cold-start items) with multiple-comparison awareness. If you check 20 segments at the 5% level, you expect about one false "significant" segment by chance alone.
+5. **The novelty curve**: the effect plotted by day-since-exposure, to show it is not decaying toward zero.
+6. **The cost** (serving, training, latency) and the exchange rate used to trade it off. An exchange rate is an agreed conversion such as "1 ms of p99 latency is worth X% of decision metric", so a gain and a cost can be compared in one unit.
+7. **An offline-to-online consistency check**: did the offline metric predict the direction and rough size of the online result? If not, explain why (see section 9).
+8. **A holdback plan** (section 13).
+
+A small worked example. Suppose the team agreed an exchange rate where each 1 ms of p99 latency costs 0.05% of satisfied watch time. A new ranker shows +0.6% watch time but adds 4 ms of p99 latency. The net value is $0.6 - 4 \times 0.05 = 0.4$ percentage points: still positive, so latency alone does not block it. If it had added 15 ms, the net would be $0.6 - 0.75 = -0.15$, and the launch would need a latency fix first.
+
+The flow below shows the review as a sequence of gates.
+
+```mermaid
+flowchart LR
+  A[Pre-registered metric and MDE] --> B[Effect with confidence interval]
+  B --> C[Guardrails within thresholds]
+  C --> D[Segments and novelty curve]
+  D --> E[Cost at agreed exchange rate]
+  E --> F[Offline-online consistency]
+  F --> G[Launch with holdback plan]
+```
+
+**The bottom line.** "Stat-sig positive on the primary metric" is necessary, not sufficient.
+
+### 16. Debugging a neutral A/B test
+
+**The idea in one sentence.** When a model wins offline but is flat online, check the cheap, mechanical explanations first (did it run, did it see the same features, did rankings change, was the test powered) before concluding the offline gain was illusory.
+
+**Building intuition.** If a new light bulb does not light up, you check whether the switch is on and the bulb is screwed in before you conclude the bulb design is bad. A neutral A/B test is the same: most "the model does not work online" findings turn out to be "the model was not really running as intended".
 
 When offline is positive and online is flat, walk the tree in this order, cheapest first:
 
@@ -229,7 +587,27 @@ flowchart TD
   F -->|Yes| G[Effect cancels across segments or objectives]
 ```
 
-Each node has concrete checks: treatment trigger rate and fallback percentage; logged online score distribution versus offline replay on the same requests; rank correlation (Kendall tau) between control and treatment final slates; the share of impressions where the change could matter (dilution); and heterogeneous effects across segments that sum to zero.
+**What each step means.**
+
+- **Did treatment actually run?** Check exposure logging (were treatment users actually served by the new model?), triggering (did the code path that uses the model fire?), the fallback rate and timeouts. If the new model times out on 30% of requests and those requests fall back to the old model, a third of your treatment group is really control.
+- **Do online predictions match offline?** Replay a sample of online requests through the offline pipeline and compare scores. Differences point to training-serving skew, stale feature freshness, or features missing at serving time (see [Production ML systems](./22_production_ml_systems.md)).
+- **Did rankings actually change?** Measure how often the top results differ between control and treatment. If a later stage (re-ranking, blending) or business rules dominate the final order, a better score in your stage barely changes what users see.
+- **Is the test powered?** Dilution happens when most users in the experiment never trigger the changed code path, so the effect is averaged with zeros. If only 10% of users issue the affected query type, a 2% effect on them becomes 0.2% overall, likely below the MDE. Fixes: analyse triggered users only, lengthen the test, or apply variance reduction such as CUPED (section 13).
+- **Was the offline gain real?** Revisit section 9: leakage, selection bias and metric mismatch can each create an offline gain with no online counterpart.
+- **If all of the above check out,** the effect may genuinely cancel across segments (helps new users, hurts tenured ones) or objectives (more clicks, shorter sessions). Segment analysis from section 15 reveals this.
+
+**Why the order matters.** The first checks take hours and need only logs. The last ones need new analysis or new experiments. Running the tree in order prevents a team from spending weeks re-modelling a problem that was a logging bug.
+
+### Key takeaways
+
+- Evaluation is a ladder: cheap offline metrics filter ideas, counterfactual estimators and interleaving narrow them, and A/B tests plus long-term holdbacks decide.
+- Pick metrics per stage: recall for retrieval, NDCG or GAUC for ranking, log loss and calibration for anything whose scores feed auctions or downstream maths.
+- Offline gains fail to transfer mainly through selection bias, position bias, feedback loops, distribution shift, metric mismatch, leakage, system effects and marketplace interference. Ask which one could explain any offline win.
+- Counterfactual estimators (IPS, SNIPS, clipped IPS, doubly robust, replay) only work if propensities were logged at serving time; a small randomised exploration bucket makes them practical.
+- Interleaving is 10-100x more sensitive than A/B for ranking preference but says nothing about revenue, retention or slate effects; simulators are for relative comparisons, not absolute predictions.
+- Online tests for ranking need user-level analysis with the delta method, CUPED, novelty curves by day-since-exposure, and long-term holdbacks, because cumulative launch effects are often only 30-60% of the summed readouts.
+- Build a layered metric system and demand that decision metrics be both sensitive and directional; defend against Goodhart's law with a portfolio of quality components and counter-metrics.
+- When offline wins and online is flat, debug cheapest first: did it run, does serving match offline, did rankings change, is the test powered, and only then question the offline gain.
 
 ## Question bank
 

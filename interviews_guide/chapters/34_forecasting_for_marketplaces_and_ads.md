@@ -29,7 +29,15 @@ Where senior candidates plateau: they reach for an LSTM, report MAPE on a random
 
 ## Primer: what you must own
 
-### Where forecasting shows up
+This primer covers forecasting as it is actually used in ads and marketplaces: predicting impressions, demand, traffic, compute and business metrics so that someone can make a decision. It starts with where forecasts are consumed, then builds up the classical methods, hierarchies, intermittent demand and probabilistic forecasts, then moves to global machine-learning models and how to evaluate them honestly. The second half turns forecasts into decisions: interventions, the newsvendor and guaranteed contracts, reach planning with sketches, anomaly detection, capacity planning and communicating uncertainty. Each section opens with the idea in one sentence and a small worked example before any formula.
+
+### 1. Where forecasting shows up
+
+**The idea in one sentence.** Almost every forecast in an ads or marketplace company is consumed by an optimiser or a person who has a cost function, and that cost function decides what a "good" forecast is.
+
+**Building intuition.** Picture a sales rep who wants to sell "5M impressions to women 25-34 in Germany on mobile in March". Nobody keeps a separate history for that exact slice, because there are millions of possible slices. Instead the system forecasts total German traffic for March, say 100M impressions, and then looks at a sample of recent impression logs. If 6% of the sampled impressions match the targeting, the estimated supply is $0.06 \times 100\text{M} = 6\text{M}$. But other contracts may already claim some of those same impressions, so the rep can safely sell less than 6M. That small story contains most of the chapter: a traffic forecast, a sample-based segment estimate, an allocation problem, and a decision about how conservative to be.
+
+The diagram below shows how one pool of historical logs feeds many forecasting problems, each with its own downstream consumer.
 
 ```mermaid
 flowchart LR
@@ -46,31 +54,68 @@ flowchart LR
     G --> L[Alerting and planning]
 ```
 
-The recurring use cases, with what makes each hard:
+**The recurring use cases, with what makes each hard.**
 
-- **Ad inventory (impression) forecasting for guaranteed delivery.** Sell "5M impressions to women 25-34 in Germany on mobile in March". The targeting space is combinatorial, so you cannot keep one series per segment; you forecast aggregate traffic and use sampled impression logs to estimate the fraction matching any boolean targeting expression. Contracts overlap, so supply must be *allocated*, not merely counted.
-- **Reach and frequency planning.** How many *unique* users will a campaign reach at a given budget, and how often each? Requires distinct counting (sketches such as HyperLogLog) and a frequency distribution model.
-- **Budget delivery forecasting.** For an auction campaign with bid, budget and targeting, estimate daily impressions, clicks, conversions and spend. Usually done by replaying sampled historical auctions with the new campaign inserted, combined with a traffic forecast for the future period.
-- **Marketplace demand and supply.** Units sold per item-location, seller or creator supply (new listings, new videos), driver or host availability. Many series are intermittent; hierarchy (item, category, region) matters.
-- **Query volume trends.** Seasonal and emerging queries for index freshness, caching, ad keyword pricing, and merchandising.
-- **Traffic and capacity planning.** Peak QPS per service, GPU hours for training and inference, storage growth. Lead times are long, costs asymmetric.
-- **KPI forecasting.** Planning targets ("what revenue will we do next quarter without new launches"), and seasonal baselines for anomaly detection.
+- **Ad inventory (impression) forecasting for guaranteed delivery.** Sell "5M impressions to women 25-34 in Germany on mobile in March". The targeting space is combinatorial (the number of possible slices explodes as you combine dimensions), so you cannot keep one series per segment. Instead you forecast aggregate traffic and use sampled impression logs to estimate the fraction matching any boolean targeting expression. Contracts overlap, so supply must be *allocated*, not merely counted (Section 14).
+- **Reach and frequency planning.** How many *unique* users will a campaign reach at a given budget, and how often will each see it? This requires distinct counting (sketches such as HyperLogLog) and a model of the frequency distribution (Section 15).
+- **Budget delivery forecasting.** For an auction campaign with a bid, budget and targeting, estimate daily impressions, clicks, conversions and spend. This is usually done by replaying sampled historical auctions with the new campaign inserted, combined with a traffic forecast for the future period.
+- **Marketplace demand and supply.** Units sold per item-location, seller or creator supply (new listings, new videos), driver or host availability. Many series are intermittent (mostly zeros, Section 6), and the hierarchy (item, category, region) matters (Section 5).
+- **Query volume trends.** Seasonal and emerging queries, used for index freshness, caching, ad keyword pricing and merchandising.
+- **Traffic and capacity planning.** Peak QPS per service, GPU hours for training and inference, storage growth. Lead times are long and costs are asymmetric (Section 17).
+- **KPI forecasting.** Planning targets ("what revenue will we do next quarter without new launches") and seasonal baselines for anomaly detection (Section 16).
 
-The thing nobody tells you: in most of these the forecast is consumed by an optimiser or a human with a cost function. If you do not know that cost function you do not know which quantile to produce, what horizon matters, or which errors to minimise.
+**The thing nobody tells you.** In most of these problems, the forecast is consumed by an optimiser or a human with a cost function. If you do not know that cost function, you do not know which quantile to produce, which horizon matters, or which errors to minimise. A GPU buyer who loses nine times more from a shortage than from idle hardware needs a high quantile, not the mean; a finance team reconciling to a quarterly total cares about bias over 90 days, not daily noise. Always ask "who consumes this, and what does a mistake cost them?" before choosing a model or a metric.
 
-### Decomposition and classical methods
+### 2. Decomposition, STL and the seasonal naive baseline
 
-Most business series decompose as trend, seasonality (often several: daily, weekly, yearly), holiday and event effects, and noise. Additive form $y_t = T_t + S_t + R_t$; multiplicative form $y_t = T_t S_t R_t$, which is additive after a log, and is usually the right choice for traffic and revenue, where the weekly swing scales with the level.
+**The idea in one sentence.** Most business series are a slow-moving trend plus repeating seasonal patterns plus holiday effects plus noise, and separating those pieces is the first step to both forecasting and anomaly detection.
 
-**STL** (Seasonal-Trend decomposition using Loess; Cleveland et al., 1990) alternates loess smoothing of the seasonal sub-series and of the deseasonalised series, with an optional robustness loop that downweights outliers. It is the workhorse for anomaly-detection baselines because it is robust and handles any seasonal period, but it is a decomposition, not a forecaster: you still need to extrapolate the trend and seasonal components. MSTL extends it to multiple seasonal periods.
+**Building intuition.** Think of daily traffic to a shopping app. There is a long-run trend (the app is growing), a weekly pattern (weekends are busier), a yearly pattern (November and December spike), one-off holiday and event effects (Black Friday), and leftover noise. Often there are several seasonalities at once: daily, weekly and yearly.
 
-**Exponential smoothing (ETS).** Simple exponential smoothing keeps a level
+Now suppose weekends run 20% above weekdays. When the weekday level is 1,000 visits, weekends are 1,200, a swing of 200. A year later the weekday level has doubled to 2,000, and weekends are 2,400, a swing of 400. The *size* of the weekly swing grew with the level. That is the signature of a multiplicative series.
+
+**The formulas.** The two standard forms are
 
 $$
-\ell_t = \alpha y_t + (1-\alpha)\ell_{t-1}, \qquad \hat y_{t+h \mid t} = \ell_t,
+y_t = T_t + S_t + R_t \qquad \text{and} \qquad y_t = T_t \, S_t \, R_t .
 $$
 
-an exponentially weighted average with weights $\alpha(1-\alpha)^k$. Holt adds a trend $b_t$; Holt-Winters adds a seasonal state $s_t$ with period $m$:
+Here $y_t$ is the observed value at time $t$, $T_t$ is the trend, $S_t$ the seasonal component and $R_t$ the remainder (noise). The multiplicative form becomes additive after taking a log, because $\log y_t = \log T_t + \log S_t + \log R_t$. Multiplicative (or additive-on-log) is usually the right choice for traffic and revenue, where the weekly swing scales with the level, as in the example above.
+
+**STL.** STL stands for Seasonal-Trend decomposition using Loess (Cleveland et al., 1990). Loess is local weighted regression: a smooth curve fitted by many small weighted regressions. STL alternates two smoothing steps:
+
+1. Smooth each seasonal sub-series with loess (for example all Mondays together, all Tuesdays together) to estimate the seasonal component.
+2. Remove that seasonal component and smooth the deseasonalised series with loess to estimate the trend.
+
+An optional robustness loop downweights outliers so a single outage does not bend the trend.
+
+STL is the workhorse for anomaly-detection baselines because it is robust and handles any seasonal period. But it is a *decomposition*, not a forecaster: to forecast you still need to extrapolate the trend and seasonal components with some other method. MSTL extends STL to multiple seasonal periods (for example daily and weekly together).
+
+**The seasonal naive baseline.** The simplest seasonal forecast is "same hour last week":
+
+$$
+\hat y_{t+h} = y_{t+h-m} .
+$$
+
+Here $\hat y_{t+h}$ is the forecast $h$ steps after the last observed time $t$, and $m$ is the seasonal period (for hourly data with weekly seasonality, $m = 168$). If last Monday at 9am the service handled 5,000 QPS, the seasonal naive forecast for next Monday at 9am is 5,000 QPS.
+
+**Why it matters in practice.** Seasonal naive is the baseline every model must beat, and it is surprisingly hard to beat at short horizons on strongly weekly traffic. If a sophisticated model cannot beat it in a backtest (Section 11), the model is not ready.
+
+### 3. Exponential smoothing (ETS)
+
+**The idea in one sentence.** Exponential smoothing keeps a running estimate of the level (and optionally trend and season) that it nudges towards each new observation, so recent data counts more than old data.
+
+**Building intuition.** Suppose your current estimate of daily orders is 100 and today you observe 130. With a smoothing weight $\alpha = 0.3$, the new level is $0.3 \times 130 + 0.7 \times 100 = 39 + 70 = 109$. You moved 30% of the way towards the surprise. Unrolled over time, today's observation gets weight 0.3, yesterday's $0.3 \times 0.7 = 0.21$, the day before $0.3 \times 0.7^2 = 0.147$, and so on: weights that decay exponentially, hence the name.
+
+**Simple exponential smoothing (SES).**
+
+$$
+\ell_t = \alpha y_t + (1-\alpha)\ell_{t-1}, \qquad \hat y_{t+h \mid t} = \ell_t .
+$$
+
+Here $\ell_t$ is the level after seeing $y_t$, $\alpha \in (0,1)$ is the smoothing weight, and $\hat y_{t+h \mid t}$ is the forecast for $h$ steps ahead made at time $t$. The forecast is flat: every horizon gets the current level. This is an exponentially weighted average with weights $\alpha(1-\alpha)^k$ on the observation $k$ steps back.
+
+**Holt and Holt-Winters.** Holt adds a trend state $b_t$ (the per-step slope). Holt-Winters further adds a seasonal state $s_t$ with period $m$:
 
 $$
 \begin{aligned}
@@ -81,55 +126,129 @@ s_t &= \gamma (y_t - \ell_{t-1} - b_{t-1}) + (1-\gamma) s_{t-m}, \\
 \end{aligned}
 $$
 
-The ETS framework (Hyndman et al., 2008) writes these as state-space models with Error, Trend, Seasonal components each None, Additive or Multiplicative (plus damped trend), giving a likelihood, prediction intervals and AIC-based model selection. Damped trend is the single most useful default for long horizons: undamped linear trends extrapolate absurdly.
+Read it line by line:
 
-**ARIMA.** An ARIMA(p,d,q) model differences the series $d$ times and models the result as
+- **Level.** Remove last season's effect $s_{t-m}$ from the new observation, then blend it with where the previous level plus slope said we would be.
+- **Trend.** Blend the latest change in level with the previous slope, using weight $\beta$.
+- **Season.** Blend what this observation says about the seasonal effect (observation minus the predicted level) with the seasonal estimate from one period ago, using weight $\gamma$.
+- **Forecast.** Current level, plus $h$ steps of slope, plus the most recent seasonal estimate for the same position in the cycle. The index $k = \lfloor (h-1)/m \rfloor$ just picks that most recent estimate. With $m = 7$: for $h = 3$, $k = 0$ and we use $s_{t-4}$; for $h = 10$, $k = 1$ and we again use $s_{t+10-14} = s_{t-4}$, the same weekday.
+
+**The ETS framework.** Hyndman et al. (2008) write these methods as state-space models with three components, Error, Trend and Seasonal, each None, Additive or Multiplicative (plus a damped trend option). Because they are proper statistical models, you get a likelihood, prediction intervals and AIC-based model selection (AIC, the Akaike information criterion, trades fit against number of parameters).
+
+**Damped trend is the most useful default for long horizons.** An undamped linear trend extrapolates absurdly: a slope of 2 orders per day becomes +730 a year out. A damped trend multiplies the slope by a factor $\phi < 1$ at each further step, so the total added trend levels off. With slope 2 and $\phi = 0.9$, the added trend approaches $2 \times 0.9 / (1 - 0.9) = 18$ orders no matter how far ahead you look.
+
+### 4. ARIMA and Prophet-style models
+
+**The idea in one sentence.** ARIMA models how today's value depends on recent values and recent surprises after differencing away the level, while Prophet fits a smooth curve of trend plus seasonality plus holidays to time itself.
+
+**Building intuition for ARIMA.** Daily orders of 100, 104, 107, 112 are not stationary (their level keeps moving), but the day-to-day changes 4, 3, 5 hover around a stable value. Differencing turns a wandering series into one whose statistical properties do not drift, which is what autoregressive models need. The backshift operator $B$ is just notation for "one step back": $B y_t = y_{t-1}$, so $(1 - B) y_t = y_t - y_{t-1}$ is the first difference.
+
+**The ARIMA formula.** An ARIMA(p,d,q) model differences the series $d$ times and models the result as
 
 $$
-\phi(B)(1-B)^d y_t = \theta(B)\varepsilon_t,
+\phi(B)(1-B)^d y_t = \theta(B)\varepsilon_t .
 $$
 
-with $B$ the backshift operator, $\phi$ an AR polynomial of degree $p$ and $\theta$ an MA polynomial of degree $q$. Seasonal ARIMA multiplies in seasonal polynomials in $B^m$. Selection uses unit-root tests for $d$ and information criteria for $p, q$ (auto.arima-style search). Key equivalence: SES is ARIMA(0,1,1). Differencing removes the level; ETS and ARIMA overlap on linear models but ETS has no stationary counterpart and ARIMA has many models with no ETS form.
+Here $\phi(B) = 1 - \phi_1 B - \dots - \phi_p B^p$ is the autoregressive (AR) polynomial of degree $p$ (dependence on past values), $\theta(B) = 1 + \theta_1 B + \dots + \theta_q B^q$ is the moving-average (MA) polynomial of degree $q$ (dependence on past shocks), and $\varepsilon_t$ is white noise. Seasonal ARIMA multiplies in extra polynomials in $B^m$ to capture dependence on the same season last cycle.
 
-**Prophet-style models** (Taylor and Letham, 2018) fit a curve, not a dynamic model:
+Model selection uses unit-root tests to choose $d$ (how many differences are needed for stationarity) and information criteria to choose $p$ and $q$, as in an auto.arima-style search.
+
+**Key equivalence.** SES is ARIMA(0,1,1). Writing ARIMA(0,1,1) out gives $y_t - y_{t-1} = \varepsilon_t + \theta_1 \varepsilon_{t-1}$, and this produces exactly the SES forecasts with $\theta_1 = \alpha - 1$. More generally, differencing removes the level. ETS and ARIMA overlap on linear models, but ETS has no stationary counterpart and ARIMA has many models with no ETS form, so neither family contains the other.
+
+**Prophet-style models.** Prophet (Taylor and Letham, 2018) fits a curve, not a dynamic model:
 
 $$
-y(t) = g(t) + s(t) + h(t) + \varepsilon_t,
+y(t) = g(t) + s(t) + h(t) + \varepsilon_t .
 $$
 
-with $g$ piecewise-linear (or logistic) trend with sparse changepoints, $s$ a Fourier series per seasonal period, $h$ holiday indicators. Strengths: analyst-friendly, robust to missing data, explicit holidays. Weaknesses: no autoregressive structure so it ignores recent residuals, and trend extrapolation from the last changepoint can be poor. Benchmarks often show it losing to ETS and to tuned GBDTs; treat it as a reasonable baseline for daily business series with strong calendars, not a default.
+Here $g(t)$ is a piecewise-linear (or logistic) trend with sparse changepoints (places where the slope is allowed to change), $s(t)$ is a Fourier series (a sum of sines and cosines) for each seasonal period, $h(t)$ is a set of holiday indicators, and $\varepsilon_t$ is noise.
 
-**Seasonal naive** $\hat y_{t+h} = y_{t+h-m}$ ("same hour last week") is the baseline every model must beat, and it is surprisingly hard to beat at short horizons on strongly weekly traffic.
+- **Strengths.** Analyst-friendly, robust to missing data, holidays are explicit and easy to add.
+- **Weaknesses.** There is no autoregressive structure, so it ignores recent residuals: if the last three days were all 10% above the curve, Prophet does not carry that forward. Trend extrapolation from the last changepoint can also be poor.
 
-### Hierarchical forecasting and reconciliation
+Benchmarks often show Prophet losing to ETS and to tuned GBDTs. Treat it as a reasonable baseline for daily business series with strong calendars, not a default.
 
-Business series form hierarchies (country, region, city) and groupings (country by device by surface). Independently forecasting each node gives *incoherent* forecasts: cities do not sum to the country. Let $\mathbf b_t \in \mathbb R^{n_b}$ be bottom-level series and $\mathbf y_t = \mathbf S \mathbf b_t$ all series, with $\mathbf S$ the $n \times n_b$ summing matrix. Given base forecasts $\hat{\mathbf y}$ for all nodes, linear reconciliation produces
+### 5. Hierarchical forecasting and reconciliation
+
+**The idea in one sentence.** When series add up (cities to a country), forecasting each one separately gives numbers that do not add up, and reconciliation adjusts them so they do, usually making every level more accurate.
+
+**Building intuition.** Business series form hierarchies (country, region, city) and groupings (country by device by surface). Take the smallest possible case: a country with two cities, A and B. Three independent models produce base forecasts of 1,000 for the country, 600 for A and 450 for B. But $600 + 450 = 1{,}050 \ne 1{,}000$. These forecasts are *incoherent*: a finance team and an ops team using different levels would plan for different totals.
+
+You could trust the cities and say the country is 1,050 (bottom-up), or trust the country and split 1,000 by historical shares (top-down). A middle path spreads the disagreement of 50 across all three numbers. As computed below, plain least-squares reconciliation gives country 1,016.7, A 583.3 and B 433.3: each node moved by 16.7 and the result now adds up.
+
+**The notation.** Let $\mathbf b_t \in \mathbb R^{n_b}$ be the bottom-level series and $\mathbf y_t = \mathbf S \mathbf b_t$ the vector of all series, where $\mathbf S$ is the $n \times n_b$ summing matrix. In the example, $\mathbf b_t = (A, B)$ and
+
+$$
+\mathbf S = \begin{pmatrix} 1 & 1 \\ 1 & 0 \\ 0 & 1 \end{pmatrix},
+$$
+
+whose rows produce the country, A and B. Given base forecasts $\hat{\mathbf y}$ for all $n$ nodes, linear reconciliation produces
 
 $$
 \tilde{\mathbf y} = \mathbf S \mathbf G \hat{\mathbf y},
 $$
 
-for some $n_b \times n$ matrix $\mathbf G$. Bottom-up is $\mathbf G = [\mathbf 0 \; \mathbf I]$; top-down splits the total by historical proportions. **MinT** (Wickramasuriya, Athanasopoulos and Hyndman, 2019) chooses $\mathbf G$ to minimise the trace of the reconciled error covariance subject to unbiasedness ($\mathbf S \mathbf G \mathbf S = \mathbf S$):
+for some $n_b \times n$ matrix $\mathbf G$. Read it right to left: $\mathbf G$ maps all base forecasts to a bottom-level estimate, and $\mathbf S$ adds that back up, so the result is coherent by construction.
+
+- **Bottom-up:** $\mathbf G = [\mathbf 0 \; \mathbf I]$, which ignores the aggregate forecasts and keeps the bottom ones.
+- **Top-down:** split the total by historical proportions.
+
+**MinT.** MinT (Wickramasuriya, Athanasopoulos and Hyndman, 2019) chooses $\mathbf G$ to minimise the trace (total variance) of the reconciled error covariance, subject to unbiasedness, $\mathbf S \mathbf G \mathbf S = \mathbf S$ (if the base forecasts are already coherent and unbiased, reconciliation leaves them unchanged). The solution is
 
 $$
-\mathbf G = (\mathbf S^\top \mathbf W^{-1} \mathbf S)^{-1} \mathbf S^\top \mathbf W^{-1},
+\mathbf G = (\mathbf S^\top \mathbf W^{-1} \mathbf S)^{-1} \mathbf S^\top \mathbf W^{-1} .
 $$
 
-with $\mathbf W$ the covariance of base forecast errors. This is generalised least squares: projecting the incoherent forecasts onto the coherent subspace in the $\mathbf W^{-1}$ metric. $\mathbf W = \mathbf I$ gives OLS reconciliation; diagonal $\mathbf W$ with in-sample error variances gives WLS; a shrinkage estimator of the full covariance gives MinT-shrink, the usual practical winner. Reconciliation typically improves accuracy at *every* level, because aggregate forecasts are smoother and bottom forecasts carry local detail.
+Here $\mathbf W$ is the covariance matrix of the base forecast errors. This is generalised least squares: it projects the incoherent forecasts onto the coherent subspace using the $\mathbf W^{-1}$ metric, so nodes with noisy forecasts get adjusted more and nodes with reliable forecasts less.
 
-### Intermittent demand
+**Checking the worked example with $\mathbf W = \mathbf I$.** $\mathbf S^\top \mathbf S = \begin{pmatrix} 2 & 1 \\ 1 & 2 \end{pmatrix}$, whose inverse is $\tfrac13 \begin{pmatrix} 2 & -1 \\ -1 & 2 \end{pmatrix}$. And $\mathbf S^\top \hat{\mathbf y} = (1000 + 600, \; 1000 + 450) = (1600, 1450)$. So the reconciled bottom level is $\tfrac13 (2 \cdot 1600 - 1450, \; -1600 + 2 \cdot 1450) = (583.3, 433.3)$, and the country is their sum, 1,016.7.
 
-Long-tail items sell zero most days. Croston's method (1972) separately smooths the non-zero demand size $z$ and the inter-demand interval $p$, updating only when demand occurs:
+**Choices for $\mathbf W$.** $\mathbf W = \mathbf I$ gives OLS reconciliation; diagonal $\mathbf W$ with in-sample error variances gives WLS (noisy nodes absorb more adjustment); a shrinkage estimator of the full covariance gives MinT-shrink, the usual practical winner.
+
+The diagram shows the pipeline.
+
+```mermaid
+flowchart LR
+    A[Base forecast per node] --> B[Estimate error covariance W]
+    A --> C[Reconcile with G]
+    B --> C
+    C --> D[Bottom-level estimates]
+    D --> E[Sum up with S]
+    E --> F[Coherent forecasts at every level]
+```
+
+**Why it matters in practice.** Reconciliation typically improves accuracy at *every* level, not just coherence. Aggregate forecasts are smoother and capture the big picture; bottom forecasts carry local detail; combining them uses both.
+
+### 6. Intermittent demand
+
+**The idea in one sentence.** Long-tail items sell zero most days, so instead of smoothing the raw series you smooth "how big is a sale when it happens" and "how long between sales" separately.
+
+**Building intuition.** An item's daily sales look like 0, 0, 4, 0, 0, 0, 2. Ordinary exponential smoothing drags the level towards zero after every empty day and jumps after every sale, which is neither stable nor meaningful. Croston's idea: a sale of size 4 occurred after a gap of 3 days, then a sale of size 2 after a gap of 4 days. Track the typical size and the typical gap.
+
+Start with size estimate $\hat z = 4$ and interval estimate $\hat p = 3$. With $\alpha = 0.2$, the next sale (size 2, gap 4) updates them to $\hat z = 0.2 \times 2 + 0.8 \times 4 = 3.6$ and $\hat p = 0.2 \times 4 + 0.8 \times 3 = 3.2$. The demand rate forecast is $3.6 / 3.2 = 1.125$ units per day. On the zero days in between, nothing is updated.
+
+**Croston's method (1972).**
 
 $$
-\hat z \leftarrow \alpha z_t + (1-\alpha)\hat z, \qquad \hat p \leftarrow \alpha q_t + (1-\alpha)\hat p, \qquad \hat y = \hat z / \hat p,
+\hat z \leftarrow \alpha z_t + (1-\alpha)\hat z, \qquad \hat p \leftarrow \alpha q_t + (1-\alpha)\hat p, \qquad \hat y = \hat z / \hat p .
 $$
 
-where $q_t$ is the number of periods since the last demand. Because $\mathbb E[1/\hat p] > 1/\mathbb E[\hat p]$ (Jensen), Croston is biased upwards; the Syntetos-Boylan approximation multiplies by $(1 - \alpha/2)$. For intermittent series, point metrics misbehave (the MAE-optimal forecast is often zero), so evaluate with scaled or probabilistic metrics, and prefer count likelihoods (negative binomial, zero-inflated) in global models.
+Here $z_t$ is the non-zero demand size when demand occurs, $q_t$ is the number of periods since the last demand, $\hat z$ and $\hat p$ are their smoothed estimates, and $\hat y$ is the forecast demand per period. Updates happen only in periods with demand.
 
-### Probabilistic forecasting: quantiles, pinball loss and CRPS
+**The bias and its fix.** Croston is biased upwards. The reason is Jensen's inequality: because $1/x$ is convex, $\mathbb E[1/\hat p] > 1/\mathbb E[\hat p]$, so dividing by a noisy interval estimate inflates the forecast on average. The Syntetos-Boylan approximation (SBA) multiplies the forecast by $(1 - \alpha/2)$. In the example, $1.125 \times (1 - 0.1) = 1.0125$.
 
-Every decision in this chapter depends on the forecast distribution, not its mean. Two ways to get it: parametric (predict the parameters of a Gaussian, Student-t, negative binomial or Tweedie and train by likelihood) or nonparametric (predict a set of quantiles directly).
+**A common confusion: point metrics misbehave.** If an item sells zero on 70% of days, the median daily demand is zero, so the forecast that minimises MAE is zero, which is useless for stocking. For intermittent series, evaluate with scaled metrics (MASE, Section 10) or probabilistic metrics (Section 7), and in global models prefer count likelihoods such as the negative binomial or zero-inflated distributions (which add an explicit probability of a structural zero).
+
+### 7. Probabilistic forecasting: quantiles, pinball loss and CRPS
+
+**The idea in one sentence.** Decisions depend on the whole forecast distribution, not its mean, and pinball loss is the training and scoring rule that makes a model output a chosen quantile.
+
+**Building intuition.** Every decision in this chapter depends on the forecast distribution. A capacity planner wants the level demand will stay below 90% of the time (the P90). To train a model to output a P90, penalise it asymmetrically: when the actual comes in *above* the forecast, charge 0.9 per unit; when it comes in *below*, charge only 0.1 per unit. Take a forecast of 100. If the actual is 120, the loss is $0.9 \times 20 = 18$. If the actual is 80, the loss is $0.1 \times 20 = 2$. Under-forecasting is nine times as expensive, so the model learns to aim high, exactly at the point where it is below the actual only 10% of the time.
+
+There are two ways to get a distribution:
+
+- **Parametric.** Predict the parameters of a Gaussian, Student-t, negative binomial or Tweedie distribution and train by likelihood.
+- **Nonparametric.** Predict a set of quantiles directly with pinball loss.
 
 **Pinball (quantile) loss.** For quantile level $\tau \in (0,1)$, prediction $q$ and outcome $y$:
 
@@ -141,56 +260,155 @@ L_\tau(y, q) = \max\big(\tau (y - q), \; (\tau - 1)(y - q)\big) =
 \end{cases}
 $$
 
-Why it recovers the quantile: with $Y \sim F$ (continuous), the expected loss is
+**Why it recovers the quantile.** Let $Y$ have a continuous distribution with CDF $F$ and density $f$. The expected loss of predicting $q$ is
 
 $$
-R(q) = \tau \int_{q}^{\infty} (y - q)\, dF(y) + (1-\tau) \int_{-\infty}^{q} (q - y)\, dF(y),
+R(q) = \tau \int_{q}^{\infty} (y - q)\, dF(y) + (1-\tau) \int_{-\infty}^{q} (q - y)\, dF(y) .
 $$
 
-and differentiating under the integral (Leibniz; boundary terms vanish because the integrands are zero at $y = q$),
+Differentiate under the integral using the Leibniz rule. The boundary terms vanish because both integrands are zero at $y = q$. The first integral contributes $-\tau$ times the probability above $q$, and the second contributes $(1-\tau)$ times the probability below $q$:
 
 $$
 R'(q) = -\tau\,(1 - F(q)) + (1-\tau)\,F(q) = F(q) - \tau .
 $$
 
-Setting $R'(q) = 0$ gives $F(q) = \tau$, and $R''(q) = f(q) \ge 0$, so the minimiser is the $\tau$-quantile. At $\tau = 0.5$ the loss is half the absolute error, recovering the median. Under-prediction costs $\tau$ per unit, over-prediction $1-\tau$; this is exactly the newsvendor asymmetry below, which is why quantile forecasts plug straight into decisions.
+Setting $R'(q) = 0$ gives $F(q) = \tau$, and $R''(q) = f(q) \ge 0$ confirms a minimum. So the minimiser is the $\tau$-quantile. At $\tau = 0.5$ the loss is half the absolute error, recovering the median.
 
-Practical notes: train several quantiles jointly with a shared network or one GBDT per quantile; enforce monotonicity (sort the outputs, or predict positive increments); quantile crossing is common at the tails with little data. Extreme quantiles (P99) are poorly estimated from limited history; extrapolate with a parametric tail when needed.
+Under-prediction costs $\tau$ per unit and over-prediction costs $1-\tau$. That is exactly the newsvendor asymmetry of Section 13, which is why quantile forecasts plug straight into decisions.
 
-**CRPS.** The continuous ranked probability score evaluates a whole predictive CDF $F$ against outcome $y$:
+**Practical notes.**
+
+- Train several quantiles jointly with a shared network, or one GBDT per quantile.
+- Enforce monotonicity (P10 below P50 below P90) by sorting the outputs or predicting positive increments. Quantile crossing is common at the tails where data is scarce.
+- Extreme quantiles (P99) are poorly estimated from limited history; extrapolate with a parametric tail when needed.
+
+**CRPS.** The continuous ranked probability score evaluates a whole predictive CDF $F$ against an outcome $y$:
 
 $$
 \mathrm{CRPS}(F, y) = \int_{-\infty}^{\infty} \big(F(z) - \mathbf 1\{y \le z\}\big)^2\, dz = \mathbb E_F\lvert X - y\rvert - \tfrac{1}{2}\mathbb E_F\lvert X - X'\rvert = 2\int_0^1 L_\tau\big(y, F^{-1}(\tau)\big)\, d\tau .
 $$
 
-It is a strictly proper scoring rule, in the units of $y$, reduces to absolute error for a point forecast, and equals twice the average pinball loss over all quantile levels, so averaging pinball loss over a grid of quantiles approximates it. For samples (DeepAR or Chronos paths), use the energy form with sample estimates. Calibration is checked separately: the fraction of outcomes below the predicted $\tau$-quantile should be $\tau$ (a PIT histogram should be flat), and the 80% interval should cover 80%, measured per horizon and per segment. Sharpness subject to calibration is the goal (Gneiting and Raftery, 2007).
+Here $\mathbf 1\{y \le z\}$ is the step-function CDF of the outcome, $X$ and $X'$ are independent draws from $F$, and $F^{-1}(\tau)$ is the predicted $\tau$-quantile. The three forms say the same thing in three ways: the squared gap between the predicted CDF and the realised step; the expected distance from the outcome minus a credit for spread; and twice the average pinball loss over all quantile levels.
 
-### Global models: GBDT, deep and foundation
+Properties worth knowing:
 
-A *local* model fits one set of parameters per series. A *global* model fits one model across thousands or millions of series, sharing statistical strength. Global models dominate when series are many, short, related and covariate-rich, which describes almost every marketplace and ads problem. The M5 competition (Walmart sales, 2020) was won by gradient-boosted trees (LightGBM) with Tweedie or similar losses; M4 was won by a hybrid of exponential smoothing and an RNN (Smyl). Both confirm the same lesson: cross-learning plus sensible per-series normalisation beats pure local fitting at scale.
+- It is a strictly proper scoring rule (it is minimised in expectation only by reporting your true belief) and is in the units of $y$.
+- For a point forecast $x$ it reduces to the absolute error $\lvert x - y\rvert$, so it compares fairly with MAE.
+- Averaging pinball loss over a grid of quantiles approximates it.
+- For forecasts given as sample paths (DeepAR or Chronos), use the energy form (the middle expression) with sample estimates.
 
-**Feature-based GBDT.** Reframe forecasting as tabular regression. For target $y_{i,t+h}$, features: lags $y_{i,t-k}$ for $k \ge 0$ (relative to the forecast origin $t$, never inside the horizon), rolling means and quantiles over windows, same-period-last-year, calendar (day of week, holiday distance), known-future covariates (planned promotions, price, marketing calendar), static attributes (category, region, seller tier), and the series' scale. Two strategies for multi-step horizons: *recursive* (one-step model fed its own predictions; error compounds) or *direct* (one model per horizon or horizon as a feature; more models, no compounding). Normalise targets per series (divide by a recent mean) so the trees learn shapes not levels; use Tweedie or Poisson objectives for non-negative counts with many zeros; quantile objectives for intervals.
+**Calibration and sharpness.** Calibration is checked separately. The fraction of outcomes below the predicted $\tau$-quantile should be $\tau$: of 100 days, about 90 actuals should fall below the P90. Equivalently, a PIT histogram (the histogram of $F(y)$ over many forecasts) should be flat, and the 80% interval should cover 80%. Measure this per horizon and per segment, since a model can be calibrated overall and badly off for small sellers or long horizons. The goal is sharpness subject to calibration (Gneiting and Raftery, 2007): intervals as narrow as possible while still covering what they claim.
 
-**DeepAR** (Salinas et al., 2020): an autoregressive RNN shared across series, conditioned on lagged values and covariates, outputting likelihood parameters (Gaussian for real values, negative binomial for counts) at each step. Inputs are divided by a per-series scale $\nu_i$ (mean of the context window) and outputs rescaled. Forecasts are generated by ancestral sampling, producing coherent sample paths, which matter when the decision depends on sums over the horizon (total impressions in a campaign flight), because summing per-step quantiles is wrong.
+### 8. Global models and feature-based GBDT
 
-**N-BEATS** (Oreshkin et al., 2020): stacks of fully connected blocks, each emitting a backcast (subtracted from the input, doubly residual) and a partial forecast (summed). An interpretable variant constrains blocks to polynomial trend and Fourier seasonality bases. Strong univariate accuracy without any time-series-specific engineering. N-HiTS extends it with multi-rate pooling for long horizons.
+**The idea in one sentence.** Instead of fitting one small model per series, fit one model across thousands or millions of related series so that each series borrows statistical strength from the others.
 
-**Temporal Fusion Transformer** (Lim et al., 2021): handles static covariates, observed past inputs and known future inputs with variable selection networks, an LSTM encoder-decoder for local processing, and interpretable multi-head attention over time; trained with multi-quantile loss. A good fit for ads and marketplace problems where the known-future covariates (planned campaigns, holidays, price) carry much of the signal.
+**Building intuition.** A *local* model fits one set of parameters per series. A new phone case with three weeks of history cannot learn a December peak on its own. A *global* model trained on every phone case, and every other product, has seen many Decembers and can apply that shape to the newcomer. Global models dominate when series are many, short, related and covariate-rich, which describes almost every marketplace and ads problem.
 
-**Time-series foundation models.** Pretrained on large corpora of heterogeneous series and used zero-shot or fine-tuned. Conceptually: TimesFM (Das et al., 2024, *A decoder-only foundation model for time-series forecasting*) patches the input series into tokens and trains a decoder-only transformer to predict future patches; Chronos (Ansari et al., 2024, *Chronos: Learning the Language of Time Series*) mean-scales each series, quantises values into a fixed vocabulary, and trains a language-model architecture with cross-entropy, sampling to produce probabilistic forecasts. Others include Moirai and Lag-Llama. Strengths: strong zero-shot baselines, cold-start series with short history, no per-series tuning. Limits: they do not know your interventions, contracts or business calendar unless covariates are supported; inference cost is far above ETS for millions of series; and their published wins are on benchmark corpora that may not resemble your data. Whether they beat a well-featured GBDT on a covariate-rich business problem is an open, debated empirical question; benchmark them as one candidate, do not assume.
+The competition record agrees. The M5 competition (Walmart sales, 2020) was won by gradient-boosted trees (LightGBM) with Tweedie or similar losses. M4 was won by a hybrid of exponential smoothing and an RNN (Smyl). Both confirm the same lesson: cross-learning plus sensible per-series normalisation beats pure local fitting at scale.
 
-### Evaluation and backtesting
+**Feature-based GBDT: forecasting as tabular regression.** For a target $y_{i,t+h}$ (series $i$, $h$ steps after the forecast origin $t$), each training row carries features such as:
 
-**Point metrics** (for $n$ forecasts with errors $e_t = y_t - \hat y_t$):
+- **Lags** $y_{i,t-k}$ for $k \ge 0$, relative to the forecast origin $t$, never inside the horizon.
+- **Rolling statistics:** rolling means and quantiles over several windows.
+- **Same period last year.**
+- **Calendar:** day of week, distance to the next holiday.
+- **Known-future covariates:** planned promotions, price, marketing calendar.
+- **Static attributes:** category, region, seller tier.
+- **The series' scale.**
 
-- **MAPE** $= \frac{100}{n}\sum \lvert e_t\rvert / \lvert y_t\rvert$. Undefined at zero, explodes near zero, and is asymmetric: under-forecasts are bounded at 100% while over-forecasts are unbounded. Its minimiser is a weighted median with weights $1/y$, so it systematically rewards low forecasts.
-- **sMAPE** $= \frac{100}{n}\sum 2\lvert e_t\rvert / (\lvert y_t\rvert + \lvert \hat y_t\rvert)$. Bounded in $[0, 200]$ but, despite the name, not symmetric: for $y = 100$, forecasting 150 scores 40% while forecasting 50 scores 67%.
-- **WAPE** $= \sum \lvert e_t\rvert / \sum \lvert y_t\rvert$, the total absolute error relative to total volume. Robust to zeros in individual series, weights big series heavily, and maps to the business's question "what fraction of volume did we misplace". The standard choice for ops reporting.
-- **MASE** (Hyndman and Koehler, 2006) $= \mathrm{MAE} / \mathrm{MAE}_{\text{snaive, in-sample}}$, where the denominator is $\frac{1}{T-m}\sum_{t=m+1}^{T}\lvert y_t - y_{t-m}\rvert$ on the training data. Scale-free, defined with zeros (unless the series is constant), interpretable: below 1 means better than the in-sample seasonal naive. RMSSE (used in M5) is its squared analogue.
+**Multi-step horizons.**
 
-Match the metric to the loss function of the decision: a metric optimised by the median (MAE, WAPE) and a decision needing the 90th percentile are mismatched. Report bias (mean signed error, or total forecast over total actual) alongside accuracy, because a systematic 5% over-forecast can be more damaging than larger symmetric noise.
+- **Recursive:** a one-step model is fed its own predictions as lags. Errors compound with horizon.
+- **Direct:** one model per horizon, or the horizon as a feature. More models (or a larger training set), but no compounding.
 
-**Rolling-origin backtesting.** Never random-split time series. Pick origins $T_1 < T_2 < \dots < T_K$; for each, train on data available at $T_k$ and forecast horizons $1..H$; aggregate errors by horizon. Expanding windows mimic production retraining; sliding windows test robustness to regime change. Include origins that straddle known hard periods (holiday peaks, past launches). Report error as a function of horizon, by segment (head vs tail series, new vs mature), and compare to the seasonal naive at every horizon.
+**Practical recipe.**
+
+- Normalise targets per series (divide by a recent mean) so the trees learn shapes, not levels. Without this, a tree splits on "is this a big series" before anything else.
+- Use Tweedie or Poisson objectives for non-negative counts with many zeros. (Tweedie is a family that puts a point mass at zero plus a continuous positive part.)
+- Use quantile objectives for intervals (Section 7).
+
+### 9. Deep global models and time-series foundation models
+
+**The idea in one sentence.** Deep global models learn forecasting directly from many series with neural networks, and foundation models go further by pretraining on huge mixed corpora so they can forecast new series with no training at all.
+
+**Building intuition: why sample paths matter.** Suppose an advertiser's two-day flight has daily impressions with mean 100 and P90 110 each day. Adding the per-day P90s gives 220. But if the two days are independent, the P90 of the *total* is about 214 (the per-day standard deviation is $10/1.2816 \approx 7.8$, the two-day standard deviation is $7.8\sqrt2 \approx 11.0$, and $200 + 1.2816 \times 11.0 \approx 214$). If the days are perfectly correlated, 220 is right. Summing per-step quantiles is wrong in general because it ignores how errors move together. A model that generates whole sample paths lets you compute the total for each path and read off any quantile of the sum, with whatever correlation the model learned.
+
+**DeepAR** (Salinas et al., 2020). An autoregressive RNN shared across all series, conditioned on lagged values and covariates. At each step it outputs likelihood parameters: Gaussian for real values, negative binomial for counts. Inputs are divided by a per-series scale $\nu_i$ (the mean of the context window) and outputs are rescaled, so one network serves series of very different sizes. Forecasts are generated by ancestral sampling (sample step 1, feed it in, sample step 2, and so on), producing coherent sample paths. These matter whenever the decision depends on sums over the horizon, such as total impressions in a campaign flight.
+
+**N-BEATS** (Oreshkin et al., 2020). Stacks of fully connected blocks. Each block emits a *backcast*, which is subtracted from its input (the "doubly residual" design: each block explains part of the history and passes on the rest), and a partial *forecast*, which is added to the running total. An interpretable variant constrains blocks to polynomial trend and Fourier seasonality bases. It achieves strong univariate accuracy without any time-series-specific engineering. N-HiTS extends it with multi-rate pooling for long horizons.
+
+**Temporal Fusion Transformer (TFT)** (Lim et al., 2021). Designed for three kinds of inputs: static covariates, observed past inputs, and known future inputs. It uses variable selection networks (learned gates that choose relevant inputs), an LSTM encoder-decoder for local processing, and interpretable multi-head attention over time, trained with a multi-quantile loss. It is a good fit for ads and marketplace problems, where known-future covariates (planned campaigns, holidays, price) carry much of the signal.
+
+**Time-series foundation models.** These are pretrained on large corpora of heterogeneous series and used zero-shot or fine-tuned.
+
+- **TimesFM** (Das et al., 2024, *A decoder-only foundation model for time-series forecasting*) patches the input series into tokens (each token is a short window of values) and trains a decoder-only transformer to predict future patches.
+- **Chronos** (Ansari et al., 2024, *Chronos: Learning the Language of Time Series*) mean-scales each series, quantises values into a fixed vocabulary of bins, and trains a language-model architecture with cross-entropy, sampling tokens to produce probabilistic forecasts.
+- Others include **Moirai** and **Lag-Llama**.
+
+**Trade-offs.**
+
+- **Strengths:** strong zero-shot baselines, good for cold-start series with short history, no per-series tuning.
+- **Limits:** they do not know your interventions, contracts or business calendar unless covariates are supported. Inference cost is far above ETS for millions of series. Their published wins are on benchmark corpora that may not resemble your data.
+- **Open question:** whether they beat a well-featured GBDT on a covariate-rich business problem is an open, debated empirical question. Benchmark them as one candidate; do not assume.
+
+| Model | Probabilistic output | Uses known-future covariates | Best fit |
+| --- | --- | --- | --- |
+| GBDT with lags | Via quantile objectives | Yes, as features | Covariate-rich tabular problems |
+| DeepAR | Sample paths from likelihood | Yes | Many related series, sums over horizon |
+| N-BEATS, N-HiTS | Point by default | Limited | Univariate accuracy, long horizons |
+| TFT | Multi-quantile | Yes, first-class | Planned campaigns, price, holidays |
+| Foundation models | Samples or quantiles | Varies by model | Cold start, zero-shot baselines |
+
+### 10. Point error metrics and bias
+
+**The idea in one sentence.** Each error metric silently rewards a particular kind of forecast, so pick the one whose optimum matches the decision the forecast feeds.
+
+**Building intuition.** Take two items. Item 1 sold 100 and you forecast 90; item 2 sold 10 and you forecast 20. Both are off by 10 units. MAPE averages the percentage errors, 10% and 100%, giving 55%: the small item dominates. WAPE divides total error by total volume, $20 / 110 = 18.2\%$: the big item dominates. Neither is "right"; they answer different questions.
+
+**The metrics.** For $n$ forecasts with errors $e_t = y_t - \hat y_t$:
+
+- **MAPE** $= \frac{100}{n}\sum \lvert e_t\rvert / \lvert y_t\rvert$. Undefined at zero, explodes near zero, and asymmetric: under-forecasts are bounded at 100% (you cannot forecast below zero) while over-forecasts are unbounded. Its minimiser is a weighted median with weights $1/y$, so it systematically rewards low forecasts.
+- **sMAPE** $= \frac{100}{n}\sum 2\lvert e_t\rvert / (\lvert y_t\rvert + \lvert \hat y_t\rvert)$. Bounded in $[0, 200]$ but, despite the name, not symmetric. For $y = 100$, forecasting 150 scores $2 \times 50 / 250 = 40\%$ while forecasting 50 scores $2 \times 50 / 150 = 67\%$.
+- **WAPE** $= \sum \lvert e_t\rvert / \sum \lvert y_t\rvert$, the total absolute error relative to total volume. Robust to zeros in individual series, weights big series heavily, and maps to the business question "what fraction of volume did we misplace". The standard choice for ops reporting.
+- **MASE** (Hyndman and Koehler, 2006) $= \mathrm{MAE} / \mathrm{MAE}_{\text{snaive, in-sample}}$, where the denominator is $\frac{1}{T-m}\sum_{t=m+1}^{T}\lvert y_t - y_{t-m}\rvert$ on the training data. Here $T$ is the training length and $m$ the seasonal period. It is scale-free, defined with zeros (unless the series is constant), and interpretable: below 1 means better than the in-sample seasonal naive. If the seasonal naive's in-sample MAE is 8 and your model's test MAE is 6, MASE is 0.75. RMSSE (used in M5) is its squared analogue.
+
+| Metric | Handles zeros | Weights | Optimal point forecast | Typical use |
+| --- | --- | --- | --- | --- |
+| MAPE | No | Small actuals dominate | Weighted median, biased low | Avoid for decisions |
+| sMAPE | Partly | Asymmetric | Unclear | Legacy benchmarks |
+| WAPE | Yes, in aggregate | Big series dominate | Median, like MAE | Ops reporting |
+| MASE, RMSSE | Yes | Scale-free per series | Median, or mean for RMSSE | Comparing across series |
+
+**Match the metric to the decision.** A metric optimised by the median (MAE, WAPE) and a decision needing the 90th percentile are mismatched; use pinball loss at the right $\tau$ instead (Section 7).
+
+**Always report bias.** Report bias (mean signed error, or total forecast divided by total actual) alongside accuracy. A systematic 5% over-forecast can be more damaging than larger symmetric noise, because errors that point the same way accumulate in every downstream total, while symmetric errors partly cancel.
+
+### 11. Rolling-origin backtesting and leakage
+
+**The idea in one sentence.** Evaluate a forecaster by replaying history exactly as production would have seen it, origin after origin, using only data that was really available at each moment.
+
+**Building intuition.** Never random-split time series. If you train on a random 80% of days and test on the rest, the model sees Tuesday and Thursday when predicting Wednesday, which it will never have in production. Instead, stand at a past date, pretend it is "today", train on everything up to that date, forecast the next few weeks, and score the result. Then move the date forward and repeat.
+
+**The procedure.** Pick origins $T_1 < T_2 < \dots < T_K$. For each origin, train on data available at $T_k$ and forecast horizons $1..H$. Aggregate errors by horizon. The diagram shows three origins with expanding windows.
+
+```mermaid
+flowchart TD
+    A[Origin 1: train on weeks 1 to 10] --> B[Forecast weeks 11 to 14]
+    C[Origin 2: train on weeks 1 to 14] --> D[Forecast weeks 15 to 18]
+    E[Origin 3: train on weeks 1 to 18] --> F[Forecast weeks 19 to 22]
+    B --> G[Error by horizon and segment]
+    D --> G
+    F --> G
+    G --> H[Compare with seasonal naive at every horizon]
+```
+
+- **Expanding windows** (train on everything so far) mimic production retraining.
+- **Sliding windows** (train on a fixed-length recent window) test robustness to regime change.
+- Include origins that straddle known hard periods: holiday peaks, past launches.
+- Report error as a function of horizon, by segment (head versus tail series, new versus mature), and compare with the seasonal naive at every horizon.
+
+The code below implements this for one daily series, reporting MASE with the in-sample seasonal-naive scale and the relative bias of the total.
 
 ```python
 import numpy as np
@@ -213,118 +431,228 @@ def rolling_origin_backtest(y: pd.Series, fit_predict, origins, horizon, season=
     return pd.DataFrame(rows)
 ```
 
-**Leakage** is the most common reason a forecasting model looks great offline and fails in production:
+**Leakage.** Leakage is the most common reason a forecasting model looks great offline and fails in production. The usual sources:
 
-- Features computed on the full series: centred moving averages, STL or scaling fitted on all data, target encoding over the whole period.
-- Covariates known only ex post treated as known in advance: actual weather instead of the forecast weather, actual promotion spend instead of the plan, realised competitor prices.
-- Data revisions: late-arriving conversions, de-duplicated or fraud-filtered impressions. The training row for day $t$ must use data *as of* the forecast origin, not as of today. Keep point-in-time snapshots.
-- Ignoring data latency: if day $t$ is only complete at $t+2$, the forecast for $t+1$ cannot use lag 1. Insert a gap equal to the pipeline latency.
-- Cross-sectional leakage in global models: training on other series' values from the test period.
-- Hyperparameter search on the final test window.
+- **Features computed on the full series:** centred moving averages (which use future values), STL or scaling fitted on all data, target encoding over the whole period.
+- **Covariates known only ex post treated as known in advance:** actual weather instead of the forecast weather, actual promotion spend instead of the plan, realised competitor prices.
+- **Data revisions:** late-arriving conversions, de-duplicated or fraud-filtered impressions. The training row for day $t$ must use data *as of* the forecast origin, not as of today. Keep point-in-time snapshots.
+- **Ignoring data latency:** if day $t$ is only complete at $t+2$, the forecast for $t+1$ cannot use lag 1. Insert a gap equal to the pipeline latency.
+- **Cross-sectional leakage in global models:** training on other series' values from the test period.
+- **Hyperparameter search on the final test window.**
 
-A useful discipline is the **forecast value added** (FVA) report: for every stage of the pipeline (seasonal naive, statistical model, ML model, human override) record the error on the same backtest. In many organisations the human overrides destroy value on average; the report makes that visible without an argument. Equally useful is the **leakage canary**: retrain the model with the target shifted forward by one extra period (a deliberately harder task). If accuracy barely changes, the original model was not using the information you thought it was; if accuracy on the original task is implausibly better than every published benchmark on similar data, look for a leak before celebrating.
+**Forecast value added (FVA).** For every stage of the pipeline (seasonal naive, statistical model, ML model, human override), record the error on the same backtest. A typical report might read: seasonal naive WAPE 18%, ETS 14%, GBDT 11%, after human overrides 12.5%. In many organisations the human overrides destroy value on average; the report makes that visible without an argument.
 
-### Forecasting under interventions
+**The leakage canary.** Retrain the model with the target shifted forward by one extra period, a deliberately harder task. If accuracy barely changes, the original model was not using the information you thought it was. And if accuracy on the original task is implausibly better than every published benchmark on similar data, look for a leak before celebrating.
 
-Historical data reflects the policies that were in force when it was generated. The business keeps changing those policies: promotions, price changes, a new ranking model, a reserve-price change, a marketing push, a UI redesign. Three distinct questions get conflated:
+### 12. Forecasting under interventions
 
-1. **Unconditional forecast**: what will happen, given whatever the business will actually do. Needed for capacity and finance, and it must include planned interventions.
-2. **Baseline (counterfactual) forecast**: what would happen if nothing new were done. Needed to measure lift and to set "business as usual" plans.
-3. **Conditional (scenario) forecast**: what will happen if we do X. Needed for decisions: should we run the promotion, launch the model, raise the reserve.
+**The idea in one sentence.** History reflects the policies in force when it was generated, so a forecast must say whether it assumes those policies, no new policies, or a specific new one.
 
-A model trained on observational history answers (1) only if future interventions resemble past ones, and answers (3) only if the intervention variable varied exogenously in the history. Promotions are usually scheduled *because* demand is expected to be high (before holidays), so the naive regression coefficient on a promotion dummy confounds the promotion with the season. This is the time-series face of the confounding problems in [Causal inference beyond A/B tests](./30_causal_inference_beyond_ab_tests.md).
+**Building intuition.** The business keeps changing its policies: promotions, price changes, a new ranking model, a reserve-price change, a marketing push, a UI redesign. Suppose a retailer always runs promotions in the week before a holiday. In history, promotion weeks sell 50% more than normal weeks. A naive regression on a promotion dummy reports "+50% lift". But holiday weeks would have sold about 30% more anyway, so the true promotion effect is closer to $1.5 / 1.3 - 1 \approx 15\%$. The model confused the promotion with the season, because promotions are scheduled *because* demand is expected to be high.
 
-Practical toolkit:
+**Three questions that get conflated.**
 
-- **Decompose into baseline times lift.** $\hat y_t = \hat b_t \cdot (1 + \hat\ell_t)$, where $\hat b_t$ comes from a model trained on periods (or series) without the intervention, and $\hat\ell_t$ comes from causal evidence: A/B tests, geo experiments, or a library of past interventions with measured effects. Keeping the two separate lets each be validated on its own terms.
+1. **Unconditional forecast:** what will happen, given whatever the business will actually do. Needed for capacity and finance, and it must include planned interventions.
+2. **Baseline (counterfactual) forecast:** what would happen if nothing new were done. Needed to measure lift and to set "business as usual" plans.
+3. **Conditional (scenario) forecast:** what will happen if we do X. Needed for decisions: should we run the promotion, launch the model, raise the reserve.
+
+A model trained on observational history answers (1) only if future interventions resemble past ones, and answers (3) only if the intervention variable varied exogenously (for reasons unrelated to expected demand) in the history. This is the time-series face of the confounding problems in [Causal inference beyond A/B tests](./30_causal_inference_beyond_ab_tests.md).
+
+**Practical toolkit.**
+
+- **Decompose into baseline times lift.** $\hat y_t = \hat b_t \cdot (1 + \hat\ell_t)$. Here $\hat b_t$ is the baseline from a model trained on periods (or series) without the intervention, and $\hat\ell_t$ is the lift from causal evidence: A/B tests, geo experiments, or a library of past interventions with measured effects. A baseline of 1,000 units with a measured 15% lift gives 1,150. Keeping the two parts separate lets each be validated on its own terms.
 - **Known-future covariates with exogenous variation.** If experiments or geo holdouts exist, they provide the exogenous variation that makes the covariate's coefficient causal. Feed planned promotion depth, price and marketing spend as known-future inputs (TFT-style), and evaluate on held-out interventions, not only held-out time.
 - **Counterfactual baselines from controls.** For a past launch, synthetic control or Bayesian structural time series (Brodersen et al., 2015, *Inferring causal impact using Bayesian structural time-series models*) forecast the treated series from untreated control series; the gap is the effect. The same machinery, run forward, is a baseline forecast.
-- **Intervention flags and masking in training.** Mark periods affected by outages, bot attacks, launches, or one-off events. Either model them with indicator covariates or exclude them from the loss so they do not distort the baseline.
-- **Ranking and pricing launches shift the series permanently.** A new CTR model that raises click-through by 3% is a level shift in every downstream series (clicks, revenue, spend pacing). Forecasting pipelines must be told about launches; the cheapest mechanism is a shared launch calendar that the forecasting platform consumes as a covariate and that the experimentation platform populates with measured effects.
+- **Intervention flags and masking in training.** Mark periods affected by outages, bot attacks, launches or one-off events. Either model them with indicator covariates or exclude them from the loss so they do not distort the baseline.
+- **Ranking and pricing launches shift the series permanently.** A new CTR model that raises click-through by 3% is a level shift in every downstream series (clicks, revenue, spend pacing). Forecasting pipelines must be told about launches. The cheapest mechanism is a shared launch calendar that the forecasting platform consumes as a covariate and that the experimentation platform populates with measured effects.
 
-The thing nobody tells you: in ads, the forecast itself is an intervention. Publishing a lower inventory forecast causes sales to sell less, which reduces delivery pressure, which changes pacing, which changes the realised impressions on non-guaranteed campaigns. Feedback loops between forecast and outcome mean that backtest accuracy measured on history generated under the old forecast is optimistic about how the new forecast will behave once it is acted on.
+**The thing nobody tells you: in ads, the forecast is itself an intervention.** The loop below shows how.
 
-### Forecast-driven decisions: newsvendor, guaranteed contracts and safety stock
+```mermaid
+flowchart LR
+    A[Publish lower inventory forecast] --> B[Sales sell less]
+    B --> C[Less delivery pressure]
+    C --> D[Pacing changes]
+    D --> E[Realised impressions on non-guaranteed campaigns change]
+    E --> F[New history for the next forecast]
+    F --> A
+```
 
-**The newsvendor.** You must commit a quantity $q$ (impressions sold, GPUs bought, units stocked) before demand $D \sim F$ is realised. Each unit of shortfall costs $c_u$ (underage: lost margin, make-good penalty, degraded service); each unit of excess costs $c_o$ (overage: idle capacity, unsold inventory, remnant value lost). Expected cost:
+Feedback loops between forecast and outcome mean that backtest accuracy, measured on history generated under the old forecast, is optimistic about how the new forecast will behave once it is acted on.
+
+### 13. The newsvendor and safety stock
+
+**The idea in one sentence.** When you must commit before demand is known, the best commitment is the quantile of demand set by the ratio of the cost of having too little to the total cost of a mistake.
+
+**Building intuition.** You are buying GPUs for next quarter. Each GPU you are short costs 9 units of value (blocked launches, emergency cloud capacity); each idle GPU costs 1 unit (depreciation). Should you buy the mean forecast? No. At the mean you are short half the time, and being short is nine times worse. You should keep buying until the chance of one more GPU being needed equals the cost ratio: buy up to the level demand stays below $9/(9+1) = 90\%$ of the time, the P90.
+
+If demand is Gaussian with mean 1,000 and standard deviation 100, the P90 is $1{,}000 + 1.2816 \times 100 \approx 1{,}128$ GPUs. If better forecasting halves the standard deviation to 50, the answer becomes about 1,064: 64 fewer GPUs bought as buffer. That is how you put a price on forecast accuracy.
+
+**The newsvendor model.** You must commit a quantity $q$ (impressions sold, GPUs bought, units stocked) before demand $D \sim F$ is realised. Each unit of shortfall costs $c_u$ (underage: lost margin, make-good penalty, degraded service); each unit of excess costs $c_o$ (overage: idle capacity, unsold inventory, remnant value lost). Expected cost:
 
 $$
 C(q) = c_u\, \mathbb E[(D - q)^+] + c_o\, \mathbb E[(q - D)^+] .
 $$
 
-This is pinball loss scaled by $c_u + c_o$ with $\tau = c_u/(c_u + c_o)$. Differentiating, $\frac{d}{dq}\mathbb E[(D-q)^+] = -(1 - F(q))$ and $\frac{d}{dq}\mathbb E[(q-D)^+] = F(q)$, so
+Here $(x)^+ = \max(x, 0)$, so $(D-q)^+$ is the shortfall and $(q-D)^+$ the excess. This is pinball loss scaled by $c_u + c_o$, with $\tau = c_u/(c_u + c_o)$.
+
+**Derivation.** Raising $q$ by one unit reduces expected shortfall whenever demand exceeds $q$, and increases expected excess whenever demand is below $q$:
+
+$$
+\frac{d}{dq}\mathbb E[(D-q)^+] = -(1 - F(q)), \qquad \frac{d}{dq}\mathbb E[(q-D)^+] = F(q) .
+$$
+
+So
 
 $$
 C'(q) = -c_u (1 - F(q)) + c_o F(q) = 0 \quad\Longrightarrow\quad F(q^\star) = \frac{c_u}{c_u + c_o} .
 $$
 
-The optimal commitment is the critical-ratio quantile of the demand distribution. If a GPU shortage costs nine times what an idle GPU costs, buy at the P90 of demand. Two consequences that interviewers probe: the mean forecast is optimal only when costs are symmetric, and a point forecast without a distribution cannot support this decision at all. When demand is Gaussian, $q^\star = \mu + z_{\tau}\sigma$, so the cost of uncertainty is linear in $\sigma$: halving forecast error halves the buffer, which is how you put a price on forecast accuracy.
+The optimal commitment is the *critical-ratio quantile* of the demand distribution. If a GPU shortage costs nine times what an idle GPU costs, buy at the P90 of demand.
 
-**Guaranteed delivery and overbooking.** A guaranteed contract promises $N$ impressions to a targeting segment over a flight, with a penalty (make-good impressions, refunds) for under-delivery. Supply is forecast per segment; contracts overlap (a "women in Germany" contract and a "mobile users in Europe" contract compete for the same impressions). The sales system needs, at booking time, an answer to "how much more can I sell to this new segment without endangering existing contracts". Standard architecture:
+**Two consequences that interviewers probe.**
 
-- Forecast aggregate traffic by time and coarse dimensions (country, device, surface), producing a distribution.
-- Maintain a sample of recent impression opportunities with all their targeting attributes (a few million rows); the fraction matching any targeting expression estimates its share of supply. Reweight the sample to the forecast traffic for the flight period.
-- Model existing contracts and the new request as a bipartite graph: supply nodes (sample impressions, each representing many real ones) to demand nodes (contracts) via eligibility edges. Availability for the new contract is the max-flow left over after existing contracts are satisfied. Production systems use fast approximations rather than exact flow at query time; the allocation served by the ad server (for example the HWM-style heuristic or the optimal-allocation formulations of Vee, Vassilvitskii and Shanmugasundaram, 2010, *Optimal online assignment with forecasts*) should be consistent with the one used for booking, or the booking promise and the delivery reality drift apart.
-- Sell against a quantile, not the mean. If under-delivery costs the contract price plus a goodwill penalty, and an unsold guaranteed impression still earns a remnant auction price, the critical ratio tells you how conservative to be. Typical practice is booking against a P10 to P25 of segment supply, with tighter quantiles for small segments whose relative variance is large.
+- The mean forecast is optimal only when costs are symmetric.
+- A point forecast without a distribution cannot support this decision at all.
 
-*Overbooking* runs the other way: when some contracts will be cancelled or will not use their full commitment (common in reservation-style ad products), the seller books beyond expected capacity, exactly as airlines do. The decision is again newsvendor-shaped: expected cost of bumping (make-goods) against expected revenue of the extra booking, with the cancellation distribution as the uncertain quantity.
+When demand is Gaussian, $q^\star = \mu + z_{\tau}\sigma$, where $\mu$ is the mean, $\sigma$ the standard deviation and $z_\tau$ the standard normal $\tau$-quantile. The cost of uncertainty is linear in $\sigma$: halving forecast error halves the buffer.
 
-**Safety stock and lead times.** For replenished resources (warehouse units, servers), with per-period demand mean $\mu$, standard deviation $\sigma$, and lead time $L$ periods, the demand over the lead time has mean $L\mu$ and, if independent across periods, standard deviation $\sigma\sqrt L$. The reorder point is
+**Safety stock and lead times.** For replenished resources (warehouse units, servers), let per-period demand have mean $\mu$ and standard deviation $\sigma$, and let the lead time be $L$ periods (the delay between ordering and receiving). Demand over the lead time has mean $L\mu$ and, if independent across periods, standard deviation $\sigma\sqrt L$. The reorder point (the stock level at which you place an order) is
 
 $$
 R = L\mu + z_\tau\, \sigma \sqrt{L},
 $$
 
-with $z_\tau\sigma\sqrt L$ the safety stock. Two corrections matter in practice. First, demand errors are positively autocorrelated, so the $\sqrt L$ scaling understates risk; use the empirical distribution of the forecast error *summed* over the lead time from backtests, or sample paths from a model like DeepAR. Second, lead time is itself uncertain; with lead-time variance $\sigma_L^2$ the variance becomes $L\sigma^2 + \mu^2\sigma_L^2$, and for hardware procurement the lead-time term often dominates.
+with $z_\tau\sigma\sqrt L$ the safety stock. Example: $\mu = 100$ per day, $\sigma = 20$, $L = 9$ days and a 95% service level ($z = 1.645$). Then $R = 900 + 1.645 \times 20 \times 3 \approx 999$ units, of which about 99 is safety stock.
 
-### Reach and frequency with HyperLogLog
+**Two corrections that matter in practice.**
 
-Advertisers buying awareness care about *unique* users reached and how many times each saw the ad. Impressions are additive; reach is not. Counting distinct users exactly across every possible targeting segment and date range is infeasible, so planning systems rely on mergeable sketches.
+- **Autocorrelated errors.** Demand errors are positively autocorrelated (a bad day tends to be followed by another), so the $\sqrt L$ scaling understates risk. Use the empirical distribution of the forecast error *summed* over the lead time from backtests, or sample paths from a model like DeepAR (Section 9).
+- **Uncertain lead time.** With lead-time variance $\sigma_L^2$, the variance of lead-time demand becomes $L\sigma^2 + \mu^2\sigma_L^2$. In the example, a lead-time standard deviation of just 2 days gives $9 \times 400 + 100^2 \times 4 = 3{,}600 + 40{,}000 = 43{,}600$, a standard deviation of about 209 and a safety stock of about $1.645 \times 209 \approx 344$, more than three times the previous 99. For hardware procurement, the lead-time term often dominates.
 
-**HyperLogLog** (Flajolet et al., 2007). Hash each user id to a uniform bit string. Use the first $p$ bits to choose one of $m = 2^p$ registers; in the remaining bits find the position $\rho$ of the leftmost 1. Each register stores the maximum $\rho$ it has seen. Intuition: observing a run of $k$ leading zeros suggests about $2^{k}$ distinct items. The estimate combines registers by a harmonic mean:
+### 14. Guaranteed contracts and overbooking
+
+**The idea in one sentence.** Guaranteed delivery is a newsvendor problem on top of an allocation problem: forecast supply per segment, subtract what overlapping contracts already need, and sell against a conservative quantile of what is left.
+
+**Building intuition.** A guaranteed contract promises $N$ impressions to a targeting segment over a flight, with a penalty (make-good impressions, refunds) for under-delivery. Contracts overlap. Take a sample of 1,000 impression opportunities, each standing for 10,000 real ones:
+
+- 200 are women on desktop, 300 are women on mobile, 300 are men on mobile, 200 are neither.
+- Existing contract A ("women") needs 400 sample units. Existing contract B ("mobile users") needs 400.
+
+A new request arrives for "women on mobile". A naive count says 300 sample units (3M impressions) match. But A can only be served from the 500 women units and B from the 600 mobile units. If A takes all 200 desktop-women units plus 200 of the women-on-mobile units, and B takes the 300 men-on-mobile units plus the remaining 100 women-on-mobile units, then both contracts are exactly satisfied and *zero* women-on-mobile units remain. In fact the two contracts together need 800 units and only 800 units are women or mobile, so every feasible allocation leaves nothing. Availability is what is left after existing contracts are satisfied, not the raw match count.
+
+**Standard architecture.** The diagram shows the booking pipeline.
+
+```mermaid
+flowchart LR
+    A[Aggregate traffic forecast with distribution] --> C[Reweight sample to flight period]
+    B[Sample of impression opportunities with attributes] --> C
+    C --> D[Bipartite graph: supply to contracts]
+    E[Existing contracts] --> D
+    F[New booking request] --> D
+    D --> G[Leftover flow for new request]
+    G --> H[Sell against a low quantile]
+```
+
+- **Forecast aggregate traffic** by time and coarse dimensions (country, device, surface), producing a distribution.
+- **Maintain a sample** of recent impression opportunities with all their targeting attributes (a few million rows). The fraction matching any targeting expression estimates its share of supply. Reweight the sample to the forecast traffic for the flight period.
+- **Model allocation as a bipartite graph.** Supply nodes (sample impressions, each representing many real ones) connect to demand nodes (contracts) via eligibility edges. Availability for the new contract is the max-flow left over after existing contracts are satisfied. Production systems use fast approximations rather than exact flow at query time. The allocation served by the ad server (for example the HWM-style heuristic, or the optimal-allocation formulations of Vee, Vassilvitskii and Shanmugasundaram, 2010, *Optimal online assignment with forecasts*) should be consistent with the one used for booking, or the booking promise and the delivery reality drift apart.
+- **Sell against a quantile, not the mean.** If under-delivery costs the contract price plus a goodwill penalty, and an unsold guaranteed impression still earns a remnant auction price, the critical ratio tells you how conservative to be. Typical practice is booking against a P10 to P25 of segment supply, with tighter quantiles for small segments whose relative variance is large.
+
+**A worked critical ratio.** Here the uncertain quantity is supply, and you choose how much to sell. Suppose a guaranteed impression sells for 10 units of currency and an unsold one still earns 6 in the remnant auction, so under-selling by one impression loses $10 - 6 = 4$. Over-selling by one impression costs a refund of 10 plus a goodwill penalty of 8, so 18. The optimal sale level is the supply quantile at $4 / (4 + 18) \approx 0.18$, a P18, inside the typical range.
+
+**Overbooking** runs the other way. When some contracts will be cancelled or will not use their full commitment (common in reservation-style ad products), the seller books beyond expected capacity, exactly as airlines do. The decision is again newsvendor-shaped: the expected cost of bumping (make-goods) against the expected revenue of the extra booking, with the cancellation distribution as the uncertain quantity.
+
+### 15. Reach and frequency with HyperLogLog
+
+**The idea in one sentence.** Impressions add up but unique users do not, so reach planning relies on small mergeable sketches that estimate distinct counts, plus a model of how impressions concentrate on heavy users.
+
+**Building intuition.** Advertisers buying awareness care about *unique* users reached and how many times each saw the ad. If Monday reaches 1M users and Tuesday reaches 1M users, the two-day reach is somewhere between 1M and 2M, depending on overlap. Counting distinct users exactly across every possible targeting segment and date range is infeasible, so planning systems rely on mergeable sketches.
+
+The trick behind HyperLogLog is a coin-flipping argument. Hash each user to a random bit string. A string starting with 0 happens half the time; one starting with 00000 happens 1 time in 32. If the longest run of leading zeros you have seen is 5, you have probably seen around $2^5 = 32$ distinct users. One such estimate is very noisy, so HLL keeps many of them and averages.
+
+**HyperLogLog** (Flajolet et al., 2007).
+
+1. Hash each user id to a uniform bit string.
+2. Use the first $p$ bits to choose one of $m = 2^p$ registers.
+3. In the remaining bits, find the position $\rho$ of the leftmost 1.
+4. Each register stores the maximum $\rho$ it has seen, $M_j$.
+
+Observing a run of $k$ leading zeros suggests about $2^{k}$ distinct items. The registers are combined with a harmonic mean, which is less sensitive to one unusually large register:
 
 $$
-\hat N = \alpha_m\, m^2 \Big(\sum_{j=1}^{m} 2^{-M_j}\Big)^{-1},
+\hat N = \alpha_m\, m^2 \Big(\sum_{j=1}^{m} 2^{-M_j}\Big)^{-1} .
 $$
 
-with $\alpha_m \approx 0.7213/(1 + 1.079/m)$ for large $m$. The relative standard error is about $1.04/\sqrt m$: with $m = 2^{14}$ registers (12 KB at 6 bits each) the error is roughly 0.8%. Small cardinalities need linear counting (count empty registers) and large ones need bias correction, as in HyperLogLog++ (Heule et al., 2013).
+Here $\hat N$ is the estimated number of distinct users, $M_j$ is the value in register $j$, and $\alpha_m \approx 0.7213/(1 + 1.079/m)$ for large $m$ is a bias-correction constant.
 
-The property that makes HLL the backbone of reach planning is **mergeability**: the sketch of a union is the register-wise max of the sketches. Store one sketch per (day, fine segment) cell; the reach of any union of segments and days is a merge followed by an estimate. What it does not do well:
+**Accuracy and size.** The relative standard error is about $1.04/\sqrt m$. With $m = 2^{14} = 16{,}384$ registers at 6 bits each, the sketch takes $16{,}384 \times 6 / 8 = 12{,}288$ bytes (12 KB) and the error is $1.04 / 128 \approx 0.8\%$. Small cardinalities need linear counting (estimate from the number of empty registers) and large ones need bias correction, as in HyperLogLog++ (Heule et al., 2013).
 
-- **Intersections.** Via inclusion-exclusion $\lvert A \cap B\rvert = \lvert A\rvert + \lvert B\rvert - \lvert A \cup B\rvert$, the absolute error is of the order of the union's error, so small intersections of large sets are hopeless. Boolean targeting ("women AND mobile AND NOT existing customers") is usually answered by a user-level sample instead, or by sketches that support set operations better (theta sketches with a fixed sampling threshold, at some loss of accuracy).
+**Mergeability is what makes HLL the backbone of reach planning.** The sketch of a union is the register-wise max of the sketches. Store one sketch per (day, fine segment) cell; the reach of any union of segments and days is a merge followed by an estimate.
+
+**What HLL does not do well.**
+
+- **Intersections.** Via inclusion-exclusion, $\lvert A \cap B\rvert = \lvert A\rvert + \lvert B\rvert - \lvert A \cup B\rvert$, the absolute error is of the order of the union's error. If $A$ and $B$ each have 10M users and share 10,000, the union is about 20M with a standard error of about 160,000, which swamps the 10,000 you want. Small intersections of large sets are hopeless. Boolean targeting ("women AND mobile AND NOT existing customers") is usually answered by a user-level sample instead, or by sketches that support set operations better (theta sketches with a fixed sampling threshold, at some loss of accuracy).
 - **Frequency.** HLL counts distinct items, not how often each appeared.
 - **Privacy.** Registers leak information about membership for small segments; production systems enforce minimum audience thresholds and sometimes add noise.
 
-**Reach curves.** A campaign with impression budget $I$ on an audience of size $N$ does not reach $I$ people, because impressions concentrate on heavy users. A common model treats each user's exposure probability as heterogeneous: if user $i$'s impression count is Poisson with rate $\lambda_i I / N$ and $\lambda_i$ is Gamma-distributed across users with shape $k$ and mean 1, then exposures are negative binomial, and
+**Reach curves.** A campaign with impression budget $I$ on an audience of size $N$ does not reach $I$ people, because impressions concentrate on heavy users. A common model treats exposure as heterogeneous. If user $i$'s impression count is Poisson with rate $\lambda_i I / N$, and $\lambda_i$ is Gamma-distributed across users with shape $k$ and mean 1, then exposures are negative binomial, and
 
 $$
 \mathrm{Reach}(I) = N\Big(1 - \big(1 + \tfrac{I}{kN}\big)^{-k}\Big) .
 $$
 
-Reach is concave in $I$, saturating at $N$; a smaller $k$ (more heterogeneous usage) saturates more slowly. The frequency distribution follows from the same negative binomial. In production, fit $k$ (or a nonparametric curve) per segment from historical campaigns, or simulate by replaying a user-level sample of opportunity logs with the campaign's pacing and frequency cap. Frequency caps truncate the distribution and push reach up for a fixed budget; any reach forecast that ignores the cap will be wrong in exactly the cases advertisers care most about.
+Here $\lambda_i$ is user $i$'s relative activity (1 is average), and $k$ controls how unequal activity is: small $k$ means a few heavy users absorb most impressions.
+
+**Worked example.** Audience $N = 1\text{M}$, budget $I = 2\text{M}$ impressions (an average frequency of 2).
+
+| Usage heterogeneity | Formula | Reach |
+| --- | --- | --- |
+| Homogeneous, k very large | $1 - e^{-2} \approx 0.865$ | about 865k |
+| k = 1 | $1 - 3^{-1} \approx 0.667$ | about 667k |
+| k = 0.5 | $1 - 5^{-0.5} \approx 0.553$ | about 553k |
+
+Reach is concave in $I$, saturating at $N$; a smaller $k$ (more heterogeneous usage) saturates more slowly. The frequency distribution follows from the same negative binomial.
+
+**In production.** Fit $k$ (or a nonparametric curve) per segment from historical campaigns, or simulate by replaying a user-level sample of opportunity logs with the campaign's pacing and frequency cap. Frequency caps truncate the distribution and push reach up for a fixed budget; any reach forecast that ignores the cap will be wrong in exactly the cases advertisers care most about.
 
 Forecast the inputs (audience size, per-user opportunity rates) for the future flight, apply the reach model, and expose the result as a range. Small-segment and long-flight estimates are the least reliable: user churn and cookie or device-id turnover inflate apparent unique counts over long windows, which is a measurement bias, not sampling noise.
 
-### Time-series anomaly detection for metric monitoring
+### 16. Time-series anomaly detection for metric monitoring
 
-Metric monitoring is forecasting with an alarm attached: predict what the metric should be, compare to what it is, alert when the gap is surprising. The forecasting is the easy half; the hard half is the multiple-testing and organisational problem.
+**The idea in one sentence.** Metric monitoring is forecasting with an alarm attached: predict what the metric should be, compare with what it is, and alert when the gap is surprising, while keeping the number of false pages tolerable.
 
-**Baselines.** For each metric, build an expected value and a scale:
+**Building intuition.** The forecasting is the easy half; the hard half is the multiple-testing and organisational problem. The pipeline below shows the stages, and most of the leverage sits in the later boxes.
 
-- Seasonal baseline: STL or MSTL on a trailing window, or "same time last week" medians over several prior weeks, which is robust to a single bad week.
-- Forecast-based: a one-step-ahead ETS or GBDT forecast with a predictive quantile band. Exclude previously flagged anomalies from the training window, or the baseline learns the outage.
-- Robust scale: the median absolute deviation of residuals, $\hat\sigma = 1.4826 \cdot \mathrm{MAD}$, rather than the standard deviation, which is inflated by the very anomalies you want to find.
+```mermaid
+flowchart LR
+    A[Metric stream] --> B[Seasonal or forecast baseline]
+    B --> C[Residual and robust scale]
+    C --> D[Detector: threshold, CUSUM, change point]
+    D --> E[Persistence and FDR control]
+    E --> F[Group by hierarchy into incidents]
+    F --> G[Rank by business impact]
+    G --> H[Page on-call]
+```
 
-Score $z_t = (y_t - \hat y_t)/\hat\sigma_t$, or, better, the predictive tail probability under the forecast distribution.
+**Baselines.** For each metric, build an expected value and a scale.
+
+- **Seasonal baseline:** STL or MSTL on a trailing window (Section 2), or "same time last week" medians over several prior weeks, which is robust to a single bad week.
+- **Forecast-based:** a one-step-ahead ETS or GBDT forecast with a predictive quantile band. Exclude previously flagged anomalies from the training window, or the baseline learns the outage.
+- **Robust scale:** the median absolute deviation (MAD) of residuals, $\hat\sigma = 1.4826 \cdot \mathrm{MAD}$, rather than the standard deviation, which is inflated by the very anomalies you want to find. (The factor 1.4826 makes the MAD match the standard deviation for Gaussian data.)
+
+**Why the robust scale matters, with numbers.** Residuals over six periods are $-2, -1, 0, 1, 2, 30$. The standard deviation is about 11.3, so the 30 has a z-score of about 2.2 and might not be flagged. The median is 0.5, the absolute deviations from it are 2.5, 1.5, 0.5, 0.5, 1.5, 29.5, and their median is 1.5, giving $\hat\sigma = 1.4826 \times 1.5 \approx 2.2$. Now the 30 scores about 13: clearly anomalous.
+
+Score each point as $z_t = (y_t - \hat y_t)/\hat\sigma_t$, where $\hat y_t$ is the baseline and $\hat\sigma_t$ the robust scale, or, better, use the predictive tail probability under the forecast distribution.
 
 **Detectors for different anomaly shapes.**
 
-- *Spikes and drops*: thresholds on $z_t$.
-- *Small persistent shifts*: CUSUM accumulates evidence, $S_t = \max(0, S_{t-1} + z_t - k)$, alarming when $S_t > h$. It detects a 1-sigma level shift within a few periods where a 3-sigma threshold would never fire. EWMA control charts are a smoother alternative.
-- *Change points*: offline segmentation (PELT, binary segmentation) or Bayesian online change-point detection, useful for distinguishing a new level after a launch from a transient blip.
-- *Ratio metrics* (CTR, conversion rate): monitor numerator and denominator separately as well as the ratio; a CTR spike caused by a collapse in impressions is a different incident from a spike in clicks. Use binomial or beta-binomial variance so low-traffic slices are not flagged on noise.
+- *Spikes and drops:* thresholds on $z_t$.
+- *Small persistent shifts:* CUSUM accumulates evidence, $S_t = \max(0, S_{t-1} + z_t - k)$, alarming when $S_t > h$. Here $k$ is a slack (how much drift is tolerated per period) and $h$ the alarm threshold. With $k = 0.5$ and $h = 2$, a persistent 1-sigma level shift adds about 0.5 per period and crosses the threshold after about five periods on average, where a 3-sigma threshold would almost never fire. EWMA control charts are a smoother alternative.
+- *Change points:* offline segmentation (PELT, binary segmentation) or Bayesian online change-point detection, useful for distinguishing a new level after a launch from a transient blip.
+- *Ratio metrics* (CTR, conversion rate): monitor numerator and denominator separately as well as the ratio. A CTR spike caused by a collapse in impressions is a different incident from a spike in clicks. Use binomial or beta-binomial variance so low-traffic slices are not flagged on noise.
 
-**Alert fatigue is arithmetic.** Monitor 10,000 metric slices every 5 minutes (288 checks per day) with a two-sided 3-sigma Gaussian threshold, false-positive rate about 0.27% per check:
+**Alert fatigue is arithmetic.** Monitor 10,000 metric slices every 5 minutes (288 checks per day) with a two-sided 3-sigma Gaussian threshold, a false-positive rate of about 0.27% per check:
 
 $$
 10{,}000 \times 288 \times 0.0027 \approx 7{,}800 \text{ false alerts per day} .
@@ -333,45 +661,75 @@ $$
 Residuals are also heavier-tailed than Gaussian, so the real number is worse. Mitigations, roughly in order of leverage:
 
 1. **Monitor fewer things directly.** Alert on a small set of top-level business and health metrics; use the long tail of slices for *diagnosis* (root-cause drill-down) once a top-level alert fires, not for paging.
-2. **Require persistence.** Fire only if $k$ of the last $n$ points are anomalous, or use CUSUM; this trades a few minutes of detection delay for orders of magnitude fewer false alarms.
+2. **Require persistence.** Fire only if $k$ of the last $n$ points are anomalous, or use CUSUM. This trades a few minutes of detection delay for orders of magnitude fewer false alarms.
 3. **Control the false discovery rate across slices**, for example Benjamini-Hochberg on per-slice p-values at each check, instead of a per-slice threshold.
 4. **Use hierarchy.** If a country drops, do not also page for every city in it; group correlated alerts into one incident.
-5. **Calibrate thresholds to a page budget.** Decide that the on-call can absorb a few non-actionable pages per week and set thresholds from backtests on labelled incident history to hit that budget, measuring recall on past real incidents.
+5. **Calibrate thresholds to a page budget.** Decide that the on-call can absorb a few non-actionable pages per week, and set thresholds from backtests on labelled incident history to hit that budget, measuring recall on past real incidents.
 6. **Severity by impact.** Weight by business impact (lost revenue per minute), not by statistical surprise. A 40% drop in a metric worth nothing is not a page.
 
-The thing nobody tells you: the precision of an alerting system is a social quantity. Once engineers learn that most pages are noise they acknowledge without looking, and the effective recall of the system on real incidents drops towards zero no matter what the detector's offline recall is. Track the fraction of pages that led to an action, and treat its decline as an incident in itself.
+**The thing nobody tells you.** The precision of an alerting system is a social quantity. Once engineers learn that most pages are noise, they acknowledge without looking, and the effective recall of the system on real incidents drops towards zero no matter what the detector's offline recall is. Track the fraction of pages that led to an action, and treat its decline as an incident in itself.
 
-### Capacity and GPU planning
+### 17. Capacity and GPU planning
 
-Capacity planning is the forecasting problem with the longest lead times and the least history. Serving demand is driven by traffic (forecastable from history) multiplied by compute per request (driven by the model roadmap, not by history). Training demand is a step function driven by the roadmap and by headcount: a new team of twenty researchers consumes GPUs that no trend line predicted.
+**The idea in one sentence.** Capacity demand is traffic you can forecast multiplied by compute per request that the roadmap decides, so capacity planning is part forecasting and part asking the right people the right questions.
 
-A workable decomposition for serving:
+**Building intuition.** Capacity planning is the forecasting problem with the longest lead times and the least history. Serving demand is driven by traffic (forecastable from history) multiplied by compute per request (driven by the model roadmap, not by history). Training demand is a step function driven by the roadmap and by headcount: a new team of twenty researchers consumes GPUs that no trend line predicted.
+
+**A workable decomposition for serving.**
 
 $$
-\text{GPU}_{\text{serve}}(t) = \frac{\text{peak QPS}(t) \times \text{FLOPs per request}(t)}{\text{achieved FLOPs per GPU}(t)} \times (1 + \text{headroom}),
+\text{GPU}_{\text{serve}}(t) = \frac{\text{peak QPS}(t) \times \text{FLOPs per request}(t)}{\text{achieved FLOPs per GPU}(t)} \times (1 + \text{headroom}) .
 $$
 
-where each factor has its own owner and its own uncertainty. Peak QPS comes from a traffic forecast plus a peak-to-mean ratio (peaks, not averages, size the fleet; holiday and live-event peaks can be several times normal). FLOPs per request comes from the ranking and retrieval roadmap: a planned move from a 2-tower to a sequence model or a larger candidate set is a step change you must ask for, not forecast. Achieved FLOPs per GPU improves with hardware generations, kernel work, quantisation and batching (see [Efficient inference and serving](./20_efficient_inference_and_serving.md)), and its forecast is usually too optimistic. Headroom covers failure domains (N+1 regions), deploy surges and noise.
+Each factor has its own owner and its own uncertainty:
 
-Training demand is better planned as a portfolio: committed baseline retraining (forecastable), roadmap experiments (scenario-based), and exploratory research (a budgeted pool, allocated by priority rather than forecast).
+- **Peak QPS** comes from a traffic forecast plus a peak-to-mean ratio. Peaks, not averages, size the fleet; holiday and live-event peaks can be several times normal.
+- **FLOPs per request** comes from the ranking and retrieval roadmap. A planned move from a 2-tower model to a sequence model, or a larger candidate set, is a step change you must ask for, not forecast.
+- **Achieved FLOPs per GPU** improves with hardware generations, kernel work, quantisation and batching (see [Efficient inference and serving](./20_efficient_inference_and_serving.md)), and its forecast is usually too optimistic.
+- **Headroom** covers failure domains (N+1 regions), deploy surges and noise.
 
-Decision structure:
+**Worked example.** Peak QPS 50,000, 1 TFLOP ($10^{12}$ FLOPs) per request, $10^{14}$ achieved FLOPs per second per GPU, 30% headroom:
 
-- **Lead times are long and procurement is lumpy.** Reserved or purchased capacity arrives quarters later in large blocks. Apply the newsvendor with costs that reflect reality: the underage cost (blocked launches, degraded models, emergency cloud capacity at on-demand prices) is typically several times the overage cost (idle depreciating hardware), which argues for a high quantile, but the overage is visible on a finance report and the underage is not, which pushes organisations to under-buy.
+$$
+\frac{50{,}000 \times 10^{12}}{10^{14}} \times 1.3 = 500 \times 1.3 = 650 \text{ GPUs} .
+$$
+
+If the roadmap ships a sequence ranker that triples FLOPs per request, the answer jumps to 1,950 GPUs, a change no traffic model would have seen coming. If kernel work raises achieved throughput by 25% instead of the planned 50%, the fleet is short by about 17% (a factor of $1.5/1.25 = 1.2$ more GPUs needed than planned).
+
+**Training demand as a portfolio.** Committed baseline retraining (forecastable), roadmap experiments (scenario-based), and exploratory research (a budgeted pool, allocated by priority rather than forecast).
+
+**Decision structure.**
+
+- **Lead times are long and procurement is lumpy.** Reserved or purchased capacity arrives quarters later in large blocks. Apply the newsvendor (Section 13) with costs that reflect reality. The underage cost (blocked launches, degraded models, emergency cloud capacity at on-demand prices) is typically several times the overage cost (idle depreciating hardware), which argues for a high quantile. But the overage is visible on a finance report and the underage is not, which pushes organisations to under-buy.
 - **Layer the supply.** Owned or reserved capacity for the P50 to P70 of demand, on-demand or preemptible cloud for the tail, and an explicit priority order for what gets throttled first (exploratory training before production retraining before serving).
 - **Scenarios over single forecasts.** Present low, base and high cases tied to named assumptions ("high case: the sequence ranker ships in Q2 and traffic grows 25%"). When an assumption resolves, the plan moves to the matching branch; this is far more robust than re-forecasting from scratch every month.
 - **Measure utilisation honestly.** Allocated is not used. A fleet at 90% allocation and 35% achieved FLOPs utilisation needs efficiency work and quota policy, not more GPUs.
 
-### Communicating uncertainty
+### 18. Communicating uncertainty
 
-Executives, sales teams and advertisers ask for one number. Giving them one number without its uncertainty transfers the risk to them silently; giving them a density plot transfers nothing at all. What works:
+**The idea in one sentence.** Give people the number their decision needs, say plainly how likely it is to be wrong, and keep forecasts, targets and plans apart.
+
+**Building intuition.** Executives, sales teams and advertisers ask for one number. Giving them one number without its uncertainty transfers the risk to them silently; giving them a density plot transfers nothing at all.
+
+**What works.**
 
 - **Lead with the decision-relevant quantile and name it.** "We can safely sell 4.2M impressions; that is the level we expect to exceed nine times in ten." The P50 is then context, not the headline.
 - **Fan charts and ranges with plain-language frequencies.** "1 in 10 chance it is below X" is understood; "90% prediction interval" often is not. Avoid false precision: report 4.2M, not 4,213,877.
 - **Scenarios tied to drivers.** Uncertainty that comes from a business decision (will we launch in Japan) belongs in a scenario, not in a wider interval, because it is controllable and resolvable.
-- **Show the track record.** Publish calibration: of the last forty quarterly forecasts, how many actuals fell inside the stated P10 to P90 range. A team with a visible track record earns the right to give wide intervals; a team without one is pressured into narrow ones.
+- **Show the track record.** Publish calibration: of the last forty quarterly forecasts, how many actuals fell inside the stated P10 to P90 range (about 32 is what a calibrated team should see). A team with a visible track record earns the right to give wide intervals; a team without one is pressured into narrow ones.
 - **Separate forecast from target from plan.** A forecast is what we think will happen; a target is what we want; a plan is what we commit to. When targets are written into the forecast, the forecast stops being informative and every downstream system inherits the optimism.
 - **Version and freeze.** Consumers need to know which forecast a decision was based on. Store each published forecast with its origin date, so post-mortems can separate "the forecast was wrong" from "the decision ignored the forecast".
+
+### Key takeaways
+
+- Start from the consumer's cost function: it decides the quantile, the horizon and the metric. The newsvendor critical ratio $c_u/(c_u + c_o)$ turns asymmetric costs into the quantile to forecast, and pinball loss trains a model to produce it.
+- Always beat the seasonal naive first. ETS with damped trend, ARIMA and STL remain strong, cheap baselines; Prophet is a calendar-friendly baseline, not a default.
+- At marketplace scale, global models (GBDT with lags and known-future covariates, DeepAR, TFT) beat local fitting; foundation models such as TimesFM and Chronos are candidates to benchmark, not assumptions.
+- Reconcile hierarchies (MinT-shrink in practice), handle intermittent demand with Croston-style or count-likelihood models, and use sample paths whenever a decision depends on sums over the horizon.
+- Evaluate with rolling-origin backtests, point-in-time data and scale-aware metrics (WAPE, MASE, pinball, CRPS); report bias and calibration, and hunt leakage before celebrating.
+- Separate unconditional, baseline and scenario forecasts; model interventions as baseline times causally measured lift, and remember that in ads the forecast itself changes the outcome.
+- Guaranteed delivery is allocation plus a conservative quantile; reach needs mergeable HLL sketches and a heterogeneous exposure model; capacity is traffic times roadmap-driven compute, planned with scenarios and layered supply.
+- Alert fatigue is arithmetic and precision is social: monitor few top-level metrics, require persistence, control FDR, and communicate every forecast as a named quantile with a visible track record.
 
 ## Question bank
 

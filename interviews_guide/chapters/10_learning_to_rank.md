@@ -29,55 +29,194 @@ The thing nobody tells you is that the loss function is rarely the bottleneck. I
 
 ## Primer: what you must own
 
-### Problem setup
+This primer covers learning to rank (LTR): how we train models whose job is to put a list of candidates in the best order, and how we deal with the messy data and competing goals that real rankers face. It starts with the problem and the metrics we use to judge an ordering, then walks through the classic losses (RankNet, LambdaRank, LambdaMART and listwise losses), then turns to the hard production topics: click bias, features, labels, calibration, multiple objectives, slate re-ranking and diversity. Each section opens with the idea in one sentence, builds intuition with a small example, and only then introduces the formulas. Every symbol is defined where it first appears.
 
-For a query (or user context) $q$ with candidate set $\{d_1, \dots, d_n\}$, features $x_i = \phi(q, d_i)$, and labels $y_i$ (graded relevance, click, purchase), learn a scoring function $s_i = f(x_i)$ (or $f(x_i; x_{1..n})$ for listwise-context models) such that sorting by $s$ maximises a ranking metric. The difficulty: metrics depend on the *sort*, which is piecewise constant in $s$, so gradients are zero almost everywhere. Every LTR loss is a way around that.
+### 1. The problem setup
 
-### Metrics: definitions and properties
+**The idea in one sentence.** We want a scoring function whose scores, once sorted, produce the best possible ordering, but the metrics that judge an ordering do not have useful gradients, so every LTR loss is a workaround for that.
 
-**DCG and NDCG at cutoff $k$.** With $y_{(i)}$ the label of the item at rank $i$:
+**Building intuition.** Imagine a user types "running shoes". The retrieval stage returns 200 candidate products. The ranker has to decide which 10 go on the first page and in what order. It does this by giving each product a number (a score) and sorting by it. Nobody cares about the scores themselves; they only care about the order they produce.
 
-$$
-\text{DCG@}k = \sum_{i=1}^{k} \frac{2^{y_{(i)}} - 1}{\log_2(i+1)}, \qquad \text{NDCG@}k = \frac{\text{DCG@}k}{\text{IDCG@}k},
-$$
+Here is the catch. Suppose three products get scores $(2.0, 1.5, 1.0)$. If we nudge the second score from $1.5$ to $1.6$, the order does not change, so the metric does not change. It only changes at the exact moment the second score crosses $2.0$ or $1.0$, and then it jumps. A function that is flat almost everywhere and then jumps is called **piecewise constant**. Its gradient is zero almost everywhere, so gradient descent gets no signal about which way to move.
 
-where IDCG is the DCG of the ideal ordering. Properties: graded gains with exponential emphasis on highly relevant items; logarithmic position discount; normalised to $[0,1]$ per query, so queries with many relevant items do not dominate. Queries with no relevant items have IDCG of zero; conventions differ (score 0, score 1, or exclude) and **the choice can move reported averages by points**. Always state it. Some libraries use linear gain $y$ instead of $2^y - 1$; results are not comparable across conventions.
-
-Worked example: labels in ranked order $[3, 2, 0, 1]$:
+**The formal setup.** For a query (or user context) $q$ with a candidate set $\{d_1, \dots, d_n\}$, we build features
 
 $$
-\text{DCG} = \frac{7}{1} + \frac{3}{\log_2 3} + 0 + \frac{1}{\log_2 5} \approx 7 + 1.893 + 0.431 = 9.324.
+x_i = \phi(q, d_i)
 $$
 
-Ideal order $[3,2,1,0]$: $7 + 1.893 + 0.5 = 9.393$. NDCG $\approx 0.993$. Note how little the misplacement of a grade-1 item costs; NDCG is dominated by the top and by high grades.
+Here $\phi$ is the feature function that describes the query-document pair (text match, popularity, price and so on), and $x_i$ is the resulting feature vector for candidate $i$. Each candidate also has a label $y_i$: a graded relevance judgement, a click, or a purchase.
 
-**MRR.** $\text{RR} = 1/\text{rank of first relevant item}$; mean over queries. Appropriate when one result satisfies the need (navigational queries, question answering, known-item search). Insensitive to everything after the first relevant result.
-
-**MAP.** For binary labels, with $R$ relevant items for the query:
+We learn a scoring function
 
 $$
-\text{AP} = \frac{1}{R}\sum_{k=1}^{n} P@k \cdot \mathbb{1}[\text{item at } k \text{ relevant}].
+s_i = f(x_i)
 $$
 
-Example: relevance by rank $[1,0,1,0,0,1]$, $R=3$: $(1 + 2/3 + 3/6)/3 \approx 0.722$. MAP rewards recall throughout the list and is top-heavy implicitly. If $R$ counts relevant items not retrieved, AP penalises missing them, which makes it partly a recall metric.
+or, for **listwise-context models** that look at the whole candidate list at once, $s_i = f(x_i; x_{1..n})$. Here $s_i$ is the score of candidate $i$, and $x_{1..n}$ means the features of all $n$ candidates. The goal is that sorting by $s$ maximises a ranking metric.
 
-**Others worth knowing.** ERR (expected reciprocal rank), a cascade-model metric where the user stops at the first satisfying result; Recall@k for retrieval stages; $\alpha$-NDCG for diversity. For online behaviour: click-through rate at position, successful-session rate, time to success, abandonment.
+The diagram below shows where the ranker sits and why the training signal is hard to get.
 
-**Metric choice is a product decision.** NDCG@10 for graded web relevance; MRR for known-item search; Recall@k for candidate generation; revenue or conversion-weighted NDCG for e-commerce where the gain encodes value. An unexamined default metric is a common Staff-level red flag.
+```mermaid
+flowchart LR
+    A[Query and candidates] --> B[Features per item]
+    B --> C[Scoring function f]
+    C --> D[Scores]
+    D --> E[Sort]
+    E --> F[Ranking metric]
+    F -.->|zero gradient almost everywhere| C
+    G[LTR loss: smooth surrogate] -->|usable gradient| C
+```
 
-### Pointwise, pairwise, listwise
+**Why it matters in practice.** The difficulty is that metrics depend on the *sort*, which is piecewise constant in $s$, so gradients are zero almost everywhere. Every LTR loss in this chapter (pointwise, pairwise, listwise, lambda-based, smoothed ranks) is a different way around that one problem. When you compare losses in an interview, frame them as different answers to "how do we get a useful gradient out of a sort?"
 
-- **Pointwise**: regress or classify each item independently: MSE on grades, BCE on clicks. Simple, calibrated, scales trivially. Ignores the relative structure and spends capacity on absolute levels across queries.
-- **Pairwise**: learn from preferences $y_i > y_j$ within a query. Invariant to per-query shifts. Number of pairs grows quadratically; all pairs weighted equally unless reweighted.
-- **Listwise**: losses defined on the whole list, often as smooth surrogates of metrics or likelihoods of permutations. Most aligned with metrics; somewhat more complex.
+### 2. Measuring a ranking: DCG and NDCG
 
-### RankNet
+**The idea in one sentence.** NDCG gives each result a gain that grows quickly with its relevance grade, shrinks that gain the lower the result sits in the list, and divides by the best possible total so every query scores between 0 and 1.
 
-Model the probability that $i$ should rank above $j$:
+**Building intuition.** Think of a user reading a results page from the top. A great result at position 1 is worth a lot. The same great result at position 8 is worth less, because many users never scroll that far. And a "perfect" result is worth much more than a "somewhat relevant" one. DCG (discounted cumulative gain) turns those three intuitions into a number.
+
+**The formulas.** With $y_{(i)}$ the label of the item at rank $i$:
+
+$$
+\text{DCG@}k = \sum_{i=1}^{k} \frac{2^{y_{(i)}} - 1}{\log_2(i+1)}, \qquad \text{NDCG@}k = \frac{\text{DCG@}k}{\text{IDCG@}k}
+$$
+
+Here $k$ is the cutoff (we only look at the top $k$ results), $2^{y_{(i)}} - 1$ is the **gain** of the item at rank $i$, $\log_2(i+1)$ is the **position discount**, and IDCG@$k$ (ideal DCG) is the DCG of the ideal ordering, that is, the labels sorted from best to worst.
+
+With grades 0 to 3, the gains are $0, 1, 3, 7$. The discounts for ranks 1 to 4 are $\log_2 2 = 1$, $\log_2 3 \approx 1.585$, $\log_2 4 = 2$ and $\log_2 5 \approx 2.322$.
+
+**Worked example.** Labels in ranked order $[3, 2, 0, 1]$:
+
+$$
+\text{DCG} = \frac{7}{1} + \frac{3}{\log_2 3} + 0 + \frac{1}{\log_2 5} \approx 7 + 1.893 + 0.431 = 9.324
+$$
+
+The ideal order is $[3, 2, 1, 0]$, which gives $7 + 1.893 + 0.5 = 9.393$. So NDCG $\approx 9.324 / 9.393 \approx 0.993$.
+
+Notice how little the misplacement of the grade-1 item costs: less than one point of NDCG. NDCG is dominated by the top positions and by high grades. If instead the grade-3 item had been at rank 2 and the grade-2 item at rank 1, DCG would be $3 + 7/1.585 + \ldots$, a much bigger loss. That asymmetry is exactly what LambdaRank (Section 6) exploits.
+
+**Properties worth stating.**
+
+- **Graded gains** with exponential emphasis on highly relevant items: a grade-3 item is worth 7 times a grade-1 item, not 3 times.
+- **Logarithmic position discount**: the penalty for moving down falls off slowly, so rank 10 still counts for something.
+- **Normalised to $[0,1]$ per query**, so queries with many relevant items do not dominate the average.
+
+**A common confusion: empty queries and gain conventions.** Queries with no relevant items have IDCG of zero, so NDCG is $0/0$. Conventions differ: score them 0, score them 1, or exclude them. **The choice can move reported averages by points.** Always state which you use. Some libraries also use a linear gain $y$ instead of $2^y - 1$; results are not comparable across conventions. When two teams report different NDCG for "the same" model, check these two conventions first.
+
+### 3. Other metrics, and choosing the right one
+
+**The idea in one sentence.** Different metrics encode different user behaviours, so choosing a metric is choosing what you believe users want.
+
+**Building intuition.** A user searching for "facebook login" wants one result and leaves. A user researching "best hiking boots" reads many results. A retrieval stage only needs to get good items into the candidate pool, in any order. One metric cannot describe all three situations well.
+
+**MRR (mean reciprocal rank).** The reciprocal rank of a query is
+
+$$
+\text{RR} = \frac{1}{\text{rank of first relevant item}}
+$$
+
+and MRR is its mean over queries. For three queries whose first relevant result is at rank 1, rank 3, and nowhere, RR is $1$, $1/3$ and $0$, so MRR $= (1 + 0.333 + 0)/3 \approx 0.444$. MRR is appropriate when one result satisfies the need: navigational queries, question answering, known-item search. It is insensitive to everything after the first relevant result.
+
+**MAP (mean average precision).** For binary labels, with $R$ relevant items for the query:
+
+$$
+\text{AP} = \frac{1}{R}\sum_{k=1}^{n} P@k \cdot \mathbb{1}[\text{item at } k \text{ relevant}]
+$$
+
+Here $n$ is the list length, $P@k$ is precision at $k$ (the fraction of the top $k$ that is relevant), and $\mathbb{1}[\cdot]$ is 1 when the condition holds and 0 otherwise. In words: at each position holding a relevant item, record the precision so far, then average those numbers over the $R$ relevant items. MAP is the mean of AP over queries.
+
+Example: relevance by rank $[1, 0, 1, 0, 0, 1]$, $R = 3$. The relevant items sit at ranks 1, 3 and 6, where precision is $1/1$, $2/3$ and $3/6$. So AP $= (1 + 2/3 + 3/6)/3 \approx 0.722$.
+
+MAP rewards recall throughout the list and is top-heavy implicitly (early relevant items raise the precision of every later one). If $R$ counts relevant items that were not retrieved, AP penalises missing them, which makes it partly a recall metric.
+
+**Others worth knowing.**
+
+- **ERR (expected reciprocal rank)**: a cascade-model metric where the user scans down and stops at the first satisfying result, so a highly relevant item near the top reduces the value of everything below it.
+- **Recall@k**: the fraction of relevant items found in the top $k$; the standard metric for retrieval stages.
+- **$\alpha$-NDCG**: a variant of NDCG for diversity that discounts repeated coverage of the same intent (Section 19).
+- **Online behaviour**: click-through rate at position, successful-session rate, time to success, abandonment.
+
+The table below summarises when each offline metric fits.
+
+| Metric | What it rewards | Good fit |
+| --- | --- | --- |
+| NDCG@10 | Graded relevance, top-heavy | Web search with graded judgements |
+| MRR | Position of the first good result | Known-item, navigational, QA |
+| MAP | Relevant items throughout the list | Binary labels, recall matters |
+| ERR | First satisfying result, cascade user | Graded labels with stopping behaviour |
+| Recall@k | Coverage, ignores order | Candidate generation |
+| alpha-NDCG | Covering several intents | Ambiguous queries, diversity |
+
+**Metric choice is a product decision.** NDCG@10 for graded web relevance; MRR for known-item search; Recall@k for candidate generation; revenue- or conversion-weighted NDCG for e-commerce, where the gain encodes value rather than topical relevance. The decision tree below captures the reasoning.
+
+```mermaid
+flowchart TD
+    A[What stage and need] --> B[Candidate generation]
+    B -->|yes| C[Recall at k]
+    B -->|no| D[One answer satisfies]
+    D -->|yes| E[MRR]
+    D -->|no| F[Gain is business value]
+    F -->|yes| G[Revenue or conversion weighted NDCG]
+    F -->|no| H[NDCG at 10 on graded labels]
+```
+
+**Why it matters in practice.** An unexamined default metric is a common Staff-level red flag. In an interview, say why your metric matches user behaviour and the business goal, and say how you handle empty queries and gain conventions.
+
+### 4. Three families of losses: pointwise, pairwise, listwise
+
+**The idea in one sentence.** You can learn to rank by scoring items one at a time, by comparing pairs, or by judging the whole list, and each step up brings the loss closer to the metric at the cost of more complexity.
+
+**Building intuition.** Take one query with three products labelled 3, 1 and 0.
+
+- A **pointwise** model treats each product as its own regression or classification problem: "predict 3 for the first, 1 for the second, 0 for the third". It does not know the three belong to the same query.
+- A **pairwise** model only learns statements like "the first should beat the second" and "the second should beat the third". If every score for this query shifted up by 10, it would not care.
+- A **listwise** model looks at all three at once and asks "how good is the whole ordering?", for example by comparing a probability distribution over the list to one built from the labels.
+
+Here is why the pointwise view can waste effort. Suppose query A's products have grades $(3, 2)$ and query B's have $(1, 0)$. A pointwise model has to get the absolute levels right across queries, even though no user ever sees products from A and B in the same list. A pairwise model only needs item 1 above item 2 within each query.
+
+**Comparing the families.**
+
+| Family | What it learns from | Strengths | Weaknesses |
+| --- | --- | --- | --- |
+| Pointwise | Each item alone: MSE on grades, BCE on clicks | Simple, calibrated, scales trivially | Ignores relative structure; spends capacity on absolute levels across queries |
+| Pairwise | Preferences $y_i > y_j$ within a query | Invariant to per-query shifts | Pairs grow quadratically; all pairs weighted equally unless reweighted |
+| Listwise | The whole list, often a smooth metric surrogate or permutation likelihood | Most aligned with metrics | Somewhat more complex |
+
+Here MSE is mean squared error and BCE is binary cross-entropy (log loss).
+
+**A common confusion.** "Pointwise is always worse" is wrong. Pointwise losses produce **calibrated** scores (scores that behave like real probabilities), which ranking losses do not. When scores must be combined with bids or other quantities, pointwise is often the right choice (Section 16). The next four sections walk through the pairwise and listwise families in the order they were developed.
+
+```mermaid
+flowchart LR
+    A[RankNet: pairwise logistic loss] -->|weight pairs by metric change| B[LambdaRank: lambda forces]
+    B -->|use lambdas as gradients in boosted trees| C[LambdaMART]
+    A -->|whole list probabilities| D[ListNet and softmax CE]
+    D --> E[ListMLE, ApproxNDCG, LambdaLoss]
+```
+
+The diagram shows the lineage: RankNet leads to LambdaRank and LambdaMART on the pairwise side, and to ListNet, softmax cross-entropy and smoothed-metric losses on the listwise side.
+
+### 5. RankNet: a probability that one item beats another
+
+**The idea in one sentence.** RankNet turns the score difference between two items into a probability that the first should rank above the second, and trains with ordinary cross-entropy on that probability.
+
+**Building intuition.** Think of a tennis rating system. If player $i$ is rated well above player $j$, we expect $i$ to win most matches, and a logistic curve of the rating gap gives that win probability. RankNet treats each item's score $s_i$ as a rating and each labelled pair as a "match" whose result we already know.
+
+A small worked example, with the steepness $\sigma = 1$. Item $i$ is more relevant than item $j$, so the target is "$i$ wins".
+
+- Current scores: $s_i = 1$, $s_j = 2$. The model has them the wrong way round. $P_{ij} = 1/(1 + e^{1}) \approx 0.269$. The loss is $\log(1 + e^{1}) \approx 1.313$. The gradient on $s_i$ is $-1/(1 + e^{-1}) \approx -0.731$, so gradient descent pushes $s_i$ up (and $s_j$ down) fairly hard.
+- Later scores: $s_i = 3$, $s_j = 1$. Now the order is right. $P_{ij} = 1/(1 + e^{-2}) \approx 0.881$, the loss is $\log(1 + e^{-2}) \approx 0.127$, and the gradient is $-1/(1 + e^{2}) \approx -0.119$. A gentle nudge only.
+
+So the push is strong when a pair is badly ordered and fades once the pair is comfortably correct.
+
+**The formulas.** Model the probability that $i$ should rank above $j$:
 
 $$
 P_{ij} = \frac{1}{1 + e^{-\sigma(s_i - s_j)}}.
 $$
+
+Here $s_i$ and $s_j$ are the model's scores for items $i$ and $j$ in the same query, and $\sigma > 0$ sets how steep the logistic curve is.
 
 With target $\bar P_{ij} = \tfrac{1}{2}(1 + S_{ij})$, where $S_{ij} \in \{-1, 0, 1\}$, cross-entropy is
 
@@ -85,11 +224,15 @@ $$
 C_{ij} = -\bar P_{ij}\log P_{ij} - (1-\bar P_{ij})\log(1-P_{ij}) = \tfrac{1}{2}(1 - S_{ij})\,\sigma(s_i - s_j) + \log\big(1 + e^{-\sigma(s_i - s_j)}\big).
 $$
 
-Differentiating:
+Here $S_{ij} = 1$ means $i$ is more relevant than $j$, $-1$ means less relevant, and $0$ means equal; so the target probability $\bar P_{ij}$ is 1, 0 or one half. $C_{ij}$ is the loss for this one pair.
+
+**Deriving the gradient step by step.** Write $u = s_i - s_j$. The second term of $C_{ij}$ is $\log(1 + e^{-\sigma u})$, whose derivative in $u$ is $-\sigma e^{-\sigma u}/(1 + e^{-\sigma u}) = -\sigma/(1 + e^{\sigma u})$. The first term contributes $\tfrac{1}{2}(1 - S_{ij})\sigma$. Because $u$ increases one-for-one with $s_i$ and decreases one-for-one with $s_j$, differentiating gives
 
 $$
 \frac{\partial C_{ij}}{\partial s_i} = \sigma\Big(\tfrac{1}{2}(1 - S_{ij}) - \frac{1}{1 + e^{\sigma(s_i - s_j)}}\Big) = -\frac{\partial C_{ij}}{\partial s_j}.
 $$
+
+The gradient on $s_j$ is exactly the negative of the gradient on $s_i$: whatever pushes one item up pushes the other down by the same amount.
 
 Define $\lambda_{ij} \equiv \partial C_{ij}/\partial s_i$. Restricting to ordered pairs $(i,j) \in I$ with $S_{ij} = 1$:
 
@@ -97,49 +240,125 @@ $$
 \lambda_{ij} = -\frac{\sigma}{1 + e^{\sigma(s_i - s_j)}}.
 $$
 
+Here $I$ is the set of pairs where $i$ is labelled more relevant than $j$; listing each pair once in this direction loses nothing, because the reverse pair carries the same information. Plugging $S_{ij} = 1$ into the previous line removes the first term. In the worked example, $\lambda_{ij} \approx -0.731$ and $-0.119$ were exactly these values.
+
 The gradient for item $i$ aggregates over all pairs it participates in:
 
 $$
 \lambda_i = \sum_{j:(i,j)\in I} \lambda_{ij} - \sum_{j:(j,i)\in I} \lambda_{ji}.
 $$
 
-This factorisation is the key computational insight: you can compute one "force" $\lambda_i$ per item and back-propagate once, rather than one backward pass per pair. Each $\lambda_i$ is an arrow saying how hard and in which direction to push item $i$'s score.
+The first sum covers pairs where $i$ is the better item; the second covers pairs where $i$ is the worse item, and there the sign flips because $\partial C_{ji}/\partial s_i = -\lambda_{ji}$.
 
-### LambdaRank: from RankNet to metric-aware forces
+**Why it matters in practice.** This factorisation is the key computational insight: you can compute one "force" $\lambda_i$ per item and back-propagate once, rather than one backward pass per pair. Each $\lambda_i$ is an arrow saying how hard and in which direction to push item $i$'s score. With 100 candidates there are up to 4,950 pairs, but still only 100 lambdas and one backward pass.
 
-RankNet treats all pair errors equally. A swap between ranks 1 and 2 costs the same as a swap between ranks 51 and 52; NDCG disagrees violently. LambdaRank (Burges et al., 2006; see Burges, 2010, *From RankNet to LambdaRank to LambdaMART: An Overview*) skips defining a loss and defines the gradient directly:
+The diagram shows how RankNet goes from a query's list to one backward pass.
+
+```mermaid
+flowchart LR
+    A[Score all items in the query] --> B[Form labelled pairs i over j]
+    B --> C[Pair lambda from score gap]
+    C --> D[Sum into one force per item]
+    D --> E[One backward pass through the model]
+```
+
+**A common confusion.** RankNet's loss is unaware of position. A wrong pair at ranks 1 and 2 and a wrong pair at ranks 51 and 52 with the same score gap produce the same lambda. The next section fixes exactly that.
+
+### 6. LambdaRank: from RankNet to metric-aware forces
+
+**The idea in one sentence.** LambdaRank keeps RankNet's per-pair force but multiplies it by how much NDCG would change if the two items swapped places, so the model spends its effort where the metric cares.
+
+**Building intuition.** RankNet treats all pair errors equally. A swap between ranks 1 and 2 costs the same as a swap between ranks 51 and 52; NDCG disagrees violently. Imagine a shop owner rearranging shelves. Swapping two products on the eye-level shelf by the door changes sales a lot; swapping two on the bottom shelf at the back changes almost nothing. You want to spend your time on the first kind of fix.
+
+A small worked example. Take a list whose ideal DCG is $\text{IDCG} = 7 + 3/\log_2 3 \approx 7 + 1.893 = 8.893$ (grades 3 and 2 in the top two slots, using gains $2^{y} - 1$).
+
+- Pair at ranks 1 and 2, with grades 2 and 3 (wrong order). The gain difference is $|2^3 - 2^2| = 4$. The discount difference is $|1/\log_2 2 - 1/\log_2 3| = |1 - 0.631| = 0.369$. So $|\Delta\text{NDCG}| = 4 \times 0.369 / 8.893 \approx 0.166$.
+- The same grades, but at ranks 9 and 10. The discount difference is $|1/\log_2 10 - 1/\log_2 11| \approx |0.301 - 0.289| = 0.012$. So $|\Delta\text{NDCG}| \approx 4 \times 0.012 / 8.893 \approx 0.0054$.
+
+The top-of-list pair gets a force about 31 times larger, even if the score gaps are identical. That is the whole trick.
+
+**The formulas.** LambdaRank (Burges et al., 2006; see Burges, 2010, *From RankNet to LambdaRank to LambdaMART: An Overview*) skips defining a loss and defines the gradient directly:
 
 $$
 \lambda_{ij} = -\frac{\sigma}{1 + e^{\sigma(s_i - s_j)}} \cdot \big|\Delta \text{NDCG}_{ij}\big|,
 $$
 
-where $|\Delta\text{NDCG}_{ij}|$ is the change in NDCG from swapping the positions of $i$ and $j$ in the current ranking. For items at ranks $r_i, r_j$:
+where $|\Delta\text{NDCG}_{ij}|$ is the change in NDCG from swapping the positions of $i$ and $j$ in the current ranking. The first factor is exactly RankNet's $\lambda_{ij}$ from Section 5. For items at ranks $r_i, r_j$:
 
 $$
 \big|\Delta \text{NDCG}_{ij}\big| = \frac{1}{\text{IDCG}}\,\big|2^{y_i} - 2^{y_j}\big| \cdot \left| \frac{1}{\log_2(1 + r_i)} - \frac{1}{\log_2(1 + r_j)} \right|.
 $$
 
-Why this works:
+Here $y_i, y_j$ are the graded labels, $r_i, r_j$ are the current ranks (1 is the top) under the model's scores, and IDCG is the DCG of the ideal ordering, which normalises the result into NDCG units. The "$-1$" in the gain $2^{y} - 1$ cancels in the difference, which is why it does not appear.
 
-- Pairs whose swap would change the metric a lot get large forces; pairs deep in the list or with equal labels get tiny ones.
+**Why this works.**
+
+- Pairs whose swap would change the metric a lot get large forces; pairs deep in the list or with equal labels get tiny ones (equal labels give $|2^{y_i} - 2^{y_j}| = 0$).
 - The RankNet factor still scales the force by how "wrong" the current score difference is, which gives a smooth, well-conditioned signal.
 - Empirically, LambdaRank directly improves NDCG. The original argument was that the lambdas define an implicit cost whose gradient they are; Burges and colleagues showed empirically that it optimises NDCG locally. The LambdaLoss framework (Wang et al., 2018, *The LambdaLoss Framework for Ranking Metric Optimization*) later gave a probabilistic interpretation: LambdaRank's gradients correspond to a (loose) bound on an NDCG-like metric, and tighter variants exist.
 
-Note the cutoff: for NDCG@k, $|\Delta\text{NDCG}_{ij}|$ is zero when both items are below $k$; many implementations still give small forces there to help learning.
+The diagram shows how one LambdaRank update is computed.
 
-### LambdaMART
+```mermaid
+flowchart TD
+    A[Score items and sort into current ranks] --> B[For each labelled pair: RankNet force]
+    A --> C[For each labelled pair: NDCG change if swapped]
+    B --> D[Multiply: metric-aware pair lambda]
+    C --> D
+    D --> E[Sum per item and back-propagate]
+    E -->|scores change, so ranks change| A
+```
 
-LambdaMART uses the lambdas as pseudo-gradients in gradient-boosted regression trees (MART). Each boosting round fits a regression tree to $-\lambda_i$ (the negative gradient), then sets each leaf's value with a Newton step:
+**A common confusion.** People ask "what loss does LambdaRank minimise?" Strictly, it was defined by its gradients, not by a loss. LambdaLoss is the later answer that gives those gradients a loss to belong to.
+
+**A practical detail.** Note the cutoff: for NDCG@k, $|\Delta\text{NDCG}_{ij}|$ is zero when both items are below $k$; many implementations still give small forces there to help learning. Otherwise items below the cutoff would never receive a signal to climb into it.
+
+### 7. LambdaMART: lambdas inside gradient-boosted trees
+
+**The idea in one sentence.** LambdaMART uses the LambdaRank forces as the targets that each new boosted tree tries to fit, so a tree ensemble learns to rank directly for NDCG.
+
+**Building intuition.** Gradient boosting builds a model as a sum of small regression trees. Each new tree is fit to "what is still wrong", which for a squared-error model is the residual and in general is the negative gradient of the loss. LambdaMART simply says: for ranking, "what is still wrong" is the set of lambdas from Section 6. MART stands for Multiple Additive Regression Trees, the name of this boosting method.
+
+A small worked example of one leaf. Suppose a new tree puts two items into the same leaf. Their negative lambdas are $0.6$ and $0.2$ (both want to go up), and their second-derivative weights are $w = 0.3$ and $w = 0.1$. The Newton step for the leaf is $(0.6 + 0.2)/(0.3 + 0.1) = 0.8/0.4 = 2.0$. With a learning rate $\eta = 0.1$, both items' scores rise by $0.2$. Then the list is re-sorted, the lambdas are recomputed, and the next tree is built.
+
+**The formulas.** LambdaMART uses the lambdas as pseudo-gradients in gradient-boosted regression trees (MART). Each boosting round fits a regression tree to $-\lambda_i$ (the negative gradient), then sets each leaf's value with a Newton step:
 
 $$
 \gamma_{m\ell} = \frac{\sum_{i \in R_{m\ell}} (-\lambda_i)}{\sum_{i \in R_{m\ell}} w_i}, \qquad w_i = \frac{\partial^2 C}{\partial s_i^2} = \sum_{j} \sigma^2 \, \big|\Delta\text{NDCG}_{ij}\big| \, \rho_{ij}(1 - \rho_{ij}), \quad \rho_{ij} = \frac{1}{1 + e^{\sigma(s_i - s_j)}}.
 $$
 
-Scores update as $s_i \leftarrow s_i + \eta\,\gamma_{m\ell(i)}$. Ranks change after every tree, so the $|\Delta\text{NDCG}|$ weights are recomputed every iteration. LambdaMART won the 2010 Yahoo! LTR Challenge in ensemble form and remains the strong baseline for feature-based ranking (LightGBM `lambdarank` objective, XGBoost `rank:ndcg`).
+Here $m$ indexes the boosting round (the tree), $\ell$ indexes a leaf of that tree, and $R_{m\ell}$ is the set of items that fall into that leaf. $\gamma_{m\ell}$ is the value the leaf outputs. $w_i$ is the curvature (second derivative) of the implicit cost for item $i$, and $\rho_{ij}$ is the RankNet "probability of being wrong" factor; $\rho_{ij}(1 - \rho_{ij})$ is largest when the pair is uncertain. Dividing the summed gradient by the summed curvature is a Newton step: big moves where the cost is flat, small moves where it is sharply curved.
 
-### Listwise losses
+Scores update as $s_i \leftarrow s_i + \eta\,\gamma_{m\ell(i)}$, where $\eta$ is the learning rate (shrinkage) and $\ell(i)$ is the leaf that item $i$ lands in. Ranks change after every tree, so the $|\Delta\text{NDCG}|$ weights are recomputed every iteration.
 
-**ListNet** (Cao et al., 2007). Define the top-one probability $P_s(i) = \operatorname{softmax}(s)_i$ and target $P_y(i) = \operatorname{softmax}(y)_i$ (or normalised gains), and minimise cross-entropy $-\sum_i P_y(i)\log P_s(i)$.
+The diagram shows one boosting round.
+
+```mermaid
+flowchart LR
+    A[Current scores from trees so far] --> B[Sort each query and compute lambdas]
+    B --> C[Fit regression tree to negative lambdas]
+    C --> D[Newton step sets each leaf value]
+    D --> E[Add shrunken tree to the ensemble]
+    E -->|next round| A
+```
+
+**Why it matters in practice.** LambdaMART won the 2010 Yahoo! LTR Challenge in ensemble form and remains the strong baseline for feature-based ranking (LightGBM `lambdarank` objective, XGBoost `rank:ndcg`). If an interviewer asks for a first ranker on tabular features, "LambdaMART in LightGBM, grouped by query" is a safe, strong answer. Section 9 discusses when neural rankers beat it.
+
+**A common confusion.** The trees in LambdaMART are ordinary regression trees; nothing about the tree structure is ranking-specific. All the ranking knowledge lives in the targets ($-\lambda_i$) and the leaf weights ($w_i$), which are computed per query from the current ordering.
+
+### 8. Listwise losses: scoring the whole list at once
+
+**The idea in one sentence.** Listwise losses turn the whole list of scores into a probability distribution (or a smooth stand-in for the metric) and compare it with what the labels say, so one loss value covers the entire ordering.
+
+**Building intuition.** Picture the scores as votes in an election for "which item deserves the top slot". A softmax turns votes into vote shares. The labels define the "true" shares. The loss is how surprised the true shares are by the model's shares. Because the shares of all items must add to one, raising one item automatically lowers the others: the list is coupled.
+
+A small worked example. Three items with scores $(2, 1, 0)$ and binary labels $(1, 0, 0)$.
+
+- Softmax: $e^2 = 7.389$, $e^1 = 2.718$, $e^0 = 1$, total $11.107$. Shares are $(0.665, 0.245, 0.090)$.
+- Softmax cross-entropy: only the relevant item counts, so the loss is $-\ln 0.665 \approx 0.408$.
+- ListMLE for the true order (first, second, third): the first item wins among all three with probability $0.665$; the second wins among the remaining two with probability $2.718/3.718 \approx 0.731$; the last is certain. The loss is $-\ln 0.665 - \ln 0.731 - \ln 1 \approx 0.408 + 0.313 + 0 = 0.721$.
+
+**ListNet** (Cao et al., 2007). Define the top-one probability $P_s(i) = \operatorname{softmax}(s)_i$ and target $P_y(i) = \operatorname{softmax}(y)_i$ (or normalised gains), and minimise cross-entropy $-\sum_i P_y(i)\log P_s(i)$. Here $P_s(i)$ is the model's probability that item $i$ is ranked first, and $P_y(i)$ is the same probability implied by the labels $y$.
 
 **Softmax cross-entropy.** With nonnegative labels:
 
@@ -147,7 +366,7 @@ $$
 \mathcal{L} = -\sum_i \frac{y_i}{\sum_j y_j}\log\frac{e^{s_i}}{\sum_j e^{s_j}}.
 $$
 
-This is ListNet with label-proportional targets; with one relevant item it is the sampled-softmax loss used in retrieval. Bruch et al. (2019, *An Analysis of the Softmax Cross Entropy Loss for Learning-to-Rank with Binary Relevance*) showed it bounds MRR and NDCG (in log form) for binary relevance, which explains why this simple loss is so strong. It is my default for neural rankers.
+Here $y_i \ge 0$ is the label of item $i$, normalised so the targets sum to one, and $s_i$ is its score. This is ListNet with label-proportional targets; with one relevant item it is the sampled-softmax loss used in retrieval. Bruch et al. (2019, *An Analysis of the Softmax Cross Entropy Loss for Learning-to-Rank with Binary Relevance*) showed it bounds MRR and NDCG (in log form) for binary relevance, which explains why this simple loss is so strong. It is my default for neural rankers.
 
 **ListMLE** (Xia et al., 2008). Plackett-Luce likelihood of the ground-truth permutation $\pi$ (sorted by label):
 
@@ -155,7 +374,7 @@ $$
 \mathcal{L} = -\sum_{k=1}^{n} \log \frac{e^{s_{\pi(k)}}}{\sum_{m=k}^{n} e^{s_{\pi(m)}}}.
 $$
 
-Problem: ties in labels require choosing an arbitrary permutation (or averaging), and it weights all positions equally, so errors at the bottom matter as much as at the top. Position-aware variants add weights.
+Here $\pi(k)$ is the item that belongs at position $k$ in the ideal order and $n$ is the list length. The Plackett-Luce model builds a ranking by repeatedly picking the next item from those not yet placed, with probability proportional to $e^{s}$; each term is the probability of picking the right one at step $k$. Problem: ties in labels require choosing an arbitrary permutation (or averaging), and it weights all positions equally, so errors at the bottom matter as much as at the top. Position-aware variants add weights.
 
 **ApproxNDCG** (Qin et al., 2010, *A General Approximation Framework for Direct Optimization of Information Retrieval Measures*). Replace the non-differentiable rank with a smooth approximation:
 
@@ -163,27 +382,83 @@ $$
 \hat\pi(i) = 1 + \sum_{j \ne i} \operatorname{sigmoid}\Big(\frac{s_j - s_i}{T}\Big), \qquad \widehat{\text{NDCG}} = \frac{1}{\text{IDCG}} \sum_i \frac{2^{y_i} - 1}{\log_2(1 + \hat\pi(i))}.
 $$
 
-As $T \to 0$ the approximation becomes exact but gradients vanish or explode; choose $T$ around the typical score gap. NeuralNDCG (based on NeuralSort) and similar differentiable-sorting losses are refinements. In practice, softmax CE and LambdaLoss variants are as good or better and more stable.
+Here $\hat\pi(i)$ is a soft rank: the true rank is 1 plus the number of items scored above $i$, and each "is $j$ above $i$?" count is replaced by a sigmoid. $T$ is a temperature. For two items with scores 2 and 1 and $T = 1$, the lower item's soft rank is $1 + \operatorname{sigmoid}(1) \approx 1.731$ rather than exactly 2; with $T = 0.1$ it is $1 + \operatorname{sigmoid}(10) \approx 2.000$. As $T \to 0$ the approximation becomes exact but gradients vanish or explode; choose $T$ around the typical score gap. NeuralNDCG (based on NeuralSort) and similar differentiable-sorting losses are refinements. In practice, softmax CE and LambdaLoss variants are as good or better and more stable.
 
-### GBDT vs neural rankers
+**Comparing the listwise options.**
 
-Qin et al. (2021, *Are Neural Rankers still Outperformed by Gradient Boosted Decision Trees?*) showed that on standard feature-based LTR datasets, well-tuned LambdaMART was hard to beat, but carefully designed neural rankers (feature transformation, data augmentation, listwise context) could match or exceed it.
+| Loss | What it models | Strength | Weakness |
+| --- | --- | --- | --- |
+| ListNet / softmax CE | Top-one probability | Simple, stable, bounds MRR and NDCG for binary relevance | Graded labels handled only through target weights |
+| ListMLE | Full permutation likelihood | Uses the whole order | Ties are awkward; all positions weighted equally |
+| ApproxNDCG, NeuralNDCG | Smoothed metric | Directly targets NDCG | Temperature sensitive; less stable |
+| LambdaLoss | Metric-weighted pairwise bound | Principled LambdaRank | More complex to implement |
 
-Practical heuristic:
+**A common confusion.** "Listwise" does not mean the model sees the other items when scoring. These losses still usually score each item independently; only the loss couples them. Models that let items attend to each other are set re-rankers (Section 18).
 
-- **GBDT** wins with hundreds of heterogeneous dense features (counts, ratios, BM25, prices), small-to-medium data, need for monotone constraints, CPU serving, fast iteration, and interpretability (feature importance, SHAP).
-- **Neural** wins with raw text, sparse IDs (users, items, queries) needing embeddings, very large data, multi-task learning, end-to-end training with upstream encoders, and sequence features.
-- **Hybrid** is common: neural model outputs (cross-encoder score, two-tower similarity, pCTR) as GBDT features; or a neural ranker with GBDT leaf indices as features.
+### 9. GBDT versus neural rankers
 
-### Position bias and unbiased learning to rank
+**The idea in one sentence.** Gradient-boosted decision trees (GBDT) are the strongest choice for a few hundred hand-built numeric features, while neural rankers win when the input is raw text, sparse IDs or very large data, and most production systems combine the two.
 
-Clicks are abundant but biased. The **examination hypothesis** (position-based model):
+**Building intuition.** A GBDT is like an experienced analyst with a spreadsheet: give it columns such as BM25 score, price, click-through rate and freshness, and it finds sharp thresholds and interactions quickly, with no need to rescale anything. A neural network is like a reader who can learn from the raw material itself: query text, product titles, user histories, millions of item IDs. The analyst is faster and easier to audit; the reader can learn representations the analyst never had as columns.
+
+A concrete scenario. An e-commerce search team has 300 engineered features and 50 million labelled query-item rows. A LightGBM LambdaMART model trains in an hour on CPUs and is a tough baseline. Later they want to use the query text directly and learn embeddings for 20 million users. That is where a neural ranker starts to pay off, and a common first step is to feed a neural score into the GBDT as one more feature.
+
+**What the evidence says.** Qin et al. (2021, *Are Neural Rankers still Outperformed by Gradient Boosted Decision Trees?*) showed that on standard feature-based LTR datasets, well-tuned LambdaMART was hard to beat, but carefully designed neural rankers (feature transformation, data augmentation, listwise context) could match or exceed it.
+
+**Practical heuristic.**
+
+| Choose | When you have |
+| --- | --- |
+| GBDT | Hundreds of heterogeneous dense features (counts, ratios, BM25, prices), small-to-medium data, need for monotone constraints, CPU serving, fast iteration, and interpretability (feature importance, SHAP) |
+| Neural | Raw text, sparse IDs (users, items, queries) needing embeddings, very large data, multi-task learning, end-to-end training with upstream encoders, and sequence features |
+| Hybrid | Neural model outputs (cross-encoder score, two-tower similarity, pCTR) as GBDT features; or a neural ranker with GBDT leaf indices as features |
+
+Here a monotone constraint forces the model's output to only rise (or only fall) as a feature rises, for example "a higher seller rating never lowers the score"; SHAP is a method that attributes a prediction to its input features; pCTR is predicted click-through rate.
+
+The diagram shows the two common hybrid designs.
+
+```mermaid
+flowchart LR
+    subgraph NeuralIntoTrees
+        A[Cross-encoder, two-tower, pCTR models] --> B[Scores as extra features]
+        C[Hand-built dense features] --> D[GBDT ranker]
+        B --> D
+    end
+    subgraph TreesIntoNeural
+        E[GBDT trained on dense features] --> F[Leaf indices as categorical inputs]
+        F --> G[Neural ranker with embeddings]
+    end
+```
+
+**Why it matters in practice.** The choice is rarely ideological. Ask what the features look like, how much data there is, what serving hardware and latency budget you have, and whether the team must explain individual decisions. The cross-encoder scores mentioned above come from [Cross-encoders](./08_cross_encoders_late_interaction_and_distillation.md).
+
+### 10. Position bias and inverse propensity scoring
+
+**The idea in one sentence.** Users click what they look at, and they look mostly at the top, so clicks mix up "relevant" with "shown high"; inverse propensity scoring (IPS) undoes this by up-weighting clicks that happened at rarely examined positions.
+
+**Building intuition.** Clicks are abundant but biased. Imagine two equally good restaurants on a list. One is at position 1, the other at position 8. Almost everyone reads position 1, but only one in ten people scrolls to position 8. Over 1,000 searches, if both are equally appealing to anyone who sees them (say half of viewers click), the first gets about 500 clicks and the second about 50. A model trained on raw clicks concludes the first is ten times better, ranks it first again, and the loop repeats. Training naively on clicks teaches the model to reproduce the previous ranking.
+
+IPS fixes the arithmetic. If we know that position 8 is examined with probability $0.1$, each click there counts as $1/0.1 = 10$ clicks. The 50 clicks become 500 "effective" clicks, matching the restaurant at position 1, whose examination probability is 1.
+
+**The examination hypothesis.** The position-based model says a click needs two things: the user examined the slot, and found the document relevant.
 
 $$
 P(c = 1 \mid q, d, k) = \underbrace{P(e = 1 \mid k)}_{\theta_k} \cdot \underbrace{P(r = 1 \mid q, d)}_{\gamma_{q,d}}.
 $$
 
-A relevant document at position 8 gets few clicks because it is rarely examined. Training naively on clicks teaches the model to reproduce the previous ranking.
+Here $c$ is the click, $q$ the query, $d$ the document, $k$ the position it was shown at, $e$ the event that the user examined position $k$, and $r$ the event that the document is relevant. $\theta_k$ is the examination probability (the "propensity") of position $k$, and $\gamma_{q,d}$ is the relevance probability we actually want. A relevant document at position 8 gets few clicks because it is rarely examined.
+
+The diagram shows the cause-and-effect chain behind a click and the feedback loop it creates.
+
+```mermaid
+flowchart LR
+    A[Position shown] --> B[Examined or not]
+    C[True relevance] --> D[Click]
+    B --> D
+    D --> E[Naive training on clicks]
+    E --> F[New ranker copies old positions]
+    F --> A
+```
 
 **Inverse propensity scoring** (Joachims et al., 2017, *Unbiased Learning-to-Rank with Biased Feedback*). For a metric additive over relevant documents, $\Delta(\mathbf{y}) = \sum_{d: r_d = 1} \mu(\text{rank}(d \mid \mathbf{y}))$, the IPS estimator from clicks under the logging ranking $\bar{\mathbf{y}}$ is
 
@@ -191,28 +466,77 @@ $$
 \hat\Delta_{\text{IPS}}(\mathbf{y}) = \sum_{d: c_d = 1} \frac{\mu(\text{rank}(d \mid \mathbf{y}))}{\theta_{\bar k(d)}}.
 $$
 
-Unbiasedness: $\mathbb{E}[c_d] = \theta_{\bar k(d)} r_d$, so
+Here $\mathbf{y}$ is the new ranking we want to evaluate or train, $\mu(\cdot)$ is the metric's contribution for a relevant document at a given rank (for example a DCG-style discount), $\bar{\mathbf{y}}$ is the ranking that was actually shown (the logging ranking), $\bar k(d)$ is the position where $d$ was shown in it, $r_d$ is $d$'s true relevance and $c_d$ whether it was clicked. The sum runs only over clicked documents, because those are all we observe.
+
+**Why it is unbiased, step by step.** Under the examination hypothesis with no click noise, a document is clicked only if it was examined and is relevant, so $\mathbb{E}[c_d] = \theta_{\bar k(d)} r_d$. Taking the expectation of the estimator and substituting:
 
 $$
 \mathbb{E}\big[\hat\Delta_{\text{IPS}}\big] = \sum_d \frac{\mu(\text{rank}(d \mid \mathbf{y}))\,\theta_{\bar k(d)} r_d}{\theta_{\bar k(d)}} = \sum_{d: r_d = 1}\mu(\text{rank}(d \mid \mathbf{y})) = \Delta(\mathbf{y}).
 $$
 
-In training, this means weighting each clicked item's loss by $1/\theta_k$ of the position where it was shown. Assumptions: clicks happen only on examined relevant documents (no noise), the propensity is correctly known, and $\theta_k > 0$ wherever relevant documents appear. Variance grows with $1/\theta_k$; clip propensities (e.g., at 0.05 to 0.1), trading bias for variance.
+The propensity in the numerator (from how often the click happens) cancels the one in the denominator (from the weight), leaving exactly the metric we would compute if we knew true relevance.
+
+**What it means for training.** In training, this means weighting each clicked item's loss by $1/\theta_k$ of the position where it was shown. Assumptions: clicks happen only on examined relevant documents (no noise), the propensity is correctly known, and $\theta_k > 0$ wherever relevant documents appear.
+
+**Trade-offs.** Variance grows with $1/\theta_k$; clip propensities (e.g., at 0.05 to 0.1), trading bias for variance. In the restaurant example, if position 20 had $\theta = 0.01$, a single lucky click would count as 100 clicks and could swing the model. Clipping at $0.1$ caps that weight at 10: the estimate becomes slightly biased against deep positions but far more stable.
+
+### 11. Estimating propensities, and why exploration is required
+
+**The idea in one sentence.** IPS needs the examination probabilities $\theta_k$, and you can only measure them if the same documents have sometimes been shown at different positions, either because you deliberately shuffled them or because history did it for you.
+
+**Building intuition.** To learn how much position alone matters, you need a controlled comparison: the same document, same query, different slot. A swap experiment does exactly that. Suppose on a small slice of traffic we swap the results at positions 1 and 3. Documents normally at position 1 get a click rate of 0.20 there; when moved to position 3 they get 0.08. Relevance did not change, only the slot, so $\theta_3/\theta_1 \approx 0.08/0.20 = 0.4$. Setting $\theta_1 = 1$ by convention gives $\theta_3 \approx 0.4$.
 
 **Estimating propensities.**
 
 - **Randomisation**: RandTop-$n$ (shuffle the top $n$) is accurate but costs user experience. Swap interventions (swap position 1 with position $k$ for a small fraction of traffic) are cheaper: the ratio of click rates of the same documents at $k$ and at 1 estimates $\theta_k/\theta_1$.
 - **Intervention harvesting** (Agarwal et al., 2019, *Estimating Position Bias without Intrusive Interventions*): when multiple historical rankers placed the same (query, document) at different positions, those natural variations act as interventions.
-- **Regression EM** (Wang et al., 2018, *Position Bias Estimation for Unbiased Learning to Rank in Personal Search*): treat examination and relevance as latent; EM alternates between posterior estimates of $e$ and $r$ for each click/non-click and updating $\theta_k$ and a relevance model $\gamma(x)$ (a regression, so it generalises over sparse query-document pairs).
+- **Regression EM** (Wang et al., 2018, *Position Bias Estimation for Unbiased Learning to Rank in Personal Search*): treat examination and relevance as latent; EM alternates between posterior estimates of $e$ and $r$ for each click/non-click and updating $\theta_k$ and a relevance model $\gamma(x)$ (a regression, so it generalises over sparse query-document pairs). EM (expectation-maximisation) is the standard method for fitting models with hidden variables: guess the hidden values, refit the parameters, repeat.
 - **Dual learning** (Ai et al., 2018, *Unbiased Learning to Rank with Unbiased Propensity Estimation*): jointly learn a ranker and a propensity model, each using the other's IPS-corrected loss.
 
-**Identifiability.** If the logging policy is deterministic and stable, each document appears at only one position for a query; position and relevance are perfectly confounded and no method can separate them without assumptions or variation. Exploration (randomisation, or multiple rankers over time) is what makes the problem learnable. This is the point most candidates miss.
+**Comparing the methods.**
 
-**Trust bias** (Agarwal et al., 2019, *Addressing Trust Bias for Unbiased Learning-to-Rank*). Users trust higher positions, so they click non-relevant documents there too:
+| Method | Needs live intervention | Cost to users | Main assumption |
+| --- | --- | --- | --- |
+| RandTop-n | Yes | High | None beyond the click model |
+| Swap interventions | Yes, small slice | Low | Same documents comparable across slots |
+| Intervention harvesting | No | None | Several historical rankers with different placements |
+| Regression EM | No | None | Position-based click model holds; some positional variation exists |
+| Dual learning | No | None | Joint model is identifiable from the logs |
+
+The diagram is a simple decision path for choosing a method.
+
+```mermaid
+flowchart TD
+    A[Need propensities] --> B[Can you run small experiments]
+    B -->|yes| C[Swap interventions on a few percent of traffic]
+    B -->|no| D[Several past rankers in the logs]
+    D -->|yes| E[Intervention harvesting]
+    D -->|no| F[Regression EM or dual learning, check variation exists]
+```
+
+**Identifiability: the point most candidates miss.** If the logging policy is deterministic and stable, each document appears at only one position for a query; position and relevance are perfectly confounded and no method can separate them without assumptions or variation. Concretely, if document A was always at position 1 with click rate 0.2, you cannot tell whether that is "$\theta_1 = 1$, relevance 0.2" or "$\theta_1 = 0.5$, relevance 0.4". Both explain the data exactly. Exploration (randomisation, or multiple rankers over time) is what makes the problem learnable. This is the point most candidates miss.
+
+**Why it matters in practice.** Even "no intervention" methods such as EM quietly rely on positional variation existing somewhere in the logs. Before trusting any propensity estimate, check how much variation there actually is.
+
+### 12. Trust bias and richer click models
+
+**The idea in one sentence.** Users do not just look at the top more often; they also trust it more and click non-relevant results there, so a correct correction must remove position-dependent noise clicks as well as rescale examination.
+
+**Building intuition.** Trust bias (Agarwal et al., 2019, *Addressing Trust Bias for Unbiased Learning-to-Rank*). Users trust higher positions, so they click non-relevant documents there too. Think of a search result at the top that "must be good, the engine put it first": people click it, read for two seconds, and leave.
+
+A small worked example. At position 1, let examination $\theta_1 = 1$, the click rate for relevant documents $\epsilon_1^{+} = 0.9$ and the click rate for non-relevant documents $\epsilon_1^{-} = 0.2$.
+
+- A non-relevant document at position 1 is clicked 20 percent of the time. Plain IPS divides by $\theta_1 = 1$ and concludes its relevance is 0.2. That is wrong; it should be 0.
+- The affine correction below computes $(0.2 - 1 \times 0.2)/(1 \times (0.9 - 0.2)) = 0$ for it, and $(0.9 - 0.2)/0.7 = 1$ for a relevant document. Both are right on average.
+- The price: a single observed click gives $(1 - 0.2)/0.7 \approx 1.14$, and a single non-click gives $(0 - 0.2)/0.7 \approx -0.29$. Individual estimates can fall outside $[0, 1]$, which is the higher variance mentioned below.
+
+**The formulas.**
 
 $$
 P(c = 1 \mid k, r) = \theta_k\,\big(\epsilon_k^{+} r + \epsilon_k^{-}(1 - r)\big).
 $$
+
+Here $\theta_k$ is still the examination probability at position $k$, $r \in \{0, 1\}$ is relevance, $\epsilon_k^{+}$ is the probability that an examined relevant document at position $k$ is clicked, and $\epsilon_k^{-}$ is the probability that an examined non-relevant document is clicked anyway. The plain position-based model is the special case $\epsilon^{+} = 1$, $\epsilon^{-} = 0$.
 
 Pure IPS is then biased because some clicks are noise that depend on position. The affine correction (Vardasbi et al., 2020, *When Inverse Propensity Scoring does not Work: Affine Corrections for Unbiased Learning to Rank*) uses
 
@@ -220,13 +544,29 @@ $$
 \hat r = \frac{c - \theta_k \epsilon_k^{-}}{\theta_k(\epsilon_k^{+} - \epsilon_k^{-})},
 $$
 
-which is unbiased for $r$ under the model, at a cost of higher variance and the need to estimate $\epsilon^{\pm}$.
+which is unbiased for $r$ under the model, at a cost of higher variance and the need to estimate $\epsilon^{\pm}$. Here $c$ is the observed click (0 or 1) and $\hat r$ the corrected relevance signal. "Affine" means it is a shift then a scale: subtract the expected noise clicks, then divide by the effective sensitivity. Check: taking expectations, $\mathbb{E}[c] - \theta_k\epsilon_k^{-} = \theta_k(\epsilon_k^{+} - \epsilon_k^{-}) r$, so $\mathbb{E}[\hat r] = r$.
 
-**Richer click models.** The cascade model (users scan top-down and stop at the first click), DBN (Chapelle and Zhang, 2009) with satisfaction, and context-dependent examination (grid layouts, carousels, device). Feeds and grids violate the simple position model; propensity can depend on row, column, viewport and scroll depth.
+**Richer click models.** The cascade model (users scan top-down and stop at the first click), DBN (Chapelle and Zhang, 2009) with satisfaction, and context-dependent examination (grid layouts, carousels, device). DBN is the Dynamic Bayesian Network click model, in which a user who clicks may be satisfied and stop, or unsatisfied and continue scanning. Feeds and grids violate the simple position model; propensity can depend on row, column, viewport and scroll depth.
 
-### PAL and the shallow tower: bias modelling inside the model
+| Click model | How the user is assumed to behave | Where it fits |
+| --- | --- | --- |
+| Position-based | Examines slot $k$ with probability $\theta_k$, independently of other results | Classic ten-blue-links search |
+| Trust bias | As above, plus extra noise clicks that depend on position | Search where users over-trust the top |
+| Cascade | Scans top-down, stops at the first click | Navigational queries, single-answer needs |
+| DBN | Scans top-down; after a click may be satisfied and stop | Search with several clicks per session |
+| Context-dependent | Examination depends on row, column, viewport, scroll, device | Feeds, grids, carousels, mobile |
 
-Instead of reweighting, model the bias explicitly and remove it at serving.
+**A common confusion.** "Position bias" is often used to mean only examination. In an interview, separate the two effects: users may not see a result (examination), and users may click a result they saw but did not find relevant because of where it sat (trust). IPS handles the first; the affine correction handles both.
+
+### 13. PAL and the shallow tower: bias modelling inside the model
+
+**The idea in one sentence.** Instead of reweighting, model the bias explicitly and remove it at serving: train a small part of the network to explain the position effect, so the main part is free to learn pure relevance.
+
+**Building intuition.** Think of a sales report where each salesperson's numbers depend on both skill and territory. If you fit "sales = skill effect + territory effect" together, you can then read off skill alone. Here the "territory" is the slot an item was shown in, and "skill" is relevance.
+
+A small worked example of PAL's product form. Suppose an item has $P(c = 1 \mid x, \text{seen}) = 0.2$. If $P(\text{seen} \mid k = 1) = 0.9$ and $P(\text{seen} \mid k = 5) = 0.3$, the model predicts click rates $0.9 \times 0.2 = 0.18$ at position 1 and $0.3 \times 0.2 = 0.06$ at position 5. Training on the observed clicks fits both factors. At serving, we rank by the $0.2$ alone, because every candidate will compete for every slot.
+
+A small worked example of the additive shallow tower. Suppose the main tower outputs a logit of $0.5$, and the shallow tower outputs $+1.0$ for position 1 and $-1.5$ for position 8. The training-time click predictions are $\operatorname{sigmoid}(1.5) \approx 0.82$ at position 1 and $\operatorname{sigmoid}(-1.0) \approx 0.27$ at position 8. At serving we drop the shallow tower and use $\operatorname{sigmoid}(0.5) \approx 0.62$, a position-free score.
 
 **PAL** (Guo et al., 2019, *PAL: A Position-bias Aware Learning Framework for CTR Prediction in Live Recommender Systems*): factorise
 
@@ -234,7 +574,7 @@ $$
 P(c = 1 \mid x, k) = P(\text{seen} \mid k) \cdot P(c = 1 \mid x, \text{seen}),
 $$
 
-with two towers trained jointly on the product; serve only the relevance tower $P(c=1 \mid x, \text{seen})$.
+with two towers trained jointly on the product; serve only the relevance tower $P(c=1 \mid x, \text{seen})$. Here $x$ is the item, user and context features, and $k$ the position. This is the examination hypothesis of Section 10 built directly into a network.
 
 **Shallow tower** (Zhao et al., 2019, *Recommending What Video to Watch Next: A Multitask Ranking System*): an additive logit model,
 
@@ -242,25 +582,84 @@ $$
 \text{logit}\,P(c=1) = f_{\text{main}}(x) + g_{\text{shallow}}(k, \text{device}, \dots),
 $$
 
-where the shallow tower sees only bias features (position, device, UI context). At serving, drop $g$ (or set position to a fixed value). Apply dropout to the position feature during training (around 10%) so the main tower does not rely on position-correlated signals as proxies and the model learns to function without it.
+where the shallow tower sees only bias features (position, device, UI context). Here $f_{\text{main}}$ is the full ranking network and $g_{\text{shallow}}$ is a small network. Adding logits is the same as multiplying odds, so this is a close cousin of PAL's product. At serving, drop $g$ (or set position to a fixed value). Apply dropout to the position feature during training (around 10%) so the main tower does not rely on position-correlated signals as proxies and the model learns to function without it.
 
-Pitfalls: the main tower can still absorb position information through correlated features (e.g., "was shown in top slot yesterday" counters, previous-ranker scores). The factorisation is only identified if there is positional variation for similar items. Validate with randomised traffic: on shuffled results, the relevance tower should predict clicks without positional confounding.
+The diagram shows the training-time and serving-time paths.
 
-### Feature engineering for rankers
+```mermaid
+flowchart LR
+    subgraph Training
+        A[Item and user features] --> B[Main tower]
+        C[Position, device, UI context] --> D[Shallow tower]
+        B --> E[Sum of logits]
+        D --> E
+        E --> F[Loss on observed clicks]
+    end
+    subgraph Serving
+        G[Item and user features] --> H[Main tower only]
+        H --> I[Rank by relevance score]
+    end
+```
 
-- **Query-document match**: BM25 per field, proximity, exact match of entities, embedding similarities from the bi-encoder, cross-encoder score (from [Cross-encoders](./08_cross_encoders_late_interaction_and_distillation.md)), category match from query classification.
+**Comparing the approaches.**
+
+| Approach | How bias is removed | Needs known propensities | Main risk |
+| --- | --- | --- | --- |
+| IPS | Reweight clicked items by $1/\theta_k$ | Yes | High variance at deep positions |
+| PAL | Multiply a position tower by a relevance tower | No, learned jointly | Factorisation not identified without variation |
+| Shallow tower | Add a bias logit, drop it at serving | No, learned jointly | Main tower absorbs position through proxies |
+
+**Pitfalls.** The main tower can still absorb position information through correlated features (e.g., "was shown in top slot yesterday" counters, previous-ranker scores). The factorisation is only identified if there is positional variation for similar items, the same lesson as Section 11. Validate with randomised traffic: on shuffled results, the relevance tower should predict clicks without positional confounding.
+
+### 14. Feature engineering for rankers
+
+**The idea in one sentence.** A ranker is only as good as the signals it sees, and the best rankers combine query-document match, document quality, query, user and context features, plus features that compare each candidate with the rest of the list, while carefully avoiding leakage and skew.
+
+**Building intuition.** Picture a librarian choosing books for a patron. She considers how well each book matches the request (match), whether the book is any good and in stock (document), what kind of request it is (query), who is asking (user and context), and how this book compares with the other candidates on the table (listwise). A ranker needs the same five kinds of evidence.
+
+Two small worked examples.
+
+- **Smoothing a historical CTR.** An item shown 10 times with 3 clicks has a raw click-through rate (CTR) of 0.30, which is mostly noise. With a Bayesian prior of 2 percent CTR worth 100 pseudo-impressions, the smoothed CTR is $(3 + 0.02 \times 100)/(10 + 100) = 5/110 \approx 0.045$. As real impressions accumulate, the data overwhelms the prior.
+- **A listwise feature.** Three candidates have BM25 scores 12, 10 and 8. Their mean is 10 and their standard deviation is about 1.63, so their z-scores within the list are about $+1.22$, $0$ and $-1.22$. A BM25 of 10 means "best in the list" for a hard query and "worst in the list" for an easy one; the z-score tells the model which.
+
+**The feature groups.**
+
+- **Query-document match**: BM25 per field, proximity, exact match of entities, embedding similarities from the bi-encoder, cross-encoder score (from [Cross-encoders](./08_cross_encoders_late_interaction_and_distillation.md)), category match from query classification. BM25 is the classic term-matching relevance score.
 - **Document**: quality, popularity (with time decay), freshness, price, availability, seller rating, historical CTR (smoothed with Bayesian priors).
 - **Query**: length, frequency bucket, intent class, ambiguity.
 - **User and context**: personalisation embeddings, device, location, time, session history.
 - **Listwise or contextual**: a feature's value relative to the other candidates (rank of price within the list, z-score of BM25 in the list, max similarity among candidates). Cheap and powerful, especially for GBDTs, which otherwise see each item alone.
 
-Traps:
+The diagram shows how the groups feed a ranker.
 
-- **Leakage**: post-impression features (clicks on this impression), position as a feature without a serving strategy, counters computed over a window that overlaps the label.
+```mermaid
+flowchart LR
+    A[Query features] --> F[Ranker]
+    B[Document features] --> F
+    C[Query-document match] --> F
+    D[User and context] --> F
+    C --> E[Listwise features computed over the candidate set]
+    B --> E
+    E --> F
+```
+
+**Traps.**
+
+- **Leakage**: post-impression features (clicks on this impression), position as a feature without a serving strategy, counters computed over a window that overlaps the label. Leakage means a feature secretly contains the answer, so offline metrics look great and online results do not.
 - **Feedback features**: historical CTR features encode the previous ranker's decisions; they help, but entrench incumbents and confound evaluation.
 - **Training/serving skew**: features computed differently online and offline; the single most common cause of offline-online gaps. Log features at serving time and train on logged features.
 
-### Label sources
+**A common confusion.** "Position as a feature" is not automatically leakage. It is leakage only if you have no plan for what value to use at serving, when the position is not yet known. Sections 13 and 10 describe the principled ways to use it.
+
+### 15. Label sources
+
+**The idea in one sentence.** Every label source trades cost against bias, so production teams train on cheap, abundant behavioural labels and judge the result on a smaller set of careful human (and calibrated LLM) labels.
+
+**Building intuition.** Asking experts is like hiring a food critic: thoughtful and consistent, but expensive and they only visit a few restaurants. Watching customers is like counting footfall: you see everyone, but footfall also depends on location, signage and price. You train on footfall and check against the critic.
+
+A small worked example of graded labels from behaviour, using the weights below. An impression that led to a click and an add-to-cart but no purchase gets gain $1 + 2 = 3$. One that led all the way to a purchase gets $1 + 2 + 4 = 7$. An impression with no click gets 0. If the click happened at a position with examination probability $0.5$, IPS (Section 10) would double the click component, from 1 to 2.
+
+**Comparing the sources.**
 
 | Source | Strengths | Weaknesses |
 |---|---|---|
@@ -270,52 +669,208 @@ Traps:
 | Purchases, conversions | Close to business value | Sparse, delayed, confounded by price and availability |
 | LLM judgements | Cheap at scale, graded, consistent | Systematic biases, must be calibrated against humans, can be gamed |
 
-Production pattern: build graded labels as a weighted combination, e.g., gain $= 1$ for click, $+2$ for add-to-cart, $+4$ for purchase, with IPS correction for the click components; train on behaviour; evaluate on a human-judged golden set and online. Use LLM judges to scale evaluation and to label the tail, calibrated against a human set every quarter.
+Here dwell is time spent on the result after clicking; a "long click" is one whose dwell passes a threshold. Presentation bias means clicks also depend on how the result looks (image, snippet, badge), not only on its position.
 
-### Calibration vs ranking
+**Production pattern.** Build graded labels as a weighted combination, e.g., gain $= 1$ for click, $+2$ for add-to-cart, $+4$ for purchase, with IPS correction for the click components; train on behaviour; evaluate on a human-judged golden set and online. Use LLM judges to scale evaluation and to label the tail, calibrated against a human set every quarter.
 
-Ranking losses (pairwise, listwise) are invariant to adding a per-query constant, and NDCG is invariant to any monotone transformation per query. So a model can be an excellent ranker and a terrible probability estimator. That matters when:
+The diagram shows how the label sources flow into training and evaluation.
 
-- Scores are combined with other quantities: bids in ads ($\text{eCPM} = \text{bid} \times \text{pCTR}$), multi-objective value models, thresholds.
+```mermaid
+flowchart LR
+    A[Clicks, carts, purchases] --> B[IPS-corrected graded gains]
+    B --> C[Train ranker]
+    D[Human judgements] --> E[Golden evaluation set]
+    F[LLM judges] -->|calibrated against humans each quarter| E
+    F --> G[Labels for the long tail]
+    G --> C
+    C --> H[Offline eval on golden set]
+    H --> I[Online A/B test]
+```
+
+**Why it matters in practice.** The weights in the gain formula are a product decision as much as a modelling one: they say how much a purchase is worth relative to a click. Changing them changes what the ranker optimises, so they deserve the same review as the value-model weights in Section 17.
+
+### 16. Calibration versus ranking
+
+**The idea in one sentence.** A model can put items in a perfect order while its scores mean nothing as probabilities, and that is fine until you multiply the scores by something else, such as a bid.
+
+**Building intuition.** Ranking losses (pairwise, listwise) are invariant to adding a per-query constant, and NDCG is invariant to any monotone transformation per query. So a model can be an excellent ranker and a terrible probability estimator. A thermometer that always reads 5 degrees too high still tells you which day was hotter; it is useless if you need to know whether water will freeze.
+
+A small worked example from ads. Ad A has a bid of USD 2 and a true click probability of 0.05; ad B has a bid of USD 1 and a true click probability of 0.08. Expected value per impression is $2 \times 0.05 = 0.10$ for A and $1 \times 0.08 = 0.08$ for B, so A should win. Now suppose a ranking-trained model outputs the squares of the true probabilities, $0.0025$ and $0.0064$. The order between A and B is unchanged, so NDCG is perfect. But the auction now computes $2 \times 0.0025 = 0.005$ for A and $1 \times 0.0064 = 0.0064$ for B, and B wins. The miscalibration silently cost revenue.
+
+**When calibration matters.**
+
+- Scores are combined with other quantities: bids in ads ($\text{eCPM} = \text{bid} \times \text{pCTR}$), multi-objective value models, thresholds. Here eCPM is expected cost per thousand impressions, the quantity ad auctions rank by, and pCTR is predicted click-through rate.
 - Scores are compared across queries or surfaces.
 
-Fixes: train pointwise (BCE) when calibration matters; add a pointwise term to the ranking loss ($\mathcal{L} = \mathcal{L}_{\text{rank}} + \alpha\,\mathcal{L}_{\text{BCE}}$); post-hoc calibration (Platt, isotonic) per segment. There is work on making listwise losses calibration-compatible (e.g., Yan et al., 2022, *Scale Calibration of Deep Ranking Models*). In ads and CTR prediction, pointwise log loss is the default precisely because calibration is mandatory (see [CTR prediction](./11_ctr_prediction.md)).
+**Fixes.** Train pointwise (BCE) when calibration matters; add a pointwise term to the ranking loss,
 
-### Multi-objective ranking and value models
+$$
+\mathcal{L} = \mathcal{L}_{\text{rank}} + \alpha\,\mathcal{L}_{\text{BCE}},
+$$
 
-Real rankers serve several objectives: relevance, clicks, conversions, revenue, long-term retention, creator and seller health, policy. A common structure is a **value model** over calibrated predictions:
+where $\mathcal{L}_{\text{rank}}$ is any pairwise or listwise loss, $\mathcal{L}_{\text{BCE}}$ is binary cross-entropy on the click labels, and $\alpha \ge 0$ sets how much calibration you buy at the expense of pure ranking quality. Or use post-hoc calibration (Platt, isotonic) per segment: Platt scaling fits a logistic curve from scores to observed rates, and isotonic regression fits any non-decreasing step function. There is work on making listwise losses calibration-compatible (e.g., Yan et al., 2022, *Scale Calibration of Deep Ranking Models*). In ads and CTR prediction, pointwise log loss is the default precisely because calibration is mandatory (see [CTR prediction](./11_ctr_prediction.md)).
+
+The diagram shows the decision.
+
+```mermaid
+flowchart TD
+    A[Will scores be multiplied, thresholded or compared across queries] -->|no| B[Pure ranking loss is fine]
+    A -->|yes| C[Need calibrated probabilities]
+    C --> D[Pointwise BCE]
+    C --> E[Ranking loss plus alpha times BCE]
+    C --> F[Post-hoc Platt or isotonic per segment]
+```
+
+**A common confusion.** Calibration and ranking quality are measured by different metrics. AUC and NDCG ignore calibration entirely; log loss and expected calibration error measure it. Report both kinds whenever scores feed downstream arithmetic.
+
+### 17. Multi-objective ranking and value models
+
+**The idea in one sentence.** Real rankers balance several goals at once, and the usual way is a value model: a weighted formula over calibrated predictions whose weights encode explicit business trade-offs.
+
+**Building intuition.** Real rankers serve several objectives: relevance, clicks, conversions, revenue, long-term retention, creator and seller health, policy. A shop window designer wants items people stop for, items people buy, and no items that make people walk away. Each goal gets a prediction model; the value model is the recipe that blends them.
+
+A small worked example with weights $w_1 = 1$, $w_2 = 1$, $w_3 = 0.5$, $w_4 = 2$ and a margin of 5 for both items.
+
+| Term | Item X | Item Y |
+| --- | --- | --- |
+| $p_{\text{click}}$ | 0.10 | 0.20 |
+| $p_{\text{click}} \cdot p_{\text{purchase} \mid \text{click}} \cdot \text{margin}$ | $0.10 \times 0.2 \times 5 = 0.10$ | $0.20 \times 0.05 \times 5 = 0.05$ |
+| $0.5 \cdot p_{\text{long-dwell}}$ | $0.5 \times 0.05 = 0.025$ | $0.5 \times 0.02 = 0.01$ |
+| $-2 \cdot p_{\text{hide}}$ | $-2 \times 0.01 = -0.02$ | $-2 \times 0.05 = -0.10$ |
+| Value $V$ | 0.205 | 0.16 |
+
+Item Y gets twice the clicks, but X wins because it converts better and annoys fewer users.
+
+**The formula.** A common structure is a **value model** over calibrated predictions:
 
 $$
 V(x) = w_1\,p_{\text{click}}(x) + w_2\,p_{\text{click}}(x)\,p_{\text{purchase} \mid \text{click}}(x)\,\text{margin}(x) + w_3\,p_{\text{long-dwell}}(x) - w_4\,p_{\text{hide}}(x) + \dots
 $$
 
-Design rules:
+Here $x$ is the candidate item in context; each $p$ is a model's predicted probability of that event (a click, a purchase given a click, a long dwell, the user hiding the item); $\text{margin}(x)$ is the profit per sale; and the $w$ terms are non-negative weights set by the business.
 
-- Each $p$ must be calibrated, or the weights mean nothing and drift with every model release.
+The diagram shows the architecture.
+
+```mermaid
+flowchart LR
+    A[Candidate item] --> B[Click model]
+    A --> C[Purchase given click model]
+    A --> D[Long-dwell model]
+    A --> E[Hide model]
+    B --> F[Calibration]
+    C --> F
+    D --> F
+    E --> F
+    F --> G[Value model with business weights]
+    G --> H[Final ordering]
+```
+
+**Design rules.**
+
+- Each $p$ must be calibrated, or the weights mean nothing and drift with every model release (Section 16).
 - Weights encode business trade-offs; tune them online (grid, Bayesian optimisation over A/B arms, or constrained optimisation: maximise engagement subject to revenue not dropping), and publish them as a policy decision with an owner.
 - Prefer multiplicative forms where objectives are conditional (purchase requires click).
 - Watch for objective gaming: a term that is easy to move (clicks) will dominate unless constrained.
 - Alternatives: Pareto-efficient multi-task training, lexicographic ordering (filter by relevance threshold, then sort by value), constrained re-ranking (quotas).
 
-### Listwise context and set re-ranking
+**Trade-offs.**
 
-Scoring items independently ignores interactions: a result's value depends on what else is on the page (duplicates, complements, comparison shopping). Re-rankers take the top $m$ (e.g., 50) and model the set.
+| Approach | How it combines goals | Good for | Weakness |
+| --- | --- | --- | --- |
+| Value model | Weighted sum of calibrated predictions | Transparent, tunable trade-offs | Needs calibration; weights need ownership |
+| Pareto multi-task training | Learns a solution no goal can improve without hurting another | Shared representations | Still must pick one point on the frontier |
+| Lexicographic | Relevance threshold first, then value | Protecting relevance as a hard floor | Threshold is a blunt instrument |
+| Constrained re-ranking | Quotas on the final list | Guarantees such as seller exposure | Can lower the main metric |
+
+### 18. Listwise context and set re-ranking
+
+**The idea in one sentence.** Scoring items independently ignores interactions: a result's value depends on what else is on the page (duplicates, complements, comparison shopping), so a re-ranker takes the top $m$ (e.g., 50) and models the set.
+
+**Building intuition.** Think of building a dinner menu. A great soup is worth less if the menu already has two other soups. An independent scorer rates each soup highly; a set-aware chef notices the repetition.
+
+A small worked example. Two near-identical phone cases each have a predicted click rate of 0.10. If clicks were independent, showing both would give a chance of at least one click of $1 - 0.9 \times 0.9 = 0.19$. But a user who does not want the first case almost certainly does not want its twin, so the real figure is close to 0.10. Replacing the twin with a different item that has a click rate of only 0.06 but appeals to different users gives about $1 - 0.9 \times 0.94 \approx 0.154$. The independent scorer would pick the twin (0.10 beats 0.06); a set-aware re-ranker picks the different item.
+
+**The main architectures.**
 
 - **DLCM** (Ai et al., 2018, *Learning a Deep Listwise Context Model for Ranking Refinement*): an RNN over the top results produces context-aware scores.
 - **PRM** (Pei et al., 2019, *Personalized Re-ranking for Recommendation*): transformer self-attention over the candidate list, with the initial ranking's position embedded and a personalised user vector; output a re-scored list.
-- **SetRank** (Pang et al., 2020): permutation-equivariant self-attention without positional input, so the output does not depend on input order.
-- **Generator-evaluator**: generate several candidate slates (greedy, sampled, beam), score each slate with a listwise evaluator model, pick the best. Seq2Slate (Bello et al., 2018) generates the slate autoregressively with a pointer network.
+- **SetRank** (Pang et al., 2020): permutation-equivariant self-attention without positional input, so the output does not depend on input order. Permutation-equivariant means that shuffling the input items shuffles the output scores in the same way and changes nothing else.
+- **Generator-evaluator**: generate several candidate slates (greedy, sampled, beam), score each slate with a listwise evaluator model, pick the best. Seq2Slate (Bello et al., 2018) generates the slate autoregressively with a pointer network. A slate is the whole set of items shown together on a page; a pointer network outputs, at each step, a choice among its input items.
 
-Design choice: include the initial rank as input (exploits the upstream ranker's signal but inherits its biases) or keep the model permutation-equivariant (cleaner but discards information). Training labels for whole slates come from logged slates, so counterfactual issues are even worse than for single items; position bias correction still applies.
+The diagram shows where re-ranking sits and the generator-evaluator pattern.
 
-### Diversity
+```mermaid
+flowchart LR
+    A[Retrieval: thousands] --> B[Ranker scores each item alone]
+    B --> C[Top 50 candidates]
+    C --> D[Generator: greedy, sampled, beam slates]
+    D --> E[Listwise evaluator scores each slate]
+    E --> F[Best slate shown to user]
+```
 
-- **MMR** (Carbonell and Goldstein, 1998): greedy selection, $\arg\max_{d} \lambda\,\text{rel}(d) - (1-\lambda)\max_{d' \in S}\text{sim}(d, d')$.
-- **DPP**: choose a subset maximising $\det(L_S)$ with kernel $L_{ij} = q_i\,\text{sim}_{ij}\,q_j$, which trades quality $q$ against similarity. Greedy MAP inference can be made fast with incremental Cholesky updates (Chen et al., 2018, *Fast Greedy MAP Inference for Determinantal Point Process to Improve Recommendation Diversity*); deployed at scale in video recommendation (Wilhelm et al., 2018, *Practical Diversified Recommendations on YouTube with Determinantal Point Processes*).
-- **Intent-aware** methods for ambiguous queries: xQuAD (Santos et al., 2010) covers query aspects proportional to their probability; evaluated with $\alpha$-NDCG or intent-aware metrics.
+**Comparing the designs.**
+
+| Model | Context mechanism | Uses initial rank | Order-independent |
+| --- | --- | --- | --- |
+| DLCM | RNN over top results | Yes, via input order | No |
+| PRM | Transformer self-attention plus user vector | Yes, position embedding | No |
+| SetRank | Self-attention without positions | No | Yes |
+| Generator-evaluator, Seq2Slate | Scores or builds whole slates | Optional | Depends on evaluator |
+
+**Design choice.** Include the initial rank as input (exploits the upstream ranker's signal but inherits its biases) or keep the model permutation-equivariant (cleaner but discards information).
+
+**A common confusion.** Training labels for whole slates come from logged slates, so counterfactual issues are even worse than for single items; position bias correction still applies. The number of possible slates is astronomically larger than the number of items, so most slates were never shown and their outcomes must be inferred.
+
+### 19. Diversity
+
+**The idea in one sentence.** A list made only of the individually best items is often repetitive, so diversity methods trade a little per-item relevance for coverage of different intents, sellers or styles.
+
+**Building intuition.** Someone searching "jaguar" might mean the car or the animal. Ten car results are each relevant to some users, but a page with seven cars and three animals serves almost everyone. The same holds for a feed: ten videos from one creator may each score well, yet the page feels stale.
+
+Two small worked examples.
+
+- **MMR.** With $\lambda = 0.7$ and item A already chosen, candidate B has relevance 0.9 but similarity 0.95 to A; candidate C has relevance 0.7 and similarity 0.1. B scores $0.7 \times 0.9 - 0.3 \times 0.95 = 0.63 - 0.285 = 0.345$. C scores $0.7 \times 0.7 - 0.3 \times 0.1 = 0.49 - 0.03 = 0.46$. C is picked next.
+- **DPP.** For two items with qualities $q_1, q_2$ and similarity $s$, the kernel determinant is $q_1^2 q_2^2 (1 - s^2)$. With both qualities 1, a near-duplicate pair ($s = 0.9$) scores $1 - 0.81 = 0.19$, while a distinct pair ($s = 0.1$) scores $1 - 0.01 = 0.99$. The determinant rewards sets that are both high quality and spread out.
+
+**The methods.**
+
+- **MMR** (Carbonell and Goldstein, 1998): greedy selection, $\arg\max_{d} \lambda\,\text{rel}(d) - (1-\lambda)\max_{d' \in S}\text{sim}(d, d')$. Here MMR is Maximal Marginal Relevance, $S$ is the set already selected, $\text{rel}(d)$ is the relevance of candidate $d$, $\text{sim}$ is a similarity, and $\lambda \in [0, 1]$ balances relevance against novelty.
+- **DPP**: choose a subset maximising $\det(L_S)$ with kernel $L_{ij} = q_i\,\text{sim}_{ij}\,q_j$, which trades quality $q$ against similarity. A DPP (determinantal point process) is a probability model over subsets; $L_S$ is the kernel restricted to the rows and columns of subset $S$, and its determinant is large when items are high quality and dissimilar. Greedy MAP inference can be made fast with incremental Cholesky updates (Chen et al., 2018, *Fast Greedy MAP Inference for Determinantal Point Process to Improve Recommendation Diversity*); deployed at scale in video recommendation (Wilhelm et al., 2018, *Practical Diversified Recommendations on YouTube with Determinantal Point Processes*).
+- **Intent-aware** methods for ambiguous queries: xQuAD (Santos et al., 2010) covers query aspects proportional to their probability; evaluated with $\alpha$-NDCG or intent-aware metrics (Section 3).
 - **Rules**: sliding-window constraints (no more than 2 items from the same seller in any 5 consecutive slots). Crude but effective, transparent and easy to govern.
 
-Diversity is rarely visible in short-term metrics; its value shows up in long-term engagement and ecosystem health. That is why it is usually enforced as a constraint and justified with long-term holdouts.
+**Comparing the methods.**
+
+| Method | What it optimises | Strength | Weakness |
+| --- | --- | --- | --- |
+| MMR | Greedy relevance minus max similarity | Simple, one knob | Greedy; only looks at the closest selected item |
+| DPP | Determinant of quality-similarity kernel | Principled set-level diversity | Needs a good similarity kernel; heavier compute |
+| xQuAD | Coverage of query intents by probability | Ideal for ambiguous queries | Needs intent probabilities |
+| Rules | Hard window constraints | Transparent, easy to govern | Crude; ignores degrees of similarity |
+
+The diagram shows a typical final stage of a ranking stack.
+
+```mermaid
+flowchart LR
+    A[Ranked candidates] --> B[Value model ordering]
+    B --> C[Set re-ranker]
+    C --> D[Diversity: MMR or DPP]
+    D --> E[Business rules and quotas]
+    E --> F[Final page]
+```
+
+**Why it matters in practice.** Diversity is rarely visible in short-term metrics; its value shows up in long-term engagement and ecosystem health. That is why it is usually enforced as a constraint and justified with long-term holdouts.
+
+### Key takeaways
+
+- NDCG is dominated by the top positions and the highest grades; every good ranking loss (LambdaRank, LambdaMART, softmax cross-entropy, LambdaLoss) concentrates its effort there.
+- RankNet turns pairs into probabilities; LambdaRank multiplies each pair's force by $|\Delta\text{NDCG}|$; LambdaMART fits boosted trees to those forces and is still the baseline to beat on tabular features.
+- Softmax cross-entropy is a simple, strong default for neural rankers because it bounds MRR and NDCG for binary relevance; ListMLE and ApproxNDCG are alternatives with known weaknesses.
+- Choose GBDT for dense engineered features and neural rankers for text, IDs and scale; hybrids that feed one into the other are common.
+- Clicks confound relevance with position. IPS, affine corrections for trust bias, PAL and shallow towers all fix this, but only if logs contain positional variation: exploration is what makes bias identifiable.
+- Training/serving skew and leakage cause most offline-online gaps; log features at serving time and train on them.
+- Ranking losses do not give calibrated scores. When scores are multiplied by bids or combined in a value model, use pointwise loss, a mixed loss or post-hoc calibration.
+- Final pages are sets, not independent items: set re-rankers, diversity methods and explicit, owned value-model weights shape what users actually see.
 
 ## Question bank
 

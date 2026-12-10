@@ -31,13 +31,25 @@ The thing nobody tells you is that most "model quality" incidents in retrieval s
 
 ## Primer: what you must own
 
-### The block, in one picture
+This primer walks through the inside of a modern large language model, from a single decoder block up to scaling laws and the choice of architecture for retrieval. It starts with the block itself (attention, positions, normalisation, the feed-forward layer), then moves to the numbers you must be able to compute on a whiteboard (KV cache size, parameters, FLOPs), then to efficiency and long context (FlashAttention, sparse and sliding attention, mixture of experts, state space models), and ends with scaling, in-context learning, tokenisation and encoder-versus-decoder choices for search. Every section opens with the idea in one sentence and a small worked example before any formula appears. If a formula looks dense, read the plain-language text around it first; every symbol is defined where it is introduced.
 
-A modern decoder block (Llama-family, Mistral, Qwen, DeepSeek dense layers) is:
+### 1. The block, in one picture
+
+**The idea in one sentence.** A modern decoder block reads from a shared "residual stream" vector, lets attention mix information across positions and a feed-forward network transform information within each position, and adds both results back into that stream.
+
+**Building intuition.** Think of the residual stream as a shared whiteboard, one per token position. Every layer walks up to the whiteboard, reads a normalised copy of what is there, does some work, and writes its result back by *adding* to the board. Nothing ever erases the board; layers only add notes. Attention is the layer that can look at other tokens' whiteboards and copy useful notes across. The feed-forward network (FFN) only looks at its own token's board and rewrites what is written there.
+
+A tiny worked example. Suppose for one token the stream holds $x = (1.0, 2.0)$. Attention reads a normalised copy and produces the update $(0.5, -0.5)$, so the stream becomes $h = (1.5, 1.5)$. The FFN then reads a normalised copy of $h$ and produces $(0.2, 0.1)$, giving $y = (1.7, 1.6)$. The original $x$ is still "inside" $y$; each sublayer only nudged it. This additive structure is what lets gradients flow straight from the loss back to the first layer.
+
+**The formula.** A modern decoder block (Llama-family, Mistral, Qwen, DeepSeek dense layers) is:
 
 $$
 h = x + \mathrm{Attn}(\mathrm{RMSNorm}(x)), \qquad y = h + \mathrm{FFN}_{\mathrm{SwiGLU}}(\mathrm{RMSNorm}(h))
 $$
+
+Here $x$ is the residual stream entering the block, $h$ is the stream after the attention sublayer, $y$ is the stream leaving the block, $\mathrm{RMSNorm}$ is the normalisation in Section 8, $\mathrm{Attn}$ is causal attention (Sections 2 and 3) and $\mathrm{FFN}_{\mathrm{SwiGLU}}$ is the gated feed-forward network in Section 9.
+
+The diagram below shows the same block as a data flow. Note the two "add to residual" nodes: both have a direct line from the stream that skips the sublayer.
 
 ```mermaid
 flowchart TD
@@ -55,133 +67,497 @@ flowchart TD
     P2 --> Y[next block]
 ```
 
-The residual stream is the central object. Every sublayer reads from it through a normalisation and writes back by addition. That framing makes most design choices obvious: normalisation placement controls gradient flow along the residual path; attention moves information *between positions*; the FFN transforms information *within a position* and is where most parameters and most factual recall live.
+**Why this framing matters.** The residual stream is the central object. Every sublayer reads from it through a normalisation and writes back by addition. That framing makes most design choices obvious:
 
-### Scaled dot-product attention and why $\sqrt{d_k}$
+- **Normalisation placement** controls gradient flow along the residual path (Section 8).
+- **Attention** moves information *between positions*: it is the only place where token 5 can learn anything about token 2.
+- **The FFN** transforms information *within a position* and is where most parameters and most factual recall live (Section 10 shows the FFN holds over 80% of non-embedding parameters).
+
+**A common confusion.** People sometimes describe a transformer as "a stack of attention layers". In parameter terms it is mostly a stack of FFNs, with attention acting as the routing layer that moves information between positions so the FFNs have something to work on.
+
+### 2. Scaled dot-product attention and why $\sqrt{d_k}$
+
+**The idea in one sentence.** Attention scores each earlier token by the dot product of a query and a key, turns the scores into weights with softmax, and averages the value vectors; dividing scores by $\sqrt{d_k}$ keeps the softmax from saturating at initialisation.
+
+**Building intuition.** Think of attention as a soft lookup table. Each position asks a question (the query $q$), every position advertises what it contains (the key $k$), and every position offers content to copy (the value $v$). A good match between question and advertisement gives a high score, and the output is a weighted blend of the values.
+
+Now look at the size of those scores. If each of the $d_k$ components of $q$ and $k$ is roughly a random number with mean 0 and variance 1, the dot product is a sum of $d_k$ such products. Sums of independent terms add their variances, so the score has variance $d_k$ and standard deviation $\sqrt{d_k}$. For $d_k = 128$, that is about 11.3.
+
+A worked example. Suppose one query sees three keys whose raw scores are $(22, 11, 0)$, which is a typical spread of about one standard deviation apart when $d_k = 128$.
+
+- **Without scaling.** Softmax gives weights proportional to $e^{22}, e^{11}, e^{0}$. Relative to the largest, the others are $e^{-11} \approx 0.0000167$ and $e^{-22} \approx 0$. The output is essentially one-hot on the first key, and the other keys receive almost no gradient.
+- **With scaling.** Divide by $\sqrt{128} \approx 11.31$ to get $(1.94, 0.97, 0)$. Then $e^{1.94} = 6.96$, $e^{0.97} = 2.64$, $e^{0} = 1$, summing to $10.6$, so the weights are about $(0.66, 0.25, 0.09)$. Every key now gets a useful share of the gradient.
+
+**The formula.**
 
 $$
 \mathrm{Attention}(Q,K,V) = \mathrm{softmax}\!\left(\frac{QK^\top}{\sqrt{d_k}} + M\right)V
 $$
 
-where $M$ is the mask ($0$ or $-\infty$). If the components of $q$ and $k$ are independent with mean $0$ and variance $1$, then $q^\top k = \sum_{i=1}^{d_k} q_i k_i$ has mean $0$ and variance $d_k$. Without scaling, logits have standard deviation $\sqrt{d_k}$ (about 11 for $d_k=128$), the softmax saturates to near one-hot, and its Jacobian $\mathrm{diag}(p) - pp^\top$ approaches zero: gradients vanish for every key except the argmax. Dividing by $\sqrt{d_k}$ restores unit variance at initialisation. It is an initialisation-time argument; nothing stops trained logits from growing, which is why large models add QK-norm or logit soft-capping to prevent attention-entropy collapse.
+Here $Q$, $K$ and $V$ are matrices whose rows are the query, key and value vectors of every position, $d_k$ is the dimension of each query and key, $QK^\top$ is the matrix of all pairwise scores, and $M$ is the mask ($0$ or $-\infty$). In a causal decoder, $M$ is $-\infty$ wherever a query would look at a future key, so after softmax those weights become exactly 0.
 
-### Multi-head, MQA, GQA, MLA
+**The variance argument, step by step.** If the components of $q$ and $k$ are independent with mean $0$ and variance $1$, then:
 
-Multi-head attention (MHA) splits $d_{\text{model}} = n_h d_h$ into $n_h$ heads, each with its own $W_Q, W_K, W_V$ slices, so different heads can attend to different relations at the same FLOP cost as one wide head.
+1. Each product $q_i k_i$ has mean $0$ and variance $1$.
+2. The score $q^\top k = \sum_{i=1}^{d_k} q_i k_i$ is a sum of $d_k$ independent such terms, so it has mean $0$ and variance $d_k$.
+3. Without scaling, logits have standard deviation $\sqrt{d_k}$ (about 11 for $d_k=128$), and the softmax saturates to near one-hot.
 
-During autoregressive decoding the dominant cost is not FLOPs but reading the KV cache from HBM. Variants shrink that cache:
+Saturation kills learning because of the softmax Jacobian, the matrix of derivatives of the output probabilities $p$ with respect to the logits:
 
-- **MQA** (Shazeer, 2019): all query heads share one K and one V head. Cache shrinks by $n_h$; quality degrades measurably and training can be less stable.
-- **GQA** (Ainslie et al., 2023): $n_{kv}$ groups, each shared by $n_h / n_{kv}$ query heads. Llama-2-70B and Llama-3 use $n_{kv}=8$ with $n_h=64$: 8x cache reduction with near-MHA quality. GQA can be "uptrained" from an MHA checkpoint by mean-pooling K/V heads and continuing training on a small fraction of the original compute.
-- **MLA** (DeepSeek-V2, 2024): compress K and V jointly into a low-rank latent $c^{KV}_t = W^{DKV} x_t$ of width $d_c$ (512 in DeepSeek-V2) and cache only the latent plus a small decoupled RoPE key (64 dims). Up-projections $W^{UK}$ and $W^{UV}$ can be absorbed into $W_Q$ and $W_O$ at inference, so attention runs directly against the latent. Cache per token per layer is $d_c + d_h^R = 576$ elements versus $2 n_h d_h = 32{,}768$ for the equivalent MHA, roughly GQA with 2.25 groups, while the paper reports quality at or above MHA. The decoupled RoPE key exists because RoPE's position-dependent rotation sits between $W_Q$ and $W^{UK}$ and would block the absorption trick.
+$$
+\frac{\partial p}{\partial s} = \mathrm{diag}(p) - pp^\top
+$$
 
-### KV cache: the formula you must be able to write
+Here $p$ is the vector of softmax outputs and $s$ the vector of logits. When $p$ is nearly one-hot, say $p = (1, 0, 0)$, every entry of $\mathrm{diag}(p) - pp^\top$ is close to zero, so gradients vanish for every key except the argmax, and even that one gets almost nothing. Dividing by $\sqrt{d_k}$ restores unit variance at initialisation.
 
-Per token, each layer stores one key and one value vector per KV head:
+**A common confusion.** The $\sqrt{d_k}$ fix is an initialisation-time argument. Nothing stops trained logits from growing as the weights in $W_Q$ and $W_K$ grow. That is why large models add **QK-norm** (normalising queries and keys before the dot product) or **logit soft-capping** (passing logits through a scaled $\tanh$ so they cannot exceed a bound) to prevent **attention-entropy collapse**, where attention becomes nearly one-hot during training and the run destabilises.
+
+### 3. Multi-head, MQA, GQA, MLA
+
+**The idea in one sentence.** Splitting attention into many heads lets the model track several relationships at once, and the variants MQA, GQA and MLA share or compress the keys and values across heads to shrink the memory that dominates decoding cost.
+
+**Building intuition.** Multi-head attention (MHA) splits $d_{\text{model}} = n_h d_h$ into $n_h$ heads, each with its own $W_Q, W_K, W_V$ slices, so different heads can attend to different relations (one might track syntax, another the previous mention of a name) at the same FLOP cost as one wide head. With $d_{\text{model}} = 8192$ and $n_h = 64$, each head works in $d_h = 128$ dimensions.
+
+During autoregressive decoding, the model generates one token at a time. For each new token it must re-read the stored keys and values of every previous token: the **KV cache**. The dominant cost is not FLOPs but reading the KV cache from HBM (high-bandwidth memory, the GPU's main memory). So the question becomes: how many key and value vectors must we store per token?
+
+A worked example with $n_h = 64$ query heads and $d_h = 128$, counting elements stored per token per layer (one key plus one value per KV head):
+
+| Variant | KV heads stored | Elements per token per layer | Reduction vs MHA |
+| --- | --- | --- | --- |
+| MHA | 64 | $2 \times 64 \times 128 = 16{,}384$ | 1x |
+| GQA, $n_{kv} = 8$ | 8 | $2 \times 8 \times 128 = 2{,}048$ | 8x |
+| MQA | 1 | $2 \times 1 \times 128 = 256$ | 64x |
+
+The diagram below shows how GQA groups query heads around shared KV heads. With 64 query heads and 8 KV groups, each KV head serves 8 query heads.
+
+```mermaid
+flowchart LR
+    subgraph Group1
+        Q1[query heads 1 to 8] --> KV1[shared K and V head 1]
+    end
+    subgraph Group2
+        Q2[query heads 9 to 16] --> KV2[shared K and V head 2]
+    end
+    subgraph GroupN
+        Q8[query heads 57 to 64] --> KV8[shared K and V head 8]
+    end
+    KV1 --> C[KV cache: 8 heads instead of 64]
+    KV2 --> C
+    KV8 --> C
+```
+
+**The variants in detail.** Variants shrink that cache:
+
+- **MQA** (multi-query attention, Shazeer, 2019): all query heads share one K and one V head. Cache shrinks by $n_h$; quality degrades measurably and training can be less stable.
+- **GQA** (grouped-query attention, Ainslie et al., 2023): $n_{kv}$ groups, each shared by $n_h / n_{kv}$ query heads. Llama-2-70B and Llama-3 use $n_{kv}=8$ with $n_h=64$: 8x cache reduction with near-MHA quality. GQA can be "uptrained" from an MHA checkpoint by mean-pooling K/V heads (averaging the 8 original K heads of a group into one, and likewise for V) and continuing training on a small fraction of the original compute.
+- **MLA** (multi-head latent attention, DeepSeek-V2, 2024): compress K and V jointly into a low-rank latent vector and cache only that latent plus a small position key.
+
+**MLA, step by step.** For token $t$ with residual vector $x_t$, MLA computes
+
+$$
+c^{KV}_t = W^{DKV} x_t
+$$
+
+Here $c^{KV}_t$ is the compressed latent of width $d_c$ (512 in DeepSeek-V2), and $W^{DKV}$ is a down-projection matrix. Keys and values for every head are later recovered by up-projections $W^{UK}$ and $W^{UV}$ applied to the latent.
+
+1. **Cache the latent, not the heads.** Only $c^{KV}_t$ (512 elements) and a small decoupled RoPE key (64 dims, written $d_h^R$) are stored per token per layer.
+2. **Absorb the up-projections.** Because a query-key score is $q^\top W^{UK} c$, the product of $W_Q$ and $W^{UK}$ can be pre-multiplied into one matrix. Likewise $W^{UV}$ can be absorbed into the output projection $W_O$. So at inference attention runs directly against the latent, and full keys and values are never materialised.
+3. **Why the decoupled RoPE key exists.** RoPE (Section 6) applies a position-dependent rotation to the key. That rotation sits between $W_Q$ and $W^{UK}$, and because it differs for every position it would block the absorption trick. So position is carried by a separate small key of 64 dims that does get RoPE, while the latent stays position-free.
+
+The numbers: cache per token per layer is $d_c + d_h^R = 512 + 64 = 576$ elements versus $2 n_h d_h = 2 \times 128 \times 128 = 32{,}768$ for the equivalent MHA (DeepSeek-V2 uses 128 heads of width 128). That is about 57x smaller, roughly GQA with 2.25 groups (since $2 \times 2.25 \times 128 = 576$), while the paper reports quality at or above MHA.
+
+**Trade-offs.**
+
+| Variant | Cache size | Quality | Notes |
+| --- | --- | --- | --- |
+| MHA | Largest | Baseline | Fine for encoders and training-only use |
+| MQA | Smallest | Measurably worse, less stable | Good when cache dominates everything |
+| GQA | Middle, tunable by $n_{kv}$ | Near MHA | Industry default for dense models |
+| MLA | About GQA-2.25 | At or above MHA, per paper | Extra projection complexity, decoupled RoPE |
+
+### 4. KV cache: the formula you must be able to write
+
+**The idea in one sentence.** Every generated or prompt token leaves behind one key and one value vector per KV head in every layer, and the total size of that cache decides how many sequences fit on a GPU, and therefore what each token costs to serve.
+
+**Building intuition.** Picture a library where each new token must glance at an index card for every earlier token. The cards cannot be thrown away while the sequence is alive, so the stack grows linearly with sequence length and with the number of sequences you serve at once. GPU memory left over after the weights is the shelf space for those stacks.
+
+A small worked example before the big one. A Llama-3-8B-shaped model has 32 layers, 8 KV heads and $d_h = 128$, stored in bf16 (2 bytes per element). Per token it stores $2 \times 32 \times 8 \times 128 \times 2 = 131{,}072$ bytes, or 128 KiB. A 4,000-token conversation therefore holds about 500 MiB of cache.
+
+**The formula.** Per token, each layer stores one key and one value vector per KV head:
 
 $$
 \text{bytes per token} = 2 \times n_{\text{layers}} \times n_{kv} \times d_h \times b
 $$
 
-where $b$ is bytes per element (2 for bf16, 1 for fp8). For a Llama-3-70B-shaped model ($n_{\text{layers}}=80$, $n_{kv}=8$, $d_h=128$, bf16):
+Here the leading 2 counts one key and one value, $n_{\text{layers}}$ is the number of layers, $n_{kv}$ is the number of KV heads (equal to $n_h$ for MHA, smaller for GQA, 1 for MQA), $d_h$ is the head dimension, and $b$ is bytes per element (2 for bf16, 1 for fp8).
+
+**The 70B worked example.** For a Llama-3-70B-shaped model ($n_{\text{layers}}=80$, $n_{kv}=8$, $d_h=128$, bf16):
 
 $$
 2 \times 80 \times 8 \times 128 \times 2 = 327{,}680 \text{ bytes} = 320 \text{ KiB per token}
 $$
 
-So an 8K-token sequence holds 2.5 GiB of cache, a 128K-token sequence 40 GiB, and a batch of 32 sequences at 8K holds 80 GiB, a full H100 by itself, before the 140 GB of bf16 weights. The same model with full MHA ($n_{kv}=64$) would need 2.5 MiB per token. This single formula decides max batch size, hence decode throughput, hence cost per token.
+Scaling that up:
 
-### Positional information
+- An 8K-token sequence holds 2.5 GiB of cache.
+- A 128K-token sequence holds 40 GiB.
+- A batch of 32 sequences at 8K holds 80 GiB, a full H100 by itself, before the 140 GB of bf16 weights.
 
-Attention is permutation-equivariant; position must be injected.
+The same model with full MHA ($n_{kv}=64$) would need 2.5 MiB per token, eight times more.
 
-- **Sinusoidal absolute** (Vaswani et al., 2017): $PE_{(p,2i)} = \sin(p/10000^{2i/d})$, $PE_{(p,2i+1)} = \cos(p/10000^{2i/d})$, added to embeddings. A fixed offset is a linear map of the encoding, but relative position is only *indirectly* available after the dot product mixes content and position terms.
-- **Learned absolute** (BERT, GPT-2): a table of $L_{\max}$ vectors. Simple, cannot extrapolate past $L_{\max}$ at all. This is why BERT-family embedders have a hard 512-token ceiling.
-- **RoPE** (Su et al., 2021): rotate each 2-D pair of $q$ and $k$ by an angle proportional to position. Derivation below.
-- **ALiBi** (Press et al., 2022): no embedding; add a static bias $-m_h \cdot (i - j)$ to the attention logit for query $i$, key $j$, with head-specific slopes $m_h$ in a geometric sequence ($2^{-8/n_h}, 2^{-16/n_h}, \dots$). Extrapolates gracefully in perplexity because it is a recency prior, but that same prior hurts long-range retrieval inside the context. Largely displaced by RoPE plus scaling tricks.
+The chain below shows why this one formula ends up setting the price of every token.
 
-#### RoPE derivation
+```mermaid
+flowchart LR
+    A[model shape: layers, KV heads, head dim, dtype] --> B[bytes per token]
+    B --> C[cache per sequence = bytes per token x length]
+    C --> D[max batch that fits in GPU memory]
+    D --> E[decode throughput]
+    E --> F[cost per token]
+```
 
-We want functions $f_q(x, m)$ and $f_k(x, n)$ such that the inner product depends only on content and the offset $m-n$:
+**Why it matters in practice.** This single formula decides max batch size, hence decode throughput, hence cost per token. Decoding is memory-bandwidth-bound: each step reads all weights and all cached keys and values once, so a larger batch amortises the weight reads over more tokens. If the cache is so large that only a few sequences fit, throughput collapses. Every lever in this chapter that shrinks the cache (GQA, MLA, fp8 cache, sliding windows) is ultimately a cost lever. [Chapter 20](./20_efficient_inference_and_serving.md) covers paging, quantisation and batching of the cache in serving systems.
+
+**A common confusion.** The cache grows with tokens, not with parameters. A model with fewer parameters but MHA can need more cache per token than a bigger GQA model: Llama-2-7B (32 layers, 32 MHA heads, $d_h=128$) needs $2 \times 32 \times 32 \times 128 \times 2 = 524{,}288$ bytes, or 512 KiB per token, which is more than the 320 KiB of the 70B GQA model.
+
+### 5. Positional information
+
+**The idea in one sentence.** Attention by itself cannot tell word order apart, so position must be injected, either by adding a position vector to each token, by rotating queries and keys, or by biasing attention scores by distance.
+
+**Building intuition.** Attention is **permutation-equivariant**: if you shuffle the input tokens, the outputs are shuffled the same way but otherwise unchanged. "Dog bites man" and "man bites dog" would produce the same set of vectors. Position must be injected.
+
+Four families of solution, each with a small example:
+
+- **Sinusoidal absolute** (Vaswani et al., 2017): add a fixed vector of sines and cosines to each embedding.
+
+$$
+PE_{(p,2i)} = \sin(p/10000^{2i/d}), \qquad PE_{(p,2i+1)} = \cos(p/10000^{2i/d})
+$$
+
+Here $p$ is the position, $i$ indexes pairs of dimensions, and $d$ is the model width. For position $p = 1$ and the first pair ($i = 0$), the encoding is $(\sin 1, \cos 1) = (0.841, 0.540)$; later pairs use slower frequencies. These vectors are added to embeddings. A fixed offset is a linear map of the encoding (shifting position by $k$ rotates each sine-cosine pair by a fixed angle), but relative position is only *indirectly* available after the dot product mixes content and position terms.
+
+- **Learned absolute** (BERT, GPT-2): a table of $L_{\max}$ vectors, one per position, learned like word embeddings. Simple, cannot extrapolate past $L_{\max}$ at all: there is simply no row for position 513 in a 512-row table. This is why BERT-family embedders have a hard 512-token ceiling.
+- **RoPE** (rotary position embedding, Su et al., 2021): rotate each 2-D pair of $q$ and $k$ by an angle proportional to position. The derivation is in Section 6.
+- **ALiBi** (attention with linear biases, Press et al., 2022): no embedding at all; add a static bias $-m_h \cdot (i - j)$ to the attention logit for query $i$, key $j$, with head-specific slopes $m_h$ in a geometric sequence ($2^{-8/n_h}, 2^{-16/n_h}, \dots$). With $n_h = 8$ heads the slopes are $1/2, 1/4, \dots, 1/256$. For the head with slope $0.5$, a key 10 tokens back gets a bias of $-5$, which multiplies its softmax weight by $e^{-5} \approx 0.007$ relative to an identical key at the current position.
+
+**Trade-offs.** ALiBi extrapolates gracefully in perplexity because it is a recency prior: far tokens are always penalised, so longer inputs look much like shorter ones. But that same prior hurts long-range retrieval inside the context, because a fact 50,000 tokens back is pushed down regardless of how relevant it is. ALiBi has been largely displaced by RoPE plus scaling tricks (Section 7).
+
+| Method | Where position enters | Extrapolation past training length | Main weakness |
+| --- | --- | --- | --- |
+| Sinusoidal absolute | Added to embeddings | Weak in practice | Relative position only indirect |
+| Learned absolute | Added to embeddings | None, hard ceiling at $L_{\max}$ | 512-token limit in BERT-family |
+| RoPE | Rotation of q and k | Needs scaling tricks | Out-of-range angles for slow pairs |
+| ALiBi | Bias on attention logits | Graceful in perplexity | Recency prior hurts long-range retrieval |
+
+### 6. RoPE derivation
+
+**The idea in one sentence.** RoPE rotates each pair of query and key dimensions by an angle proportional to the token's position, so that when a query and a key are compared, only the *difference* in their positions survives.
+
+**Building intuition.** Picture two clock hands. The query's hand is turned by an amount set by its position; so is the key's. When you compare the two hands, what matters is the angle *between* them, and that angle depends only on how far apart the positions are, not on where both sit in the document. Moving both tokens 100 places later turns both hands by the same extra amount and leaves the angle between them unchanged.
+
+A worked example in 2-D. Let $q = k = (1, 0)$ and use a rotation rate of $\theta = 0.5$ radians per position.
+
+- Query at position $m = 3$, key at $n = 1$: the query is rotated by $1.5$ rad and the key by $0.5$ rad. Their dot product is $\cos(1.5 - 0.5) = \cos(1.0) = 0.540$.
+- Query at $m = 10$, key at $n = 8$: rotations of $5.0$ and $4.0$ rad. Dot product $\cos(1.0) = 0.540$ again.
+
+Same offset of 2 positions, same score, even though the absolute positions differ.
+
+**The derivation.** We want functions $f_q(x, m)$ and $f_k(x, n)$ such that the inner product depends only on content and the offset $m-n$:
 
 $$
 \langle f_q(q, m), f_k(k, n) \rangle = g(q, k, m-n)
 $$
 
-In 2-D, identify a vector with a complex number. Take $f(q, m) = q\, e^{i m \theta}$. Then
+Here $f_q$ and $f_k$ inject position into the query and key, $m$ and $n$ are the positions of query and key, and $g$ is some function that sees only the content vectors and the offset.
+
+Step 1: in 2-D, identify a vector with a complex number. Take $f(q, m) = q\, e^{i m \theta}$, which rotates $q$ by angle $m\theta$. Step 2: the real inner product of two 2-D vectors equals the real part of one complex number times the conjugate of the other. So
 
 $$
 \mathrm{Re}\!\left[f(q,m)\, \overline{f(k,n)}\right] = \mathrm{Re}\!\left[q \bar{k}\, e^{i(m-n)\theta}\right]
 $$
 
-which depends on $m-n$ only. As a real matrix this is a rotation $R_{m\theta}$, and $R_{m\theta}^\top R_{n\theta} = R_{(n-m)\theta}$. For $d_h$ dimensions, split into $d_h/2$ pairs and give pair $i$ its own frequency
+which depends on $m-n$ only. Here $\bar{k}$ is the complex conjugate of $k$, and the positional factors $e^{im\theta}$ and $e^{-in\theta}$ combine into $e^{i(m-n)\theta}$.
+
+Step 3: as a real matrix this is a rotation $R_{m\theta}$, and $R_{m\theta}^\top R_{n\theta} = R_{(n-m)\theta}$. So $(R_{m\theta} q)^\top (R_{n\theta} k) = q^\top R_{(n-m)\theta} k$, a function of the offset only.
+
+Step 4: for $d_h$ dimensions, split into $d_h/2$ pairs and give pair $i$ its own frequency
 
 $$
 \theta_i = b^{-2i/d_h}, \quad i = 0, \dots, d_h/2 - 1
 $$
 
-with base $b = 10000$ originally (Llama 3 uses $500{,}000$). Pair $i$ has wavelength $\lambda_i = 2\pi b^{2i/d_h}$: the first pairs rotate quickly (wavelength about $6$ tokens, encoding fine local order), the last pairs rotate slowly (about $54{,}000$ tokens for $b=10^4$, $d_h=128$), acting almost like absolute position. RoPE is applied to $q$ and $k$ only, never $v$, and it is multiplicative, so it does not pollute the residual stream. A useful property: summed over pairs, the expected magnitude of the logit's position-dependent part decays with $\lvert m-n \rvert$, giving a soft long-range decay.
+Here $b$ is the base, $b = 10000$ originally (Llama 3 uses $500{,}000$), and $\theta_i$ is the angle pair $i$ turns per position.
 
-#### Context extension
+**Fast and slow pairs.** Pair $i$ has wavelength
 
-A model trained to length $L$ sees out-of-distribution rotation angles beyond $L$ for its low-frequency pairs: those pairs never completed a full period during training. Methods, in historical order:
+$$
+\lambda_i = 2\pi b^{2i/d_h}
+$$
 
-- **Position Interpolation (PI)** (Chen et al., 2023): replace position $m$ with $m \cdot L / L'$ for target length $L' = sL$. All angles stay in the trained range. Cost: high-frequency pairs get squeezed too, so adjacent tokens become harder to distinguish; needs about 1,000 fine-tuning steps to recover.
-- **NTK-aware scaling** (community, 2023): instead of scaling positions, raise the base so that the lowest frequency is interpolated by $s$ and the highest is untouched: $b' = b \cdot s^{d_h/(d_h-2)}$. Check: $\theta'_{d_h/2-1} = b'^{-(d_h-2)/d_h} = \theta_{d_h/2-1}/s$. Works zero-shot better than PI; slightly over-extrapolates intermediate frequencies.
-- **NTK-by-parts and YaRN** (Peng et al., 2023): treat each pair by its wavelength relative to $L$. If $\lambda_i \ll L$ (many full rotations seen) leave it alone; if $\lambda_i > L$ interpolate fully by $s$; ramp linearly in between. YaRN adds an attention temperature, scaling logits by $1/t$ with $\sqrt{1/t} = 0.1 \ln s + 1$, because interpolation raises attention entropy over longer contexts. Llama 3.1's "llama3" rope scaling is a by-parts scheme in the same family.
+which is the number of tokens it takes to complete one full turn. For $b=10^4$ and $d_h=128$:
+
+- The first pair ($i=0$) has $\theta_0 = 1$ and wavelength $2\pi \approx 6$ tokens: it rotates quickly, encoding fine local order.
+- The last pair ($i=63$) has wavelength $2\pi \times 10^{4 \times 126/128} \approx 2\pi \times 8{,}660 \approx 54{,}000$ tokens: it rotates slowly, acting almost like absolute position.
+
+Like the hands of a clock, the fast pairs tell you the seconds and the slow pairs tell you the hours.
+
+**Useful properties.**
+
+- RoPE is applied to $q$ and $k$ only, never $v$, and it is multiplicative, so it does not pollute the residual stream with position vectors.
+- Summed over pairs, the expected magnitude of the logit's position-dependent part decays with $\lvert m-n \rvert$, giving a soft long-range decay: far tokens are mildly harder to attend to, without ALiBi's hard penalty.
+
+**A common confusion.** RoPE does not make a model work at any length. Positions beyond the training length produce rotation angles the slow pairs never saw. Section 7 is about exactly this problem.
+
+### 7. Context extension
+
+**The idea in one sentence.** To run a RoPE model beyond its training length, you rescale positions or frequencies so that the slow-rotating pairs stay within the angles they saw in training, ideally while leaving the fast pairs untouched.
+
+**Building intuition.** A model trained to length $L$ sees out-of-distribution rotation angles beyond $L$ for its low-frequency pairs: those pairs never completed a full period during training. Take $b = 10^4$, $d_h = 128$, $L = 8{,}192$. The slowest pair has a wavelength of about 54,000 tokens, so in training it only ever turned through about $8{,}192 / 54{,}000 \approx 15\%$ of a circle. At position 30,000 it would be at 55% of a circle, an angle the model has never seen. The fast pairs, with wavelengths of a few tokens, have seen every angle thousands of times and are fine.
+
+**The methods, in historical order.**
+
+- **Position Interpolation (PI)** (Chen et al., 2023): replace position $m$ with $m \cdot L / L'$ for target length $L' = sL$, where $s$ is the extension factor. Example: $L = 4{,}096$, $L' = 16{,}384$, so $s = 4$, and token 10,000 is treated as position 2,500. All angles stay in the trained range. Cost: high-frequency pairs get squeezed too, so adjacent tokens become harder to distinguish (neighbours now differ by a quarter of the angle they used to); needs about 1,000 fine-tuning steps to recover.
+- **NTK-aware scaling** (community, 2023): instead of scaling positions, raise the base so that the lowest frequency is interpolated by $s$ and the highest is untouched:
+
+$$
+b' = b \cdot s^{d_h/(d_h-2)}
+$$
+
+Here $b'$ is the new base. Check: $\theta'_{d_h/2-1} = b'^{-(d_h-2)/d_h} = \theta_{d_h/2-1}/s$, so the slowest pair now rotates $s$ times more slowly, while $\theta_0 = b'^0 = 1$ is unchanged. Example: $b = 10^4$, $d_h = 128$, $s = 4$ gives $b' = 10^4 \times 4^{1.016} \approx 40{,}900$. NTK-aware scaling works zero-shot better than PI; it slightly over-extrapolates intermediate frequencies.
+
+- **NTK-by-parts and YaRN** (Peng et al., 2023): treat each pair by its wavelength relative to $L$. If $\lambda_i \ll L$ (many full rotations seen) leave it alone; if $\lambda_i > L$ interpolate fully by $s$; ramp linearly in between. YaRN adds an attention temperature, scaling logits by $1/t$ with
+
+$$
+\sqrt{1/t} = 0.1 \ln s + 1
+$$
+
+because interpolation raises attention entropy over longer contexts (more keys compete, so the distribution flattens). For $s = 4$, $\sqrt{1/t} = 0.1 \times 1.386 + 1 = 1.139$, so logits are multiplied by about $1.30$. Llama 3.1's "llama3" rope scaling is a by-parts scheme in the same family.
+
 - **Base-frequency increase plus long-context continued training**: the production default now. Pretrain at 8K with a large base, then a dedicated long-context phase at 32K to 128K with upweighted long documents.
 
-The catch: perplexity is a terrible proxy for long-context *use*. A model can have flat perplexity at 128K and still fail needle-retrieval or multi-hop questions past 32K. Evaluate with retrieval-style probes (needle variants, RULER by Hsieh et al., 2024) at the lengths you will serve.
+The decision rule used by NTK-by-parts and YaRN for each frequency pair looks like this.
 
-### Normalisation: pre-LN, post-LN, RMSNorm
+```mermaid
+flowchart TD
+    A[RoPE pair i with wavelength lambda] --> B[compare wavelength with training length L]
+    B -->|much shorter than L| C[leave frequency unchanged]
+    B -->|longer than L| D[interpolate fully by factor s]
+    B -->|in between| E[ramp linearly between the two]
+    C --> F[apply attention temperature]
+    D --> F
+    E --> F
+    F --> G[extended context model]
+```
 
-Post-LN (original transformer, BERT): $x_{l+1} = \mathrm{LN}(x_l + F(x_l))$. Pre-LN (GPT-2 onward): $x_{l+1} = x_l + F(\mathrm{LN}(x_l))$, plus a final LN before the head.
+**Trade-offs.**
 
-Xiong et al. (2020, *On Layer Normalization in the Transformer Architecture*) showed that at initialisation post-LN has large expected gradients near the output layers, which is why it needs learning-rate warmup and is fragile at depth. Pre-LN keeps an un-normalised identity path from every layer to the loss, so gradients are well-scaled and warmup can be short. The price: the residual stream's norm grows with depth, later layers contribute relatively less, and some studies find post-LN reaches slightly better final quality when it trains at all. Fixes on top of pre-LN include DeepNorm-style residual scaling, sandwich norms, and QK-norm.
+| Method | What changes | Fine-tuning needed | Weakness |
+| --- | --- | --- | --- |
+| PI | All positions divided by $s$ | About 1,000 steps | Squeezes fast pairs, blurs local order |
+| NTK-aware | Base raised to $b'$ | Works zero-shot | Over-extrapolates middle frequencies |
+| NTK-by-parts, YaRN | Per-pair treatment plus temperature | Little | More hyperparameters |
+| Larger base plus long-context training | Base and data | Dedicated training phase | Costs compute, but production default |
 
-RMSNorm (Zhang and Sennrich, 2019) drops mean-centering and bias:
+**The catch.** Perplexity is a terrible proxy for long-context *use*. A model can have flat perplexity at 128K and still fail needle-retrieval or multi-hop questions past 32K, because perplexity is dominated by local next-token prediction that never needs distant tokens. Evaluate with retrieval-style probes (needle variants, RULER by Hsieh et al., 2024) at the lengths you will serve.
+
+### 8. Normalisation: pre-LN, post-LN, RMSNorm
+
+**The idea in one sentence.** Where you put the normalisation decides whether gradients have a clean highway from the loss to every layer, and RMSNorm shows that rescaling, not re-centring, is the part of LayerNorm that matters.
+
+**Building intuition.** The two placements differ in one detail: whether the normalisation sits *on* the residual path or *beside* it.
+
+- **Post-LN** (original transformer, BERT): $x_{l+1} = \mathrm{LN}(x_l + F(x_l))$. The sum is normalised, so every layer's output passes through a LayerNorm before reaching the next layer. There is no untouched path from the loss to early layers.
+- **Pre-LN** (GPT-2 onward): $x_{l+1} = x_l + F(\mathrm{LN}(x_l))$, plus a final LN before the output head. Only the sublayer's *input* is normalised; the residual addition is untouched.
+
+Here $x_l$ is the residual stream entering layer $l$, $F$ is the sublayer (attention or FFN), and $\mathrm{LN}$ is LayerNorm.
+
+The diagram contrasts the two layouts.
+
+```mermaid
+flowchart LR
+    subgraph PostLN
+        A1[x] --> B1[sublayer]
+        A1 --> C1[add]
+        B1 --> C1
+        C1 --> D1[LayerNorm on the main path]
+        D1 --> E1[next layer]
+    end
+    subgraph PreLN
+        A2[x] --> N2[LayerNorm on a side branch]
+        N2 --> B2[sublayer]
+        A2 --> C2[add]
+        B2 --> C2
+        C2 --> E2[next layer with clean identity path]
+    end
+```
+
+**What the theory says.** Xiong et al. (2020, *On Layer Normalization in the Transformer Architecture*) showed that at initialisation post-LN has large expected gradients near the output layers, which is why it needs learning-rate warmup and is fragile at depth. Pre-LN keeps an un-normalised identity path from every layer to the loss, so gradients are well-scaled and warmup can be short.
+
+**Trade-offs.** The price of pre-LN: the residual stream's norm grows with depth, since every layer adds to it and nothing shrinks it, so later layers contribute relatively less (their update is a smaller fraction of a bigger vector). Some studies find post-LN reaches slightly better final quality when it trains at all. Fixes on top of pre-LN include DeepNorm-style residual scaling, sandwich norms (a norm both before and after the sublayer), and QK-norm (Section 2).
+
+**RMSNorm.** RMSNorm (Zhang and Sennrich, 2019) drops mean-centering and bias:
 
 $$
 \mathrm{RMSNorm}(x) = \frac{x}{\sqrt{\frac{1}{d}\sum_i x_i^2 + \epsilon}} \odot g
 $$
 
-Same quality in practice, one fewer reduction, fewer parameters. Re-centering turned out not to be what made LayerNorm useful; re-scaling was.
+Here $x$ is the input vector of width $d$, $\epsilon$ is a small constant for numerical safety, $g$ is a learned per-dimension gain, and $\odot$ is element-wise multiplication.
 
-### SwiGLU FFN
+A worked example with $x = (3, 4)$ and $g = (1, 1)$. The mean of squares is $(9 + 16)/2 = 12.5$, its square root is $3.54$, so the output is $(0.85, 1.13)$. The direction is kept and the scale is fixed. LayerNorm would first subtract the mean 3.5 to get $(-0.5, 0.5)$, then divide by the standard deviation 0.5 to get $(-1, 1)$, which throws away the fact that both entries were positive.
+
+**Why it matters in practice.** RMSNorm gives the same quality in practice, with one fewer reduction (no mean to compute) and fewer parameters (no bias). Re-centering turned out not to be what made LayerNorm useful; re-scaling was.
+
+### 9. SwiGLU FFN
+
+**The idea in one sentence.** SwiGLU replaces the plain "expand, apply ReLU, project back" feed-forward layer with two parallel expansions, one of which acts as a soft gate on the other.
+
+**Building intuition.** In a classic FFN, each hidden unit computes a feature and a fixed nonlinearity decides how much of it passes. In a gated FFN, one projection computes a *candidate* feature and a second projection decides, per token, how much of that candidate to let through. It is the difference between a fixed filter and a dimmer switch that the input itself controls.
+
+The gate uses SiLU (also called Swish), defined as $\mathrm{SiLU}(z) = z \cdot \sigma(z)$ where $\sigma$ is the logistic sigmoid. A worked example for one hidden unit:
+
+- If the gate pre-activation is $z = 2$, then $\mathrm{SiLU}(2) = 2 \times 0.881 = 1.76$. With a candidate value of $3$ from the other projection, the unit outputs $1.76 \times 3 = 5.29$.
+- If $z = -2$, then $\mathrm{SiLU}(-2) = -2 \times 0.119 = -0.24$, and the same candidate gives $-0.71$: the gate mostly shuts the unit off.
+
+The output depends on the *product* of two learned projections of the input, which is the "multiplicative interaction" a plain ReLU FFN lacks.
+
+**The formula.**
 
 $$
 \mathrm{FFN}(x) = W_2\left(\mathrm{SiLU}(W_1 x) \odot W_3 x\right)
 $$
 
-A gated linear unit (Shazeer, 2020, *GLU Variants Improve Transformer*) with three matrices instead of two. To keep parameters equal to a $4d$ ReLU FFN, set $d_{ff} \approx \tfrac{8}{3} d$ (Llama-7B: $d=4096$, $d_{ff}=11008$). The gate gives multiplicative interactions that consistently improve perplexity at fixed compute. Nobody has a fully satisfying theory for why; take the empirical win.
+Here $x$ is the normalised input of width $d$, $W_1$ (gate) and $W_3$ (up projection) map it to width $d_{ff}$, $\odot$ multiplies element by element, and $W_2$ projects back down to width $d$.
 
-### Parameters and FLOPs
+This is a gated linear unit (Shazeer, 2020, *GLU Variants Improve Transformer*) with three matrices instead of two.
 
-Per Llama-style layer with GQA:
+**Keeping the parameter count fair.** A classic ReLU FFN with hidden width $4d$ has two matrices of size $d \times 4d$, so $8d^2$ parameters. SwiGLU has three matrices of size $d \times d_{ff}$, so $3 d\, d_{ff}$ parameters. Setting $3 d\, d_{ff} = 8 d^2$ gives
+
+$$
+d_{ff} \approx \tfrac{8}{3} d
+$$
+
+For Llama-7B, $d=4096$ gives $\tfrac{8}{3} \times 4096 \approx 10{,}923$, which Llama rounds up to $d_{ff}=11008$ (a multiple of 256, friendlier to GPU kernels).
+
+**Why it matters in practice.** The gate gives multiplicative interactions that consistently improve perplexity at fixed compute. Nobody has a fully satisfying theory for why; take the empirical win.
+
+### 10. Parameters and FLOPs
+
+**The idea in one sentence.** You can count a transformer's parameters from its shape in a few lines, and from that count estimate the compute for a forward pass ($2N$ per token), a training step ($6N$ per token), and an entire training run ($6ND$).
+
+**Building intuition.** Every weight in a matrix multiply is used once per token: one multiply and one add. So a model with $N$ weights does about $2N$ floating-point operations (FLOPs) per token on the forward pass. A 7B model does about 14 billion FLOPs to produce one token. The backward pass must compute two things per weight, the gradient with respect to the layer's input (to keep backpropagating) and the gradient with respect to the weight itself (to update it), so it costs about twice the forward. Forward plus backward is therefore about $2N + 4N = 6N$ per training token.
+
+**Counting parameters per layer.** Per Llama-style layer with GQA:
 
 $$
 P_{\text{attn}} = 2 d \cdot n_h d_h + 2 d \cdot n_{kv} d_h, \qquad P_{\text{ffn}} = 3 d\, d_{ff}
 $$
 
-For $d = 8192$, $n_h = 64$, $n_{kv}=8$, $d_h=128$, $d_{ff}=28672$, 80 layers: attention $\approx 151\text{M}$, FFN $\approx 705\text{M}$, so about $856\text{M}$ per layer and $68.5\text{B}$ across layers; embeddings and untied head add $2 \times V \times d$ (0.5B for $V=32\text{K}$, 2.1B for $V=128\text{K}$). Note the FFN holds over 80% of non-embedding parameters.
+Here $d$ is the model width, $n_h$ and $n_{kv}$ are the numbers of query and KV heads, $d_h$ is the head dimension and $d_{ff}$ is the FFN hidden width. The first attention term covers $W_Q$ and $W_O$ (each $d \times n_h d_h$); the second covers $W_K$ and $W_V$ (each $d \times n_{kv} d_h$). The FFN term covers the three SwiGLU matrices.
 
-Forward FLOPs per token $\approx 2N$ (one multiply and one add per weight), plus attention-score FLOPs that Kaplan et al. estimate as $2\, n_{\text{layers}}\, n_{\text{ctx}}\, d_{\text{attn}}$. Backward costs about twice the forward (gradients with respect to activations and to weights), so training is $\approx 6N$ per token, and a full run costs
+**Worked example: a 70B-shaped model.** Take $d = 8192$, $n_h = 64$, $n_{kv}=8$, $d_h=128$, $d_{ff}=28672$, 80 layers.
+
+1. Attention: $2 \times 8192 \times 8192 + 2 \times 8192 \times 1024 = 134.2\text{M} + 16.8\text{M} \approx 151\text{M}$.
+2. FFN: $3 \times 8192 \times 28672 \approx 705\text{M}$.
+3. Per layer: about $856\text{M}$; across 80 layers, about $68.5\text{B}$.
+4. Embeddings and untied head add $2 \times V \times d$, where $V$ is the vocabulary size: 0.5B for $V=32\text{K}$, 2.1B for $V=128\text{K}$.
+
+Note the FFN holds over 80% of non-embedding parameters ($705 / 856 \approx 82\%$).
+
+**Forward FLOPs and the attention term.** Forward FLOPs per token $\approx 2N$ (one multiply and one add per weight), plus attention-score FLOPs that Kaplan et al. estimate as $2\, n_{\text{layers}}\, n_{\text{ctx}}\, d_{\text{attn}}$. Here $n_{\text{ctx}}$ is the context length and $d_{\text{attn}} = n_h d_h$ is the total attention width. This term covers computing $QK^\top$ and multiplying by $V$, which have no weights and so are not counted in $2N$.
+
+**Training cost.** Backward costs about twice the forward (gradients with respect to activations and to weights), so training is $\approx 6N$ per token, and a full run costs
 
 $$
 C \approx 6 N D
 $$
 
-Example: 70B parameters on 2T tokens is $8.4 \times 10^{23}$ FLOPs. On A100s (312 TFLOP/s bf16 peak) at 45% MFU that is about $1.7$M GPU-hours, consistent with what Meta reported for Llama-2-70B. The attention term matters at long context: for the 70B shape at $n_{\text{ctx}} = 8192$ it is about $1.1 \times 10^{10}$ per token versus $2N = 1.4 \times 10^{11}$ (8%); at 128K it exceeds the parameter FLOPs.
+Here $C$ is total training FLOPs, $N$ is the parameter count and $D$ is the number of training tokens.
 
-### Attention complexity and FlashAttention
+Example: 70B parameters on 2T tokens is $6 \times 7 \times 10^{10} \times 2 \times 10^{12} = 8.4 \times 10^{23}$ FLOPs. On A100s (312 TFLOP/s bf16 peak) at 45% MFU (model FLOPs utilisation, the fraction of peak you actually achieve), each GPU delivers about $1.4 \times 10^{14}$ FLOP/s, so the run takes about $6 \times 10^{9}$ GPU-seconds, or about $1.7$M GPU-hours, consistent with what Meta reported for Llama-2-70B.
 
-Standard attention materialises $S = QK^\top \in \mathbb{R}^{N \times N}$ and $P = \mathrm{softmax}(S)$ in HBM. FLOPs are $O(N^2 d)$; memory is $O(N^2)$; and crucially the HBM traffic is $\Theta(Nd + N^2)$. On a GPU with roughly 3 TB/s HBM and roughly 1,000 TFLOP/s of tensor-core compute, the softmax and masking steps are memory-bound: the matmuls finish and then the chip waits on reads and writes of $N^2$ matrices.
+**When attention FLOPs matter.** The attention term matters at long context. For the 70B shape at $n_{\text{ctx}} = 8192$ it is $2 \times 80 \times 8192 \times 8192 \approx 1.1 \times 10^{10}$ per token versus $2N = 1.4 \times 10^{11}$ (8%); at 128K it is about $1.7 \times 10^{11}$, which exceeds the parameter FLOPs.
 
-FlashAttention (Dao et al., 2022) is *IO-aware*: tile $Q$, $K$, $V$ into blocks that fit in on-chip SRAM, compute each block of scores, apply softmax incrementally, and accumulate the output without ever writing $S$ or $P$ to HBM. HBM accesses drop to $\Theta(N^2 d^2 / M)$ for SRAM size $M$, a large constant-factor saving because $d^2 \ll M$. In the backward pass it *recomputes* $S$ and $P$ blockwise from saved $Q$, $K$, $V$ and per-row statistics instead of storing them: more FLOPs, fewer bytes, faster wall clock. Memory becomes $O(N)$. It is exact, not an approximation.
+The flow below summarises how you go from a model's shape to the cost of a training run.
 
-#### Online softmax derivation
+```mermaid
+flowchart LR
+    A[model shape] --> B[parameters per layer]
+    B --> C[total parameters N]
+    C --> D[forward: 2N per token]
+    D --> E[training: 6N per token]
+    E --> F[run cost: 6 N D]
+    F --> G[GPU-hours at peak times MFU]
+    H[context length] --> I[attention FLOPs per token]
+    I --> D
+```
 
-For one query row, keys arrive in blocks. Maintain the running max $m$, running normaliser $\ell$, and un-normalised output $o$. Initially $m = -\infty$, $\ell = 0$, $o = 0$. For block $j$ with scores $s^{(j)}$ and values $V_j$:
+**A common confusion.** $6ND$ ignores the attention-score term, which is fine at short context but wrong by a large factor at 128K. When an interviewer asks for the cost of long-context training, add the attention term explicitly.
+
+### 11. Attention complexity and FlashAttention
+
+**The idea in one sentence.** Standard attention is slow mainly because it writes and re-reads a huge $N \times N$ score matrix in GPU main memory, and FlashAttention computes the exact same result in small tiles that never leave fast on-chip memory.
+
+**Building intuition.** A GPU has a small, very fast scratchpad on each compute unit (SRAM, tens to a couple of hundred KB per unit) and a large, much slower main memory (HBM, tens of GB). Think of a chef with a tiny counter and a big pantry down the hall. Standard attention is a chef who chops all the vegetables, walks every bowl to the pantry, walks back to fetch them for seasoning, then walks them to the pantry again. FlashAttention is a chef who works one bowl at a time on the counter and only walks the finished dish to the pantry.
+
+A worked example of the size involved. With $N = 8192$ tokens, one head's score matrix has $8192^2 \approx 67$ million entries; in bf16 that is about 134 MB, for one head in one layer. Writing it, reading it back for softmax, writing the probabilities, and reading them again for the multiply by $V$ moves several times that through HBM, while the actual arithmetic is cheap by comparison.
+
+**The cost of standard attention.** Standard attention materialises $S = QK^\top \in \mathbb{R}^{N \times N}$ and $P = \mathrm{softmax}(S)$ in HBM.
+
+- FLOPs are $O(N^2 d)$.
+- Memory is $O(N^2)$.
+- Crucially, the HBM traffic is $\Theta(Nd + N^2)$.
+
+Here $N$ is the sequence length and $d$ the head dimension. On a GPU with roughly 3 TB/s HBM and roughly 1,000 TFLOP/s of tensor-core compute, the softmax and masking steps are memory-bound: the matmuls finish and then the chip waits on reads and writes of $N^2$ matrices.
+
+**What FlashAttention does.** FlashAttention (Dao et al., 2022) is *IO-aware*, meaning it is designed around the cost of moving data rather than the count of arithmetic operations:
+
+1. Tile $Q$, $K$, $V$ into blocks that fit in on-chip SRAM.
+2. For each block, compute the block of scores.
+3. Apply softmax incrementally using the online softmax in Section 12.
+4. Accumulate the output without ever writing $S$ or $P$ to HBM.
+
+HBM accesses drop to $\Theta(N^2 d^2 / M)$ for SRAM size $M$, a large constant-factor saving because $d^2 \ll M$ (for $d = 128$, $d^2 = 16{,}384$ elements, well under typical SRAM sizes).
+
+The diagram below shows the tiled loop.
+
+```mermaid
+flowchart TD
+    A[Q, K, V in HBM] --> B[load one Q block into SRAM]
+    B --> C[load next K and V block into SRAM]
+    C --> D[compute block of scores]
+    D --> E[update running max, normaliser, output]
+    E -->|more K V blocks| C
+    E -->|all blocks done| F[divide output by normaliser]
+    F --> G[write output block to HBM]
+    G -->|next Q block| B
+```
+
+**The backward pass.** In the backward pass FlashAttention *recomputes* $S$ and $P$ blockwise from saved $Q$, $K$, $V$ and per-row statistics (the running max and normaliser) instead of storing them: more FLOPs, fewer bytes, faster wall clock. Memory becomes $O(N)$.
+
+**A common confusion.** FlashAttention is exact, not an approximation. It returns the same numbers as standard attention up to floating-point rounding. It also does not change the $O(N^2 d)$ FLOP count; it removes the $O(N^2)$ memory and most of the HBM traffic.
+
+**Later versions.** FlashAttention-2 reorders loops to parallelise over sequence blocks and defers the division to the end; FlashAttention-3 exploits Hopper asynchrony (overlapping data movement with tensor-core work on H100-class GPUs) and fp8.
+
+### 12. Online softmax derivation
+
+**The idea in one sentence.** You can compute a softmax-weighted average one block of keys at a time by keeping a running maximum, a running sum of exponentials and a running weighted sum, and rescaling the old totals whenever a new, larger maximum appears.
+
+**Building intuition.** Softmax needs the sum of all exponentials before it can normalise anything, which seems to require seeing every score first. The trick is to keep partial sums measured relative to "the biggest score seen so far". When a bigger score shows up, every old partial sum is simply multiplied by a correction factor to re-express it relative to the new maximum. Nothing has to be recomputed.
+
+A worked example for one query, with scalar values for clarity. Scores and values arrive in two blocks:
+
+- Block 1: scores $(1, 2)$, values $(10, 20)$.
+- Block 2: scores $(3, 0)$, values $(30, 40)$.
+
+Start with $m = -\infty$, $\ell = 0$, $o = 0$.
+
+1. After block 1: the max is $m = 2$. Then $\ell = e^{1-2} + e^{2-2} = 0.368 + 1 = 1.368$, and $o = 0.368 \times 10 + 1 \times 20 = 23.68$.
+2. Block 2 brings a new max $m' = 3$. The correction factor is $e^{m - m'} = e^{-1} = 0.368$. Then $\ell' = 0.368 \times 1.368 + e^{0} + e^{-3} = 0.503 + 1 + 0.050 = 1.553$, and $o' = 0.368 \times 23.68 + 1 \times 30 + 0.050 \times 40 = 8.71 + 30 + 1.99 = 40.70$.
+3. Output: $o' / \ell' = 40.70 / 1.553 \approx 26.21$.
+
+Computing the softmax directly over all four scores gives weights $e^{-2}, e^{-1}, e^{0}, e^{-3}$ relative to the max 3, a normaliser of $1.553$, and the same weighted average of $26.21$. The block-by-block answer is exact.
+
+**The update rules.** For one query row, keys arrive in blocks. Maintain the running max $m$, running normaliser $\ell$, and un-normalised output $o$. Initially $m = -\infty$, $\ell = 0$, $o = 0$. For block $j$ with scores $s^{(j)}$ and values $V_j$:
 
 $$
 m' = \max\!\left(m, \max_k s^{(j)}_k\right)
@@ -195,81 +571,307 @@ $$
 o' = e^{m - m'}\, o + \sum_k e^{s^{(j)}_k - m'}\, v^{(j)}_k
 $$
 
-At the end, output $o / \ell$. Correctness by induction: after processing blocks $1..j$, $\ell = \sum_{k \le j} e^{s_k - m}$ and $o = \sum_{k \le j} e^{s_k - m} v_k$ with $m$ the max so far; the rescaling factor $e^{m - m'}$ converts both sums to the new reference max. Subtracting the max keeps every exponent non-positive, so it is numerically stable. FlashAttention-2 reorders loops to parallelise over sequence blocks and defers the division to the end; FlashAttention-3 exploits Hopper asynchrony and fp8.
+Here $s^{(j)}_k$ is the score of the $k$-th key in block $j$, $v^{(j)}_k$ is its value vector, $m'$, $\ell'$ and $o'$ are the updated statistics, and $e^{m - m'}$ is the correction factor (equal to 1 when the max does not change). At the end, output $o / \ell$.
 
-### Long context beyond dense attention
+**Why it is correct.** By induction: after processing blocks $1..j$, $\ell = \sum_{k \le j} e^{s_k - m}$ and $o = \sum_{k \le j} e^{s_k - m} v_k$ with $m$ the max so far. The rescaling factor $e^{m - m'}$ converts both sums to the new reference max, because $e^{s_k - m} \cdot e^{m - m'} = e^{s_k - m'}$. Dividing $o$ by $\ell$ at the end cancels the common reference, giving exactly the softmax-weighted average.
 
-- **Sliding window / local attention**: each token attends to the last $w$ tokens; cost $O(Nw)$, and stacking $L$ layers gives a receptive field of $Lw$. Mistral 7B used $w=4096$. Hybrid layouts (some global layers, most local) are common, e.g. Gemma 2 alternates.
-- **Sparse patterns**: Longformer (Beltagy et al., 2020) and BigBird (Zaheer et al., 2020) combine local windows, a few global tokens and random links. Good for encoders over long documents.
-- **Attention sinks** (Xiao et al., 2023): models dump attention mass on the first tokens; keeping them in a rolling cache makes streaming generation stable.
-- **Ring attention / context parallelism** (Liu et al., 2023, *Ring Attention with Blockwise Transformers*): shard the sequence across devices; each device holds a query block and passes K/V blocks around a ring, overlapping communication with blockwise (online-softmax) compute. It makes million-token *training* possible; it does not reduce FLOPs.
-- **The honest view**: most long-context capability gains came from data and training recipes, not attention variants. And long context competes with retrieval: for corpora larger than the window, RAG remains cheaper and more controllable; Liu et al. (2023, *Lost in the Middle*) showed utilisation is U-shaped across position.
+**Why it is stable.** Subtracting the max keeps every exponent non-positive, so no exponential can overflow; this is the same log-sum-exp trick explained in [Chapter 2](./02_linear_algebra_optimization_and_information_theory.md), applied incrementally.
 
-### Mixture of Experts
+**Why it matters in practice.** The same three running statistics make FlashAttention (Section 11), ring attention (Section 13) and blockwise decoding kernels possible: any time keys are split across tiles or devices, partial results can be merged exactly.
 
-Replace the dense FFN with $E$ expert FFNs and a router $G(x) = \mathrm{softmax}(W_r x)$. Each token goes to its top-$k$ experts (Switch: $k=1$; Mixtral: $k=2$ of 8; DeepSeek-V3: 8 of 256 routed plus 1 shared), and the output is the gate-weighted sum. Total parameters grow with $E$; active parameters and FLOPs per token grow with $k$. Mixtral 8x7B has about 47B total and 13B active; DeepSeek-V3 has 671B total and 37B active.
+### 13. Long context beyond dense attention
 
-Problems and fixes:
+**The idea in one sentence.** To go past what dense attention can afford, you either restrict which tokens each token attends to, keep a few special tokens around, or split the sequence across devices, but in practice data and training recipes mattered more than any attention variant.
 
-- **Load imbalance / expert collapse**: a router that favours a few experts starves the rest. Switch Transformer's auxiliary loss is $\mathcal{L}_{\text{aux}} = \alpha E \sum_{i=1}^{E} f_i P_i$, where $f_i$ is the fraction of tokens dispatched to expert $i$ and $P_i$ the mean router probability for $i$; it is minimised by uniform routing. $f_i$ is non-differentiable; gradients flow through $P_i$. DeepSeek-V3 replaces most of this with an auxiliary-loss-free scheme: a per-expert bias added to router scores only for top-$k$ selection, nudged up or down depending on observed load.
-- **Capacity factor**: with static shapes each expert processes at most $C = \mathrm{CF} \cdot k T / E$ tokens per batch of $T$. Overflow tokens are dropped (they ride the residual). $\mathrm{CF}=1.0$ to $1.25$ in training is typical; dropless implementations (MegaBlocks-style grouped GEMMs) avoid it.
-- **Router instability**: router z-loss (ST-MoE, Zoph et al., 2022), $\frac{1}{T}\sum_t (\log \sum_i e^{z_{t,i}})^2$, keeps logits small; compute the router in fp32.
+**Building intuition.** Dense causal attention over $N$ tokens computes about $N^2/2$ scores. Restricting each token to its last $w$ neighbours computes about $Nw$. A worked example: at $N = 32{,}768$ and $w = 4{,}096$, dense attention needs roughly 537 million scores per head per layer, while the sliding window needs about 134 million, about 4x fewer, and the gap grows linearly with $N$. Information can still travel further than $w$ because each layer can pass it one window along: with 32 layers and $w = 4{,}096$, the theoretical receptive field is $32 \times 4{,}096 \approx 131{,}000$ tokens.
+
+**The main options.**
+
+- **Sliding window / local attention**: each token attends to the last $w$ tokens; cost $O(Nw)$, and stacking $L$ layers gives a receptive field of $Lw$. Mistral 7B used $w=4096$. Hybrid layouts (some global layers, most local) are common, e.g. Gemma 2 alternates local and global layers. A bonus: local layers only need to cache the last $w$ tokens, which caps their share of the KV cache.
+- **Sparse patterns**: Longformer (Beltagy et al., 2020) and BigBird (Zaheer et al., 2020) combine local windows, a few global tokens (which attend to and are attended by everything) and random links. Good for encoders over long documents.
+- **Attention sinks** (Xiao et al., 2023): models dump attention mass on the first tokens, using them as a place to "park" attention when nothing else is relevant, since softmax weights must sum to 1. If a rolling cache evicts those first tokens, generation breaks down. Keeping them in a rolling cache makes streaming generation stable.
+- **Ring attention / context parallelism** (Liu et al., 2023, *Ring Attention with Blockwise Transformers*): shard the sequence across devices; each device holds a query block and passes K/V blocks around a ring, overlapping communication with blockwise (online-softmax, Section 12) compute. It makes million-token *training* possible; it does not reduce FLOPs.
+
+The diagram below shows ring attention with four devices. Each device keeps its query block and, at each step, computes against the K and V block it currently holds, then passes that block to the next device.
+
+```mermaid
+flowchart LR
+    D1[device 1: query block 1] -->|pass K V block| D2[device 2: query block 2]
+    D2 -->|pass K V block| D3[device 3: query block 3]
+    D3 -->|pass K V block| D4[device 4: query block 4]
+    D4 -->|pass K V block| D1
+```
+
+After four steps every query block has seen every K and V block, and the online-softmax statistics merge the partial results exactly.
+
+**Trade-offs.**
+
+| Approach | Reduces FLOPs | Reduces KV memory | Main cost |
+| --- | --- | --- | --- |
+| Sliding window | Yes, to $O(Nw)$ | Yes, for local layers | Long-range recall relies on stacking |
+| Sparse patterns | Yes | Partly | Custom kernels, mostly encoders |
+| Attention sinks | No | Enables a bounded rolling cache | Old content is forgotten |
+| Ring attention | No | Splits it across devices | Communication, many devices |
+
+**The honest view.** Most long-context capability gains came from data and training recipes, not attention variants. And long context competes with retrieval: for corpora larger than the window, RAG (retrieval-augmented generation) remains cheaper and more controllable. Liu et al. (2023, *Lost in the Middle*) showed utilisation is U-shaped across position: models use information at the start and end of a long context far better than information in the middle. [Chapter 19](./19_llms_for_search_and_recommendation.md) covers the RAG side of that trade-off.
+
+### 14. Mixture of Experts
+
+**The idea in one sentence.** A mixture-of-experts (MoE) layer replaces one big FFN with many smaller expert FFNs and a router that sends each token to only a few of them, so total parameters grow without the per-token compute growing with them.
+
+**Building intuition.** Think of a hospital. Instead of one generalist doctor seeing every patient, a triage nurse (the router) sends each patient to the two most relevant specialists out of eight. The hospital employs eight doctors' worth of knowledge, but each patient only takes up two doctors' time. The hard parts are the same as in a real hospital: keeping some specialists from being swamped while others sit idle, and moving patients between buildings.
+
+**The formula.** Replace the dense FFN with $E$ expert FFNs and a router
+
+$$
+G(x) = \mathrm{softmax}(W_r x)
+$$
+
+Here $x$ is the token's normalised residual vector, $W_r$ is a learned matrix with one row per expert, and $G(x)$ is a probability over the $E$ experts. Each token goes to its top-$k$ experts, and the output is the gate-weighted sum of those experts' outputs.
+
+- Switch Transformer: $k=1$.
+- Mixtral: $k=2$ of 8.
+- DeepSeek-V3: 8 of 256 routed experts plus 1 shared expert that every token uses.
+
+Total parameters grow with $E$; active parameters and FLOPs per token grow with $k$. Mixtral 8x7B has about 47B total and 13B active (not 56B, because attention and embeddings are shared across experts); DeepSeek-V3 has 671B total and 37B active.
+
+The diagram shows one MoE layer with expert parallelism.
+
+```mermaid
+flowchart LR
+    T[token vectors] --> R[router: top-k experts per token]
+    R -->|all-to-all dispatch| E1[expert 1 on GPU 1]
+    R -->|all-to-all dispatch| E2[expert 2 on GPU 2]
+    R -->|all-to-all dispatch| E3[expert E on GPU N]
+    E1 -->|all-to-all combine| C[gate-weighted sum]
+    E2 -->|all-to-all combine| C
+    E3 -->|all-to-all combine| C
+    C --> O[add to residual stream]
+```
+
+**Problems and fixes.**
+
+- **Load imbalance / expert collapse**: a router that favours a few experts starves the rest, which then never learn and are never chosen. Switch Transformer's auxiliary loss is
+
+$$
+\mathcal{L}_{\text{aux}} = \alpha E \sum_{i=1}^{E} f_i P_i
+$$
+
+Here $f_i$ is the fraction of tokens dispatched to expert $i$, $P_i$ the mean router probability for $i$, and $\alpha$ a small weight. It is minimised by uniform routing. Worked example with $E = 4$: uniform routing has $f_i = P_i = 0.25$, so the sum is $4 \times 0.0625 = 0.25$ and the loss is $\alpha \times 4 \times 0.25 = \alpha$. If all tokens go to expert 1 ($f = (1, 0, 0, 0)$) with $P = (0.7, 0.1, 0.1, 0.1)$, the sum is $0.7$ and the loss is $2.8\alpha$. $f_i$ is non-differentiable (it comes from a hard top-$k$); gradients flow through $P_i$. DeepSeek-V3 replaces most of this with an auxiliary-loss-free scheme: a per-expert bias added to router scores only for top-$k$ selection, nudged up or down depending on observed load.
+
+- **Capacity factor**: with static shapes each expert processes at most
+
+$$
+C = \mathrm{CF} \cdot k T / E
+$$
+
+tokens per batch of $T$, where $\mathrm{CF}$ is the capacity factor. Example: $T = 4096$, $k = 2$, $E = 8$, $\mathrm{CF} = 1.25$ gives $C = 1.25 \times 2 \times 4096 / 8 = 1{,}280$ token slots per expert, versus 1,024 under perfect balance. Overflow tokens are dropped (they ride the residual, skipping the FFN for that layer). $\mathrm{CF}=1.0$ to $1.25$ in training is typical; dropless implementations (MegaBlocks-style grouped GEMMs) avoid it.
+
+- **Router instability**: router z-loss (ST-MoE, Zoph et al., 2022), $\frac{1}{T}\sum_t (\log \sum_i e^{z_{t,i}})^2$, keeps logits small, where $z_{t,i}$ is token $t$'s router logit for expert $i$; compute the router in fp32.
 - **Expert parallelism (EP)**: place experts on different devices; each MoE layer does an all-to-all to dispatch tokens and another to combine. All-to-all bandwidth, not FLOPs, is usually the bottleneck, which is why topology-aware routing (limit each token to experts on a few nodes) matters.
 
-Serving reality: MoE saves FLOPs, not memory. You must hold all experts; at small batch decode is bound by reading active weights, at large batch nearly all experts get hit anyway. MoE pays off for high-throughput serving with EP across many GPUs, less so for latency-critical small-batch serving.
+**Serving reality.** MoE saves FLOPs, not memory. You must hold all experts in memory. At small batch, decode is bound by reading active weights; at large batch, nearly all experts get hit anyway, so you read nearly all weights each step. MoE pays off for high-throughput serving with EP across many GPUs, less so for latency-critical small-batch serving.
 
-### Scaling laws
+### 15. Scaling laws
 
-Kaplan et al. (2020) fit $L(N) \propto N^{-0.076}$, $L(D) \propto D^{-0.095}$ and concluded that for fixed compute, $N_{\text{opt}} \propto C^{0.73}$: grow models much faster than data. Hoffmann et al. (2022, Chinchilla) fit
+**The idea in one sentence.** Loss falls as a smooth power law in model size and data, and for a fixed training budget there is an optimal split between the two, about 20 tokens per parameter, but models that will serve a lot of traffic should be smaller and trained on far more data than that.
+
+**Building intuition.** With a fixed compute budget $C \approx 6ND$ (Section 10), making the model bigger means feeding it fewer tokens, and vice versa. Too big a model on too little data is undertrained; too small a model on too much data has hit its capacity. Somewhere in the middle is the lowest loss.
+
+A worked example with the Chinchilla rule of about 20 tokens per parameter. Set $D = 20N$, so $C = 6N \times 20N = 120 N^2$. For Chinchilla's budget of about $5.76 \times 10^{23}$ FLOPs, $N = \sqrt{5.76 \times 10^{23} / 120} \approx 69\text{B}$ parameters and $D \approx 1.4\text{T}$ tokens, which is the actual Chinchilla configuration (70B, 1.4T tokens).
+
+**Kaplan versus Chinchilla.** Kaplan et al. (2020) fit $L(N) \propto N^{-0.076}$, $L(D) \propto D^{-0.095}$ and concluded that for fixed compute, $N_{\text{opt}} \propto C^{0.73}$: grow models much faster than data. Here $L$ is the loss, $N$ the parameter count and $D$ the number of tokens. Hoffmann et al. (2022, Chinchilla) fit
 
 $$
 L(N, D) = E + \frac{A}{N^{\alpha}} + \frac{B}{D^{\beta}}
 $$
 
-(their parametric fit: $E \approx 1.69$, $\alpha \approx 0.34$, $\beta \approx 0.28$) and, minimising under $C = 6ND$, found $N_{\text{opt}} \propto C^{a}$, $D_{\text{opt}} \propto C^{b}$ with $a \approx b \approx 0.5$, i.e. about 20 tokens per parameter. Chinchilla (70B, 1.4T tokens) beat Gopher (280B, 300B tokens) at equal compute. Differences in Kaplan's setup that explain the discrepancy include a learning-rate schedule not tuned to each run's length, small models, and counting non-embedding parameters only (Porian et al., 2024, reconcile the two).
+Here $E$ is the irreducible loss (the entropy of text itself, which no model can beat), $A/N^{\alpha}$ is the penalty for a finite model, and $B/D^{\beta}$ the penalty for finite data. Their parametric fit gives $E \approx 1.69$, $\alpha \approx 0.34$, $\beta \approx 0.28$. Minimising this loss under $C = 6ND$, they found $N_{\text{opt}} \propto C^{a}$, $D_{\text{opt}} \propto C^{b}$ with $a \approx b \approx 0.5$, i.e. about 20 tokens per parameter: double the compute, and you should grow both model and data by about $\sqrt{2}$.
 
-Compute-optimal is optimal for *training* compute only. A model that will serve trillions of tokens should be smaller and over-trained (Sardana et al., 2023, *Beyond Chinchilla-Optimal*). Llama 3 8B saw about 15T tokens, nearly 2,000 tokens per parameter. For our team: the embedding or ranking model that runs on every query should be over-trained far beyond Chinchilla; the offline teacher that labels data once can be closer to compute-optimal.
+Chinchilla (70B, 1.4T tokens) beat Gopher (280B, 300B tokens) at equal compute.
 
-### Emergence and in-context learning
+**Why Kaplan was off.** Differences in Kaplan's setup that explain the discrepancy include a learning-rate schedule not tuned to each run's length (so shorter runs looked worse than they should), small models, and counting non-embedding parameters only (Porian et al., 2024, reconcile the two).
 
-Wei et al. (2022) catalogued abilities that appear abruptly with scale. Schaeffer et al. (2023, *Are Emergent Abilities of Large Language Models a Mirage?*) argued much of that abruptness comes from discontinuous metrics like exact match; under continuous metrics (token edit distance, log-likelihood of the correct answer) improvement is smooth. The defensible position: per-token loss scales smoothly; task metrics that require many tokens to be simultaneously right can look sharp; some genuine threshold behaviour may exist, but you should forecast with continuous proxies.
+**Training-optimal is not serving-optimal.** Compute-optimal is optimal for *training* compute only. A model that will serve trillions of tokens should be smaller and over-trained (Sardana et al., 2023, *Beyond Chinchilla-Optimal*): extra training compute is paid once, while a smaller model saves inference compute on every request forever. Llama 3 8B saw about 15T tokens, nearly 2,000 tokens per parameter, about 100 times the Chinchilla ratio.
 
-In-context learning mechanisms: Olsson et al. (2022, *In-context Learning and Induction Heads*) identified **induction heads**, a two-head circuit (a previous-token head in an earlier layer plus a head that matches the current token to earlier occurrences and copies what followed), forming during a sharp phase change in training coinciding with the jump in ICL ability. Other lenses: ICL as implicit Bayesian inference over latent concepts (Xie et al., 2022), ICL as gradient descent implemented in the forward pass for linear regression (von Oswald et al., 2023), and the empirical finding that demonstration *format* and label space matter more than label correctness (Min et al., 2022). None is a complete theory.
+The decision below summarises how to pick the ratio for a model on our team.
 
-### State space models versus attention
+```mermaid
+flowchart TD
+    A[new model to train] --> B[how often will it run?]
+    B -->|every query, online| C[over-train a small model far beyond 20 tokens per parameter]
+    B -->|once, offline labelling| D[stay close to compute-optimal]
+    C --> E[lower serving cost per query]
+    D --> F[lowest training cost for a given quality]
+```
 
-An SSM layer maps a sequence through a linear recurrence:
+**Why it matters in practice.** For our team: the embedding or ranking model that runs on every query should be over-trained far beyond Chinchilla; the offline teacher that labels data once can be closer to compute-optimal. [Chapter 18](./18_llm_training_and_alignment.md) covers the training recipes and [Chapter 8](./08_cross_encoders_late_interaction_and_distillation.md) the teacher-student distillation that uses those offline teachers.
+
+### 16. Emergence and in-context learning
+
+**The idea in one sentence.** Abilities that seem to switch on suddenly at some scale often reflect all-or-nothing metrics laid over smooth underlying improvement, and in-context learning is partly explained by specific circuits such as induction heads, though no single theory covers it.
+
+**Building intuition.** Suppose a task is graded by exact match on a 10-token answer, and the model gets each token right independently with probability $p$. The chance of a perfect answer is $p^{10}$:
+
+| Per-token accuracy $p$ | Exact-match rate $p^{10}$ |
+| --- | --- |
+| 0.80 | 0.11 |
+| 0.90 | 0.35 |
+| 0.95 | 0.60 |
+| 0.99 | 0.90 |
+
+Per-token accuracy climbs gently from 0.80 to 0.99, but the task metric jumps from 11% to 90%. Plotted against model size on a log axis, that looks like an ability "emerging", even though nothing sudden happened inside the model.
+
+**The debate.** Wei et al. (2022) catalogued abilities that appear abruptly with scale. Schaeffer et al. (2023, *Are Emergent Abilities of Large Language Models a Mirage?*) argued much of that abruptness comes from discontinuous metrics like exact match; under continuous metrics (token edit distance, log-likelihood of the correct answer) improvement is smooth.
+
+The defensible position:
+
+- Per-token loss scales smoothly.
+- Task metrics that require many tokens to be simultaneously right can look sharp.
+- Some genuine threshold behaviour may exist.
+- You should forecast with continuous proxies.
+
+**In-context learning mechanisms.** In-context learning (ICL) is a model's ability to pick up a task from examples in the prompt, with no weight updates. Olsson et al. (2022, *In-context Learning and Induction Heads*) identified **induction heads**, a two-head circuit:
+
+1. A **previous-token head** in an earlier layer writes into each position "the token before me was X".
+2. An **induction head** in a later layer matches the current token to earlier occurrences of that same token and copies what followed.
+
+So given "... Harry Potter ... Harry", the induction head finds the earlier "Harry", sees that "Potter" came next, and boosts "Potter". These heads form during a sharp phase change in training, coinciding with the jump in ICL ability.
+
+The diagram traces the circuit on that example.
+
+```mermaid
+flowchart LR
+    A[earlier tokens: Harry Potter] --> B[previous-token head tags Potter as following Harry]
+    C[current token: Harry] --> D[induction head searches for earlier Harry]
+    B --> D
+    D --> E[copy what followed: Potter]
+    E --> F[raise the logit for Potter]
+```
+
+**Other lenses.**
+
+- ICL as implicit Bayesian inference over latent concepts (Xie et al., 2022): the prompt narrows down which "document type" the model thinks it is continuing.
+- ICL as gradient descent implemented in the forward pass for linear regression (von Oswald et al., 2023).
+- The empirical finding that demonstration *format* and label space matter more than label correctness (Min et al., 2022): random labels on the demonstrations hurt surprisingly little.
+
+None is a complete theory.
+
+**Why it matters in practice.** When you plan a model-size step-up for a search or ranking task, do not wait for a capability to "emerge". Track a continuous proxy such as the log-likelihood of the correct answer across sizes and extrapolate it.
+
+### 17. State space models versus attention
+
+**The idea in one sentence.** A state space model (SSM) summarises the whole past in a fixed-size state that it updates token by token, which makes inference cheap but means it cannot recall arbitrary earlier tokens exactly the way attention can.
+
+**Building intuition.** Attention keeps a full transcript (the KV cache) and re-reads it for every new token. An SSM keeps running notes of fixed length and rewrites them as each token arrives. Notes are cheap to carry, but anything not written into them is gone.
+
+A worked example with a 1-D state. Take $\bar{A} = 0.9$, $\bar{B} = 1$, $C = 1$, and inputs $x = (1, 0, 0)$. Then $h_1 = 1$, $h_2 = 0.9$, $h_3 = 0.81$: the first token's influence fades by 10% per step. After 50 steps it is $0.9^{50} \approx 0.005$, nearly gone. A real SSM has a much larger state and learned decay rates, but the principle is the same: memory is a decaying, compressed summary.
+
+**The formula.** An SSM layer maps a sequence through a linear recurrence:
 
 $$
 h_t = \bar{A} h_{t-1} + \bar{B} x_t, \qquad y_t = C h_t
 $$
 
-S4-style models use time-invariant $\bar{A}, \bar{B}, C$, so the layer is a long convolution trainable in parallel. Mamba (Gu and Dao, 2023) makes $\Delta$, $B$, $C$ functions of the input (selection), which breaks the convolution view but is trained with a hardware-aware parallel scan. Inference is $O(1)$ memory per token: a fixed-size state instead of a growing KV cache. Mamba-2 (Dao and Gu, 2024) shows a duality between a restricted SSM and a form of linear attention, enabling matmul-friendly kernels.
+Here $x_t$ is the input at step $t$, $h_t$ is the hidden state, $y_t$ is the output, $\bar{A}$ controls how the state decays and mixes, $\bar{B}$ controls how input is written into the state, and $C$ reads the output from the state. The bars indicate that $\bar{A}$ and $\bar{B}$ are discretised from continuous-time parameters using a step size $\Delta$.
 
-The weakness is fundamental: a fixed-size state is a lossy compression of the past. Tasks that require exact retrieval of arbitrary earlier tokens (associative recall, copying long strings) favour attention; Jelassi et al. (2024, *Repeat After Me*) prove and show transformers copy far better. The industry answer is hybrids: mostly SSM or linear-attention layers with a few full-attention layers (Jamba, several 2024 to 2025 models). For user-sequence modelling, where sequences are long, recency-weighted and noisy, SSM-style or linear-attention encoders are genuinely competitive; for retrieval-augmented generation, where exact lookup in context is the job, keep attention.
+**From S4 to Mamba.**
 
-### Tokenisation
+- S4-style models use time-invariant $\bar{A}, \bar{B}, C$, so the layer is a long convolution trainable in parallel.
+- Mamba (Gu and Dao, 2023) makes $\Delta$, $B$, $C$ functions of the input (selection), so the model can decide per token what to write and what to forget. This breaks the convolution view, but it is trained with a hardware-aware parallel scan.
+- Inference is $O(1)$ memory per token: a fixed-size state instead of a growing KV cache.
+- Mamba-2 (Dao and Gu, 2024) shows a duality between a restricted SSM and a form of linear attention, enabling matmul-friendly kernels.
 
-- **BPE** (Sennrich et al., 2016): start from characters, repeatedly merge the most frequent adjacent pair. Deterministic greedy encoding by merge order.
-- **Byte-level BPE** (GPT-2 onward): base alphabet is the 256 bytes, so there is no unknown token and any string round-trips; Unicode-heavy scripts pay in length.
-- **WordPiece** (BERT): like BPE but merges chosen by likelihood gain.
-- **Unigram LM** (Kudo, 2018): start from a large vocabulary, fit a unigram model by EM, prune pieces that least reduce likelihood; encoding is Viterbi over segmentations; supports sampling segmentations (subword regularisation). SentencePiece implements both BPE and unigram on raw text with whitespace as a symbol.
+**The fundamental weakness.** A fixed-size state is a lossy compression of the past. Tasks that require exact retrieval of arbitrary earlier tokens (associative recall, copying long strings) favour attention; Jelassi et al. (2024, *Repeat After Me*) prove and show transformers copy far better.
 
-Effects on retrieval that you will actually hit:
+**Trade-offs.**
 
-- **Identifiers and numbers**: SKUs, model numbers, phone numbers and prices fragment into arbitrary pieces ("B07XJ8C8F5" becomes six or more tokens whose boundaries shift with neighbours). Dense embedders blur them; exact-match intents need a lexical path or character-aware features.
-- **Fertility and truncation**: limits are in tokens, not characters. A 512-token limit covers about 380 English words but far fewer words in Thai, Hindi or Amharic under an English-heavy vocabulary; multilingual tail languages are silently truncated and pay more for every API call and cross-encoder pass.
+| Property | Attention | SSM such as Mamba |
+| --- | --- | --- |
+| Inference memory per sequence | Grows with length (KV cache) | Fixed-size state |
+| Compute per new token | Grows with context length | Constant |
+| Exact recall and copying | Strong | Weak, lossy state |
+| Training parallelism | Native | Parallel scan or convolution |
+
+**What the industry does.** The industry answer is hybrids: mostly SSM or linear-attention layers with a few full-attention layers (Jamba, several 2024 to 2025 models). For user-sequence modelling, where sequences are long, recency-weighted and noisy, SSM-style or linear-attention encoders are genuinely competitive (see [Chapter 13](./13_user_modeling_and_embeddings.md)); for retrieval-augmented generation, where exact lookup in context is the job, keep attention.
+
+### 18. Tokenisation
+
+**The idea in one sentence.** A tokenizer splits text into subword pieces from a fixed vocabulary, and its choices silently shape what retrieval models can match, how much text fits in a context window, and how much every call costs.
+
+**Building intuition.** A worked BPE example. Take a toy corpus with word counts: "hug" 10, "pug" 5, "pun" 12, "bun" 4, "hugs" 5. Start from characters and count adjacent pairs:
+
+- u+g appears in hug, pug and hugs: $10 + 5 + 5 = 20$.
+- p+u: $5 + 12 = 17$. u+n: $12 + 4 = 16$. h+u: $10 + 5 = 15$.
+
+The most frequent pair is u+g, so merge it into a new symbol "ug". Recount: u+n is now top with 16 (h+ug is 15, p+u is 12), so merge "un" next. Repeat until the vocabulary reaches its target size. Encoding new text applies the learned merges in the same order.
+
+**The main algorithms.**
+
+- **BPE** (byte-pair encoding, Sennrich et al., 2016): start from characters, repeatedly merge the most frequent adjacent pair. Deterministic greedy encoding by merge order.
+- **Byte-level BPE** (GPT-2 onward): base alphabet is the 256 bytes, so there is no unknown token and any string round-trips; Unicode-heavy scripts pay in length, because one character can be several bytes.
+- **WordPiece** (BERT): like BPE but merges chosen by likelihood gain rather than raw frequency.
+- **Unigram LM** (Kudo, 2018): start from a large vocabulary, fit a unigram model by EM, prune pieces that least reduce likelihood; encoding is Viterbi over segmentations (picking the most probable split); supports sampling segmentations (subword regularisation). SentencePiece implements both BPE and unigram on raw text with whitespace as a symbol.
+
+| Method | How the vocabulary is built | Encoding | Notable property |
+| --- | --- | --- | --- |
+| BPE | Greedy merges by frequency | Apply merges in order | Deterministic |
+| Byte-level BPE | Same, over 256 bytes | Same | No unknown token |
+| WordPiece | Merges by likelihood gain | Greedy longest match | BERT family |
+| Unigram LM | Prune a large vocabulary by EM | Viterbi | Can sample segmentations |
+
+**Effects on retrieval that you will actually hit.**
+
+- **Identifiers and numbers**: SKUs, model numbers, phone numbers and prices fragment into arbitrary pieces ("B07XJ8C8F5" becomes six or more tokens whose boundaries shift with neighbours). Dense embedders blur them; exact-match intents need a lexical path or character-aware features (see [Chapter 5](./05_lexical_and_learned_sparse_retrieval.md)).
+- **Fertility and truncation**: fertility is the average number of tokens per word. Limits are in tokens, not characters. A 512-token limit covers about 380 English words (about 1.35 tokens per word) but far fewer words in Thai, Hindi or Amharic under an English-heavy vocabulary; multilingual tail languages are silently truncated and pay more for every API call and cross-encoder pass.
 - **Late interaction storage**: ColBERT-style indexes store one vector per token, so tokenizer fertility directly multiplies index size.
-- **Generative retrieval**: docid tokens (semantic IDs) are added to the vocabulary; their embedding initialisation and how they interact with BPE of the original text matter.
-- **Train/serve skew**: a different normaliser (lowercasing, NFKC, accent stripping) at serving than training is a classic silent regression.
+- **Generative retrieval**: docid tokens (semantic IDs) are added to the vocabulary; their embedding initialisation and how they interact with BPE of the original text matter (see [Chapter 9](./09_generative_retrieval.md)).
+- **Train/serve skew**: a different normaliser (lowercasing, NFKC, accent stripping) at serving than training is a classic silent regression: the model sees token sequences it never trained on, and nothing errors out.
 
-### Encoder, decoder, encoder-decoder for retrieval
+**A common confusion.** "Context length" and "document length" are measured in different units. Always convert with the fertility of *your* tokenizer on *your* languages before promising that a document fits.
+
+### 19. Encoder, decoder, encoder-decoder for retrieval
+
+**The idea in one sentence.** Encoders see the whole input in both directions and are cheap, decoders see only the past and are expensive but strong, and encoder-decoders sit between, so the right choice depends on your latency budget and task.
+
+**Building intuition.** Take the input "bank of the river". In an encoder, the vector for "bank" has already seen "river", so it can mean the riverbank. In a decoder with causal attention, the vector for "bank" was computed before "river" existed and could mean a financial bank. Only the last token's vector has read the whole input. That single fact drives the pooling choices below.
+
+**The three families.**
 
 - **Encoder-only** (BERT, RoBERTa, XLM-R, ModernBERT): bidirectional attention, natural pooling (CLS or mean), cheap per token. Default for bi-encoders and cross-encoders under tight latency.
-- **Decoder-only** (Llama, Mistral, Qwen): causal attention means early tokens never see later ones, so mean pooling under-represents the end and the first-token state knows nothing. Use last-token (EOS) pooling, or convert to bidirectional attention with a short adaptation phase (LLM2Vec, BehnamGhader et al., 2024). Decoder embedders (E5-Mistral, NV-Embed) top MTEB but cost 10x to 50x more per token than a base-size encoder. As rerankers, decoders work pointwise (score from a token logit, e.g. RankLLaMA), pairwise, or listwise (RankGPT-style permutation generation).
+- **Decoder-only** (Llama, Mistral, Qwen): causal attention means early tokens never see later ones, so mean pooling under-represents the end and the first-token state knows nothing about the rest. Use last-token (EOS) pooling, or convert to bidirectional attention with a short adaptation phase (LLM2Vec, BehnamGhader et al., 2024). Decoder embedders (E5-Mistral, NV-Embed) top MTEB but cost 10x to 50x more per token than a base-size encoder. As rerankers, decoders work pointwise (score from a token logit, e.g. RankLLaMA), pairwise, or listwise (RankGPT-style permutation generation).
 - **Encoder-decoder** (T5): natural for generative retrieval (DSI: encode query, decode docid), and for monoT5-style rerankers that score via the probability of a "true" token. The encoder alone (Sentence-T5, GTR) makes strong embedders.
 
-The choice is a cost-quality frontier, not a fashion statement. More in Q17.15.
+| Family | Attention | Pooling for embeddings | Typical retrieval role | Relative cost |
+| --- | --- | --- | --- | --- |
+| Encoder-only | Bidirectional | CLS or mean | Bi-encoders, cross-encoders under tight latency | Lowest |
+| Decoder-only | Causal | Last token, or adapt to bidirectional | Top MTEB embedders, pointwise, pairwise, listwise rerankers | 10x to 50x a base encoder |
+| Encoder-decoder | Bidirectional encoder, causal decoder | Encoder mean | Generative retrieval, monoT5 rerankers, GTR embedders | Middle |
+
+The decision tree below is a reasonable starting point.
+
+```mermaid
+flowchart TD
+    A[retrieval component to build] --> B[what is the job?]
+    B -->|embed queries and documents| C[latency budget tight?]
+    C -->|yes| D[encoder-only bi-encoder]
+    C -->|no, quality first| E[decoder embedder with last-token pooling]
+    B -->|rerank a short list| F[encoder cross-encoder or decoder pointwise or listwise reranker]
+    B -->|map query to docid| G[encoder-decoder generative retrieval]
+```
+
+**Why it matters in practice.** The choice is a cost-quality frontier, not a fashion statement. A common pattern is a decoder model as the offline teacher and an encoder as the online student (see [Chapter 6](./06_bi_encoders_and_contrastive_learning.md) and [Chapter 8](./08_cross_encoders_late_interaction_and_distillation.md)). More in Q17.15.
+
+### Key takeaways
+
+- The residual stream is the central object: attention moves information between positions, the FFN transforms it within a position and holds over 80% of non-embedding parameters, and pre-norm keeps a clean gradient path.
+- Dividing attention logits by $\sqrt{d_k}$ keeps softmax out of saturation at initialisation only; QK-norm or soft-capping handle growth during training.
+- KV cache bytes per token $= 2 \times n_{\text{layers}} \times n_{kv} \times d_h \times b$, which is 320 KiB for a 70B GQA model; it sets max batch, throughput and cost, which is why GQA and MLA exist.
+- RoPE encodes relative position through rotations; extending context means rescaling the slow pairs (PI, NTK, YaRN) plus long-context training, and must be checked with retrieval probes such as RULER, not perplexity.
+- Training costs about $6ND$ FLOPs; Chinchilla-optimal is about 20 tokens per parameter, but models served on every query should be far over-trained.
+- FlashAttention is exact and IO-aware: tiling plus online softmax removes the $N^2$ memory and most HBM traffic without changing FLOPs.
+- MoE saves FLOPs, not memory, and lives or dies on load balancing and all-to-all bandwidth; SSMs save memory but lose exact recall, so hybrids keep some attention.
+- Tokenisation and architecture family quietly shape retrieval quality and cost: identifiers fragment, fertility varies by language, and decoders cost 10x to 50x more than encoders per token.
 
 ## Question bank
 

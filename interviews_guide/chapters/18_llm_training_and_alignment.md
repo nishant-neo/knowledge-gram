@@ -31,7 +31,17 @@ The thing nobody tells you: in post-training, the dataset is the model. Teams sp
 
 ## Primer: what you must own
 
-### The pipeline at a glance
+This primer walks through how a large language model is built, from raw web pages to an aligned assistant or an embedding model. It starts with the overall pipeline, then covers pretraining data, training stability, parallelism and memory, and then the post-training stages: supervised fine-tuning, parameter-efficient fine-tuning, reward models and RLHF, DPO and its variants, and RL with verifiable rewards. It closes with reward hacking, synthetic data, evaluation, turning LLMs into embedders, and continued pretraining for a domain. Each section opens with the idea in one sentence, builds intuition with a small worked example, and only then introduces the formulas, with every symbol defined.
+
+### 1. The pipeline at a glance
+
+**The idea in one sentence.** An LLM is trained in a sequence of stages, and each stage has its own objective, its own kind of data and its own typical way of going wrong.
+
+**Building intuition.** Think of training a doctor. Years of broad reading build general knowledge (pretraining). A specialisation year focuses on one field (continued pretraining). Supervised residency teaches the expected format of a consultation by copying good examples (supervised fine-tuning). Feedback from senior doctors about which of two consultations was better shapes judgement (preference optimisation). Exams with objectively right answers sharpen reasoning (RL with verifiable rewards). Finally, board exams and audits check the result (evaluation and red teaming).
+
+A rough sense of scale makes the differences concrete. Pretraining consumes trillions of tokens. Supervised fine-tuning (SFT) uses tens of thousands to millions of demonstrations. Preference data is often in the tens to hundreds of thousands of pairs. So the later stages use a tiny fraction of the data but have an outsized effect on behaviour, because they reshape what the model already knows rather than teaching it new facts.
+
+The diagram below shows the full pipeline, including the side branch that turns a generator into an embedding model.
 
 ```mermaid
 flowchart LR
@@ -46,47 +56,201 @@ flowchart LR
     SFT --> EMB[contrastive adaptation to embedder]
 ```
 
-Each stage has a different objective, a different data regime and a different failure mode. Pretraining learns knowledge and skills from trillions of tokens with next-token prediction. Continued pretraining shifts the distribution (domain, length). SFT teaches format and instruction following from tens of thousands to millions of demonstrations. Preference optimisation shifts the policy toward what humans or judges prefer. RL with verifiable rewards improves reasoning where correctness can be checked. Contrastive adaptation turns a generator into an embedder.
+**What each stage does.**
 
-### Pretraining data
+| Stage | Objective | Data regime | What it teaches |
+| --- | --- | --- | --- |
+| Pretraining | Next-token prediction | Trillions of tokens of web, code, books | Knowledge and skills |
+| Continued pretraining | Next-token prediction | Domain or long-context text | Shifts the distribution: domain, length |
+| SFT | Next-token loss on responses | Tens of thousands to millions of demonstrations | Format and instruction following |
+| Preference optimisation | Prefer chosen over rejected | Human or judge comparisons | Shifts the policy toward what humans or judges prefer |
+| RL with verifiable rewards | Maximise checker reward | Prompts with checkable answers | Improves reasoning where correctness can be checked |
+| Contrastive adaptation | InfoNCE-style contrastive loss | Query-document pairs | Turns a generator into an embedder |
 
-The quality of a pretrained model is dominated by data. A modern web pipeline:
+**Why it matters in practice.** When something is wrong with a model, the first diagnostic question is "which stage caused it?". Missing facts usually point to pretraining data. A model that rambles or ignores the chat format points to SFT. A model that is sycophantic or verbose often points to preference optimisation. Knowing the stage tells you which data and which knobs to change.
 
-1. **Extraction**: HTML to text (main-content extraction beats naive tag stripping by a wide margin in downstream ablations).
-2. **Language identification**: fastText-style classifiers with per-language thresholds.
-3. **Heuristic filters**: document length, mean word length, symbol-to-word ratio, fraction of lines ending in punctuation, repeated n-gram fractions (Gopher-style rules), boilerplate and "lorem ipsum" patterns.
-4. **Deduplication**: URL dedup, exact dedup (hashing, or suffix-array exact-substring removal; Lee et al., 2022, *Deduplicating Training Data Makes Language Models Better*), and near-dedup with MinHash LSH.
-5. **Quality classification**: a classifier trained to separate reference-quality text (curated sources, or LLM-annotated "educational value" as in FineWeb-Edu, Penedo et al., 2024; or DCLM's fastText classifier, Li et al., 2024) from random web. Keep the top fraction.
-6. **Safety and privacy**: toxicity filters, PII scrubbing.
-7. **Decontamination**: remove documents overlapping evaluation sets (n-gram overlap).
-8. **Mixture**: proportions of web, code, math, books, papers, multilingual; tuned via small-scale ablations, regression over proxy runs, or methods like DoReMi (Xie et al., 2023) that optimise domain weights with a small proxy model.
-9. **Annealing**: in the final phase, upweight the highest-quality and task-relevant sources while the learning rate decays; cheap and strikingly effective.
+### 2. Pretraining data
 
-#### MinHash LSH in one derivation
+**The idea in one sentence.** The quality of a pretrained model is dominated by its data, so most of the engineering effort goes into turning raw web crawls into a clean, deduplicated, well-balanced mixture.
 
-For shingle sets $A$, $B$ and a random permutation (hash) $h$, $\Pr[\min h(A) = \min h(B)] = J(A, B)$, the Jaccard similarity. Use $n = b \cdot r$ hashes split into $b$ bands of $r$ rows; two documents become candidates if any band matches entirely:
+**Building intuition.** Imagine a crawl of 100 pages. A handful are navigation menus or cookie banners, a few are in the wrong language, a dozen are spammy keyword lists, twenty are copies or near-copies of other pages, and only a fraction would teach a reader anything. If you train on all 100 equally, the model spends most of its capacity memorising boilerplate and repeated text. A data pipeline is a series of filters, each removing one kind of junk, followed by decisions about how much of each source to keep.
+
+A toy funnel shows how quickly the numbers shrink. Start with 100 documents. Extraction and language identification keep 70. Heuristic filters keep 45. Deduplication keeps 30. A quality classifier that keeps the top third leaves 10. Real pipelines often discard the large majority of raw crawl tokens in a similar way.
+
+The diagram below shows the order of the stages in a modern web pipeline.
+
+```mermaid
+flowchart TD
+    A[raw HTML crawl] --> B[main-content extraction]
+    B --> C[language identification]
+    C --> D[heuristic filters]
+    D --> E[URL, exact and near dedup]
+    E --> F[quality classifier keeps top fraction]
+    F --> G[toxicity and PII filtering]
+    G --> H[decontamination against eval sets]
+    H --> I[mixture weights across sources]
+    I --> J[annealing on best data at end]
+```
+
+**The stages, one by one.** A modern web pipeline:
+
+1. **Extraction**: HTML to text. Main-content extraction, which keeps the article body and drops menus and footers, beats naive tag stripping by a wide margin in downstream ablations (small training runs that compare one choice against another).
+2. **Language identification**: fastText-style classifiers with per-language thresholds. Thresholds differ per language because the classifier is more confident on some languages than others.
+3. **Heuristic filters**: document length, mean word length, symbol-to-word ratio, fraction of lines ending in punctuation, repeated n-gram fractions (Gopher-style rules), boilerplate and "lorem ipsum" patterns. Each rule is cheap and catches one recognisable kind of junk.
+4. **Deduplication**: URL dedup, exact dedup (hashing, or suffix-array exact-substring removal; Lee et al., 2022, *Deduplicating Training Data Makes Language Models Better*), and near-dedup with MinHash LSH (Section 3).
+5. **Quality classification**: a classifier trained to separate reference-quality text from random web. The "good" side can be curated sources, or LLM-annotated "educational value" as in FineWeb-Edu (Penedo et al., 2024), or the positives used by DCLM's fastText classifier (Li et al., 2024). Keep the top fraction.
+6. **Safety and privacy**: toxicity filters, PII scrubbing (removing personally identifiable information such as emails and phone numbers).
+7. **Decontamination**: remove documents overlapping evaluation sets, typically by n-gram overlap, so benchmark scores measure skill rather than memorisation.
+8. **Mixture**: proportions of web, code, math, books, papers and multilingual text. These are tuned via small-scale ablations, regression over proxy runs (fit a model that predicts downstream score from mixture weights), or methods like DoReMi (Xie et al., 2023) that optimise domain weights with a small proxy model.
+9. **Annealing**: in the final phase, upweight the highest-quality and task-relevant sources while the learning rate decays. It is cheap and strikingly effective, because the model is most sensitive to whatever it sees last while the learning rate shrinks.
+
+**A common confusion.** "More data is always better" is not true at fixed compute. Removing duplicates and low-quality pages reduces token count but usually improves downstream quality, because each remaining token teaches more.
+
+### 3. Near-duplicate detection with MinHash LSH
+
+**The idea in one sentence.** MinHash compresses each document into a short signature whose agreement rate estimates how similar two documents are, and LSH banding finds likely near-duplicates without comparing every pair.
+
+**Building intuition.** Comparing every pair of a billion documents is about $5 \times 10^{17}$ comparisons, which is impossible. Instead, break each document into **shingles** (overlapping word n-grams) and measure similarity as the **Jaccard similarity**: the size of the overlap divided by the size of the union.
+
+Take two tiny documents with shingle sets $A = \{a, b, c, d\}$ and $B = \{b, c, d, e\}$. They share 3 shingles out of 5 distinct ones, so $J(A, B) = 3/5 = 0.6$.
+
+Now apply a random hash to every shingle and keep only the smallest hash value in each set. The minimum of the union is equally likely to be any of the 5 shingles. The two sets have the same minimum exactly when that shingle is one of the 3 shared ones, which happens with probability $3/5$. So the chance that two MinHash values agree equals the Jaccard similarity. Repeat with many hash functions and the fraction of agreements estimates $J$.
+
+**The formulas.** For shingle sets $A$, $B$ and a random permutation (hash) $h$:
+
+$$
+\Pr[\min h(A) = \min h(B)] = J(A, B)
+$$
+
+Here $\min h(A)$ is the smallest hash value over the shingles of $A$, and $J(A, B) = \lvert A \cap B \rvert / \lvert A \cup B \rvert$ is the Jaccard similarity.
+
+To find candidates without comparing all pairs, use $n = b \cdot r$ hashes split into $b$ bands of $r$ rows each. Hash each band as a whole into a bucket. Two documents become candidates if any band matches entirely:
 
 $$
 \Pr[\text{candidate}] = 1 - \left(1 - s^{r}\right)^{b}
 $$
 
-an S-curve in $s = J$ with threshold near $(1/b)^{1/r}$. With $b = 14$, $r = 8$ (112 hashes), the threshold is about $0.72$: pairs at Jaccard $0.8$ become candidates with probability about $0.92$, pairs at $0.5$ with about $0.05$. Choose $b$ and $r$ by the precision-recall you want, then verify candidates exactly or cluster them.
+Here $s = J$ is the true Jaccard similarity. Step by step: one band matches only if all $r$ rows match, probability $s^r$. A band fails with probability $1 - s^r$. All $b$ bands fail with probability $(1 - s^r)^b$. So at least one band matches with probability one minus that.
 
-Production note: aggressive dedup across the whole corpus can *hurt* if it removes high-quality, frequently quoted text and leaves low-quality unique pages; some pipelines dedup within crawl snapshots rather than globally for that reason. Ablate.
+This is an S-curve in $s$ with a threshold near $(1/b)^{1/r}$. Below the threshold, documents almost never become candidates; above it, they almost always do.
 
-### Training stability
+**Worked numbers.** With $b = 14$, $r = 8$ (112 hashes), the threshold is $(1/14)^{1/8} \approx 0.72$.
 
-Large runs fail in a few recognisable ways:
+| Jaccard $s$ | $s^8$ | Probability of candidate |
+| --- | --- | --- |
+| 0.5 | 0.0039 | about 0.05 |
+| 0.6 | 0.0168 | about 0.21 |
+| 0.8 | 0.168 | about 0.92 |
 
-- **Loss spikes**: sudden jumps, sometimes recovering, sometimes diverging. Causes include bad data batches, attention logit growth (entropy collapse), output-logit drift, and Adam updates that become huge when the second-moment estimate for rarely-updated parameters (rare-token embeddings) is tiny and then a large gradient arrives.
-- **Mitigations**: gradient clipping (global norm 1.0); $\beta_2 = 0.95$ instead of $0.999$ so the second moment adapts faster; QK-norm; **z-loss** on the output softmax, $\mathcal{L}_z = 10^{-4} \cdot \log^2 Z$ where $Z = \sum_i e^{z_i}$, which keeps the log-partition near zero (used in PaLM); fp32 softmax and norms; weight decay; warmup; lower LR. Operational: on a spike, rewind to a checkpoint a few hundred steps earlier and skip the offending data window (PaLM did this). Keep checkpoints frequent.
-- **Precision**: bf16 has fp32's exponent range so loss scaling is unnecessary; fp8 training needs per-tensor or per-block scaling and careful handling of outliers.
+So pairs at Jaccard $0.8$ become candidates with probability about $0.92$, and pairs at $0.5$ with about $0.05$. Our toy pair at $0.6$ is caught about one time in five. Choose $b$ and $r$ by the precision-recall you want: more bands raise recall, more rows per band raise precision. Then verify candidates exactly or cluster them.
 
-**$\mu$P** (Yang et al., 2022, *Tensor Programs V*): a parametrisation (initialisation scales, per-layer learning rates, output multiplier, attention $1/d$ scaling) under which optimal hyperparameters are approximately invariant to width. Tune LR and init on a 40M-parameter proxy, transfer to the big model. The alternative, used by many labs, is fitting empirical scaling rules for LR and batch size across small runs. Both beat guessing.
+The diagram below shows the flow from documents to duplicate clusters.
 
-**Learning-rate schedules.** Cosine decay to about 10% of peak requires knowing the total steps in advance; stop early and you are mid-schedule with a suboptimal model. **Warmup-stable-decay (WSD)** holds LR constant after warmup and decays sharply over the final 10% to 20% (Hu et al., 2024, MiniCPM; Hägele et al., 2024). It matches cosine at the end, lets you branch decayed checkpoints from the stable phase for scaling studies at many durations from one run, and makes continued training natural: resume from a pre-decay checkpoint.
+```mermaid
+flowchart LR
+    A[document] --> B[word n-gram shingles]
+    B --> C[112 MinHash values]
+    C --> D[14 bands of 8 rows]
+    D --> E[bucket per band]
+    E -->|any band collides| F[candidate pair]
+    F --> G[exact Jaccard check or clustering]
+```
 
-### Parallelism and memory
+**Production note.** Aggressive dedup across the whole corpus can *hurt* if it removes high-quality, frequently quoted text and leaves low-quality unique pages. Some pipelines dedup within crawl snapshots rather than globally for that reason. Ablate.
+
+### 4. Training stability: loss spikes and their fixes
+
+**The idea in one sentence.** Large training runs fail in a few recognisable ways, mostly sudden loss spikes, and a standard toolkit of optimiser settings, normalisation tricks and operational habits keeps them under control.
+
+**Building intuition.** Picture a run that has been training smoothly for weeks. Suddenly the loss jumps. Sometimes it recovers within a few hundred steps; sometimes it diverges and the run is lost. Because a large run costs millions of GPU hours, preventing and recovering from spikes is a core skill.
+
+**What causes loss spikes.**
+
+- Bad data batches, such as a long run of garbage or repeated tokens.
+- Attention logit growth: query-key dot products grow so large that the attention softmax becomes nearly one-hot, called **entropy collapse**.
+- Output-logit drift: the final-layer logits slowly grow in magnitude.
+- Adam updates that become huge when the second-moment estimate for rarely-updated parameters (for example, rare-token embeddings) is tiny and then a large gradient arrives.
+
+**A worked example of the Adam failure.** Adam divides the running mean of gradients $m$ by the square root of the running mean of squared gradients $v$. Consider a rare-token embedding whose gradient has been zero for a long time, so $m \approx 0$ and $v \approx 0$. Then a gradient $g$ arrives. After one step (ignoring bias correction), $m = (1 - \beta_1) g$ and $v = (1 - \beta_2) g^2$, so the update is proportional to
+
+$$
+\frac{m}{\sqrt{v}} = \frac{(1 - \beta_1)\, g}{\sqrt{1 - \beta_2}\, \lvert g \rvert}
+$$
+
+Here $\beta_1$ and $\beta_2$ are the decay rates of the first and second moment averages. With $\beta_1 = 0.9$ and $\beta_2 = 0.999$, this ratio is $0.1 / 0.0316 \approx 3.2$, more than three times the typical steady-state step size. With $\beta_2 = 0.95$, it is $0.1 / 0.224 \approx 0.45$. A smaller $\beta_2$ lets the second moment adapt faster, so a sudden gradient does not produce an outsized update. This is why large-model recipes use $\beta_2 = 0.95$.
+
+The diagram below links the main causes to the corresponding mitigations.
+
+```mermaid
+flowchart LR
+    A[bad data batch] --> M1[rewind and skip data window]
+    B[attention logit growth] --> M2[QK-norm]
+    C[output logit drift] --> M3[z-loss on output softmax]
+    D[tiny Adam second moment] --> M4[beta2 0.95 and gradient clipping]
+    M1 --> S[stable run]
+    M2 --> S
+    M3 --> S
+    M4 --> S
+```
+
+**Mitigations.**
+
+- Gradient clipping to a global norm of 1.0.
+- $\beta_2 = 0.95$ instead of $0.999$ so the second moment adapts faster.
+- **QK-norm**: normalise queries and keys before their dot product, so attention logits cannot grow without bound.
+- **z-loss** on the output softmax (used in PaLM):
+
+$$
+\mathcal{L}_z = 10^{-4} \cdot \log^2 Z, \qquad Z = \sum_i e^{z_i}
+$$
+
+Here $z_i$ are the output logits and $Z$ is the softmax normaliser (the partition function). The loss keeps the log-partition $\log Z$ near zero, which stops logits drifting upward together. For example, logits $(2, 1, 0)$ give $Z = 11.11$, $\log Z = 2.41$ and a z-loss of $10^{-4} \times 5.8 = 0.00058$. Shift all logits up by 10 and the softmax probabilities are unchanged, but $\log Z = 12.41$ and the z-loss rises to about $0.0154$, so the penalty pushes the logits back down.
+
+- fp32 softmax and norms, weight decay, warmup, and a lower learning rate.
+- **Operational**: on a spike, rewind to a checkpoint a few hundred steps earlier and skip the offending data window (PaLM did this). Keep checkpoints frequent.
+
+**Precision.** bf16 has fp32's exponent range (8 exponent bits), so loss scaling, which fp16 needs to avoid underflow, is unnecessary. fp8 training needs per-tensor or per-block scaling and careful handling of outliers, because its range is much narrower.
+
+### 5. Hyperparameter transfer and learning-rate schedules
+
+**The idea in one sentence.** You cannot afford to tune hyperparameters on the full model, so you tune on small proxies and transfer, and you choose a learning-rate schedule that does not lock you into a fixed training length.
+
+**Building intuition.** Suppose the best learning rate for a 40M-parameter model is $3 \times 10^{-3}$. Under standard parametrisation, the best learning rate for a model 100 times wider is different, and you have no cheap way to find it. $\mu$P changes how weights are initialised and scaled so that the same $3 \times 10^{-3}$ stays close to optimal as width grows.
+
+**$\mu$P** (Yang et al., 2022, *Tensor Programs V*) is a parametrisation (initialisation scales, per-layer learning rates, output multiplier, attention $1/d$ scaling instead of $1/\sqrt{d}$) under which optimal hyperparameters are approximately invariant to width. Here $d$ is the head dimension. Tune LR and initialisation on a 40M-parameter proxy, then transfer to the big model. The alternative, used by many labs, is fitting empirical scaling rules for LR and batch size across small runs. Both beat guessing.
+
+**Learning-rate schedules.** Cosine decay to about 10% of peak requires knowing the total number of steps in advance. If you stop early, you are mid-schedule with a suboptimal model, because the learning rate never decayed.
+
+**Warmup-stable-decay (WSD)** holds the LR constant after warmup and decays sharply over the final 10% to 20% of training (Hu et al., 2024, MiniCPM; Hägele et al., 2024). For a 100,000-step run, that means warmup, a flat phase until step 80,000 to 90,000, then a fast decay to the end.
+
+The diagram below shows how one WSD run yields several finished models.
+
+```mermaid
+flowchart LR
+    W[warmup] --> S1[stable LR phase]
+    S1 --> S2[stable LR phase continues]
+    S2 --> S3[stable LR phase continues]
+    S1 -->|branch| D1[short decay: model at 1x tokens]
+    S2 -->|branch| D2[short decay: model at 2x tokens]
+    S3 --> D3[final decay: model at 3x tokens]
+```
+
+**Why WSD is useful.**
+
+- It matches cosine at the end of training.
+- It lets you branch decayed checkpoints from the stable phase, giving scaling studies at many durations from one run.
+- It makes continued training natural: resume from a pre-decay checkpoint.
+
+| Schedule | Must know total steps | Can stop early cleanly | Continued training |
+| --- | --- | --- | --- |
+| Cosine to 10% of peak | Yes | No, mid-schedule | Awkward, need to re-warm |
+| WSD | No | Yes, add a short decay | Natural, resume pre-decay |
+
+### 6. Memory: where the bytes go
+
+**The idea in one sentence.** Training a model takes far more memory than storing it, because every parameter carries gradients and optimiser state, and every layer stores activations for the backward pass.
+
+**Building intuition.** A 7B-parameter model in bf16 is 14 GB on disk, which fits on one GPU. Training it with Adam needs about 112 GB just for weights, gradients and optimiser state, before any activations. The gap comes from the table below.
 
 **Memory per parameter, mixed-precision Adam:**
 
@@ -99,135 +263,453 @@ Large runs fail in a few recognisable ways:
 | Adam second moment, fp32 | 4 |
 | Total | 16 |
 
-A 70B model needs $1.12$ TB for these states before a single activation. Activations per layer per sequence (Korthikanti et al., 2022, *Reducing Activation Recomputation in Large Transformer Models*) are about $sbh(34 + 5as/h)$ bytes in 16-bit for sequence length $s$, micro-batch $b$, hidden $h$, heads $a$; FlashAttention removes the $5as/h$ term (no stored attention matrix). For $h = 8192$, $s = 4096$, $b = 1$: $34 \cdot 4096 \cdot 8192 \approx 1.1$ GB per layer, about 90 GB over 80 layers. Hence activation checkpointing (store layer inputs, recompute inside) and sequence parallelism.
+The fp32 master copy exists because tiny updates would be rounded away in bf16. A 70B model needs $70 \times 10^9 \times 16$ bytes $= 1.12$ TB for these states before a single activation.
 
-Parallelism dimensions:
+**Activations.** The backward pass needs intermediate results from the forward pass. Activations per layer per sequence (Korthikanti et al., 2022, *Reducing Activation Recomputation in Large Transformer Models*) are about
 
-- **Data parallel (DP)**: replicate the model, split the batch, all-reduce gradients. Memory unchanged.
+$$
+s\,b\,h\left(34 + \frac{5\,a\,s}{h}\right) \text{ bytes in 16-bit}
+$$
+
+Here $s$ is the sequence length, $b$ the micro-batch size, $h$ the hidden size and $a$ the number of attention heads. The $34$ term covers the linear layers, norms and so on; the $5as/h$ term is the stored attention matrix, which grows with $s^2$. FlashAttention removes the $5as/h$ term because it never stores the attention matrix.
+
+**Worked numbers.** For $h = 8192$, $s = 4096$, $b = 1$: $34 \cdot 4096 \cdot 8192 \approx 1.1$ GB per layer, about 90 GB over 80 layers. Without FlashAttention and with $a = 64$ heads, the extra term is $5 \cdot 64 \cdot 4096 / 8192 = 160$, so the per-layer cost would be $194 \cdot 4096 \cdot 8192 \approx 6.5$ GB, nearly six times more.
+
+Hence **activation checkpointing** (store only each layer's input, recompute the inside during the backward pass, trading about one extra forward pass of compute for memory) and **sequence parallelism** (Section 7).
+
+### 7. Parallelism: splitting the work across GPUs
+
+**The idea in one sentence.** Large models are trained by combining several ways of splitting work: across the batch, across the optimiser state, within each matrix, along the sequence, across layers and across experts.
+
+**Building intuition.** Think of a factory. You can build several identical production lines and give each a share of orders (data parallel). You can split one machine's job across workers standing side by side (tensor parallel). You can put stations in a row so each does a few steps and passes the part on (pipeline parallel). Each split has a different communication cost, so you place the chattiest split where the "corridors" are widest.
+
+**The parallelism dimensions.**
+
+- **Data parallel (DP)**: replicate the model, split the batch, all-reduce gradients. Memory per GPU is unchanged.
 - **ZeRO / FSDP** (Rajbhandari et al., 2020): shard states across $N_d$ data-parallel ranks. Stage 1 shards optimizer states: $4 + 12/N_d$ bytes per parameter. Stage 2 adds gradients: $2 + 14/N_d$. Stage 3 (FSDP full shard) adds parameters: $16/N_d$, at the cost of all-gathering each layer's weights before use in forward and backward, about 1.5x the communication of plain DP.
-- **Tensor parallel (TP)** (Megatron-LM): split matrices within a layer. MLP: first matrix column-parallel, second row-parallel, so one all-reduce in forward and one in backward per MLP; same for attention (split by heads). Bandwidth-hungry; keep within an NVLink domain (TP $\le 8$).
-- **Sequence parallel (SP)**: in Megatron's sense, shard LayerNorm and dropout activations along the sequence in regions where TP would replicate them, converting all-reduces into reduce-scatter plus all-gather with no extra communication. Distinct from **context parallelism**, which shards attention itself across the sequence (ring attention) for long contexts.
-- **Pipeline parallel (PP)**: split layers into $p$ stages; feed $m$ micro-batches. The bubble fraction for GPipe or 1F1B schedules is
+- **Tensor parallel (TP)** (Megatron-LM): split matrices within a layer. In the MLP, the first matrix is column-parallel and the second row-parallel, so there is one all-reduce in forward and one in backward per MLP; the same holds for attention (split by heads). It is bandwidth-hungry, so keep it within an NVLink domain (TP $\le 8$).
+- **Sequence parallel (SP)**: in Megatron's sense, shard LayerNorm and dropout activations along the sequence in regions where TP would replicate them, converting all-reduces into reduce-scatter plus all-gather with no extra communication. This is distinct from **context parallelism**, which shards attention itself across the sequence (ring attention) for long contexts.
+- **Pipeline parallel (PP)**: split layers into $p$ stages and feed $m$ micro-batches through them, so different stages work on different micro-batches at once (see the bubble example below).
+- **Expert parallel (EP)**: MoE (mixture-of-experts) experts sharded across devices with all-to-all dispatch and combine.
+
+**Worked ZeRO example.** A 7B model on $N_d = 8$ GPUs:
+
+| Setup | Bytes per parameter | Memory per GPU |
+| --- | --- | --- |
+| Plain DP | 16 | 112 GB |
+| ZeRO stage 1 | $4 + 12/8 = 5.5$ | 38.5 GB |
+| ZeRO stage 2 | $2 + 14/8 = 3.75$ | 26.25 GB |
+| ZeRO stage 3 / FSDP | $16/8 = 2$ | 14 GB |
+
+Plain DP does not fit on an 80 GB GPU; every ZeRO stage does, before activations.
+
+**The pipeline bubble.** In pipeline parallelism, the later stages sit idle at the start of each step until the first micro-batch reaches them, and the earlier stages sit idle at the end while the last micro-batches drain through. That idle time is the bubble. The idle fraction for GPipe or 1F1B schedules is
 
 $$
 \text{bubble} = \frac{p - 1}{m + p - 1}
 $$
 
-so $p = 8$ needs $m \ge 32$ or so to keep the bubble under 20%. Interleaved schedules with $v$ virtual stages per device cut the bubble by about $v$ at the cost of more communication.
+Here $p$ is the number of pipeline stages and $m$ the number of micro-batches per step. With $p = 8$ and $m = 8$ the bubble is $7/15 \approx 47\%$; with $m = 32$ it is $7/39 \approx 18\%$. So $p = 8$ needs $m \ge 32$ or so to keep the bubble under 20%. Interleaved schedules with $v$ virtual stages per device cut the bubble by about $v$ at the cost of more communication.
 
-- **Expert parallel (EP)**: MoE experts sharded across devices with all-to-all dispatch and combine.
+**Putting it together.** A typical 70B dense layout on 1,024 H100s: TP 8 within a node, PP 4 to 8 across nodes, DP (with ZeRO-1) across the rest, activation checkpointing selectively, global batch about 4M tokens. Rule of thumb: TP where bandwidth is highest, PP across nodes, DP outermost; prefer FSDP alone up to the point where per-layer all-gathers stop overlapping with compute.
 
-A typical 70B dense layout on 1,024 H100s: TP 8 within a node, PP 4 to 8 across nodes, DP (with ZeRO-1) across the rest, activation checkpointing selectively, global batch about 4M tokens. Rule of thumb: TP where bandwidth is highest, PP across nodes, DP outermost; prefer FSDP alone up to the point where per-layer all-gathers stop overlapping with compute.
+The diagram below shows how the dimensions map onto the hardware hierarchy.
 
-### Supervised fine-tuning and instruction tuning
+```mermaid
+flowchart TD
+    C[1024 GPU cluster] --> DP[data parallel with ZeRO-1: outermost]
+    DP --> PP[pipeline parallel 4 to 8: across nodes]
+    PP --> N[one node: 8 GPUs on NVLink]
+    N --> TP[tensor parallel 8 plus sequence parallel]
+    TP --> L[each GPU holds a slice of each layer]
+```
 
-SFT minimises next-token loss on (prompt, response) pairs, with the loss masked to response tokens. Instruction tuning is SFT across many tasks phrased as instructions (FLAN-style collections, or curated chat data). Key facts:
+| Dimension | What is split | Communication | Where to place it |
+| --- | --- | --- | --- |
+| DP | Batch | Gradient all-reduce once per step | Outermost |
+| ZeRO / FSDP | Optimiser state, gradients, weights | Extra all-gathers, about 1.5x DP at stage 3 | Same ranks as DP |
+| TP | Matrices within a layer | All-reduce per layer, forward and backward | Inside a node |
+| SP | Norm and dropout activations along sequence | Replaces all-reduce, no extra | With TP |
+| Context parallel | Attention along sequence | Ring passes of keys and values | Long contexts |
+| PP | Layers | Point-to-point activations | Across nodes |
+| EP | MoE experts | All-to-all | Across devices |
+
+### 8. Supervised fine-tuning and instruction tuning
+
+**The idea in one sentence.** SFT teaches a pretrained model to respond in the desired format by training it to imitate good (prompt, response) examples, counting the loss only on the response.
+
+**Building intuition.** A base model has read the web; asked "What is the capital of France?", it might continue with three more quiz questions, because that is what quiz pages look like. SFT shows it thousands of examples where a question is followed by a direct, helpful answer, and it quickly learns the pattern.
+
+Consider one training example of 30 tokens: a 20-token prompt and a 10-token response. SFT computes the next-token loss on all positions but **masks** the 20 prompt positions, so only the 10 response tokens contribute. The model learns to produce answers, not to predict user questions.
+
+**The mechanics.** SFT minimises next-token loss on (prompt, response) pairs, with the loss masked to response tokens. **Instruction tuning** is SFT across many tasks phrased as instructions (FLAN-style collections, or curated chat data).
+
+**Key facts.**
 
 - **Quality over quantity**: a few thousand to tens of thousands of high-quality examples can produce a capable chat model from a strong base (the LIMA result, Zhou et al., 2023), because SFT mostly teaches format and style, not knowledge.
-- **Packing** many short examples into a sequence improves throughput; use attention masking across example boundaries or accept minor contamination.
-- **Chat templates** are part of the model contract. Mismatched templates at inference are a top cause of "the fine-tune got worse" reports.
+- **Packing** many short examples into one sequence improves throughput, because otherwise most of each sequence is padding. Use attention masking across example boundaries or accept minor contamination (tokens attending to an unrelated earlier example).
+- **Chat templates** (the special tokens and role markers that wrap system, user and assistant turns) are part of the model contract. Mismatched templates at inference are a top cause of "the fine-tune got worse" reports.
 - **Forgetting** is real: SFT on a narrow task erodes general capability. Mix in general instruction data and evaluate on a broad suite.
 
-### Parameter-efficient fine-tuning
+**A common confusion.** SFT is not the place to teach a model large amounts of new facts. If the base model does not know something, a few thousand demonstrations will mostly teach it to state things confidently, not to know them. New knowledge belongs in (continued) pretraining or retrieval.
 
-**LoRA** (Hu et al., 2021): freeze $W_0 \in \mathbb{R}^{d \times k}$ and learn a low-rank update
+### 9. Parameter-efficient fine-tuning: LoRA and QLoRA
+
+**The idea in one sentence.** Instead of updating every weight, LoRA freezes the pretrained model and learns a small low-rank correction, which cuts trainable parameters by more than 99% while keeping most of the quality.
+
+**Building intuition.** A weight matrix of size $4096 \times 4096$ has about 16.8 million entries. The change that fine-tuning makes to it tends to be "simple": it lives mostly in a few directions. A rank-$r$ matrix can be written as the product of a tall thin matrix and a short wide one. With $r = 16$, those two factors have $16 \times (4096 + 4096) = 131{,}072$ entries, about 0.78% of the full matrix.
+
+**The formula.** **LoRA** (Hu et al., 2021): freeze $W_0 \in \mathbb{R}^{d \times k}$ and learn a low-rank update
 
 $$
 W = W_0 + \frac{\alpha}{r} B A, \qquad B \in \mathbb{R}^{d \times r},\; A \in \mathbb{R}^{r \times k},\; r \ll \min(d, k)
 $$
 
-$A$ is initialised randomly and $B = 0$ so training starts exactly at the pretrained model. Trainable parameters per matrix: $r(d + k)$ instead of $dk$. The motivating evidence is that fine-tuning updates have low intrinsic dimension (Aghajanyan et al., 2020). The $\alpha / r$ scaling keeps the update magnitude roughly constant as you change $r$ (rsLoRA argues $\alpha/\sqrt{r}$ is the right scaling for stability at high rank). At inference, merge $W_0 + \frac{\alpha}{r} BA$ for zero added latency, or keep adapters separate to serve many tasks over one base.
+Here $W_0$ is the frozen pretrained weight, $B$ and $A$ are the trainable low-rank factors, $r$ is the rank, and $\alpha$ is a scaling constant.
 
-Practical defaults: apply to all linear layers (attention and MLP), not just $W_Q, W_V$; $r$ of 8 to 64; LR about 10x higher than full fine-tuning (1e-4 to 2e-4). LoRA learns less and forgets less than full fine-tuning (Biderman et al., 2024): fine for style and narrow tasks, weaker for injecting large amounts of new knowledge.
+- $A$ is initialised randomly and $B = 0$, so $BA = 0$ and training starts exactly at the pretrained model.
+- Trainable parameters per matrix: $r(d + k)$ instead of $dk$.
+- The motivating evidence is that fine-tuning updates have low intrinsic dimension (Aghajanyan et al., 2020).
+- The $\alpha / r$ scaling keeps the update magnitude roughly constant as you change $r$. rsLoRA argues $\alpha/\sqrt{r}$ is the right scaling for stability at high rank.
+- At inference, merge $W_0 + \frac{\alpha}{r} BA$ into one matrix for zero added latency, or keep adapters separate to serve many tasks over one base.
 
-**QLoRA** (Dettmers et al., 2023): quantise the frozen base to 4-bit NormalFloat (NF4, quantiles of a normal distribution, information-theoretically suited to normally distributed weights), keep LoRA adapters in bf16, and backpropagate through the dequantised weights. Double quantisation quantises the per-block scale constants themselves (from about 0.5 to about 0.13 bits per parameter of overhead). Paged optimizers absorb memory spikes. A 65B model fine-tunes on a single 48 GB GPU.
+The diagram below shows the forward pass through a LoRA layer.
 
-### Reward modelling and RLHF
+```mermaid
+flowchart LR
+    X[input x] --> W0[frozen W0]
+    X --> A[A: k to r]
+    A --> B[B: r to d]
+    B --> S[scale by alpha over r]
+    W0 --> P[sum]
+    S --> P
+    P --> Y[output]
+```
 
-**Bradley-Terry** reward model: given prompt $x$ and responses $y_w \succ y_l$,
+**Practical defaults.** Apply LoRA to all linear layers (attention and MLP), not just $W_Q, W_V$; use $r$ of 8 to 64; use an LR about 10x higher than full fine-tuning (1e-4 to 2e-4). LoRA learns less and forgets less than full fine-tuning (Biderman et al., 2024): fine for style and narrow tasks, weaker for injecting large amounts of new knowledge.
+
+**QLoRA** (Dettmers et al., 2023) goes further on memory:
+
+- Quantise the frozen base to 4-bit **NormalFloat** (NF4). Its 16 levels are quantiles of a normal distribution, which is information-theoretically suited to normally distributed weights.
+- Keep LoRA adapters in bf16 and backpropagate through the dequantised weights.
+- **Double quantisation** quantises the per-block scale constants themselves, cutting overhead from about 0.5 to about 0.13 bits per parameter.
+- **Paged optimizers** absorb memory spikes by moving optimiser state to CPU memory when the GPU runs short.
+
+The result: a 65B model fine-tunes on a single 48 GB GPU. The arithmetic is plausible: 65B parameters at 4 bits is about 32.5 GB, leaving room for adapters, their optimiser state and activations.
+
+| Method | Trainable parameters | Base model memory | Strength | Weakness |
+| --- | --- | --- | --- | --- |
+| Full fine-tuning | All | 16 bytes per parameter with Adam | Learns the most | Forgets the most, expensive |
+| LoRA | $r(d + k)$ per matrix | bf16 frozen weights | Cheap, many adapters per base | Weaker at new knowledge |
+| QLoRA | Same as LoRA | 4-bit NF4 frozen weights | Fits huge models on one GPU | Slower due to dequantisation |
+
+### 10. Reward modelling and RLHF
+
+**The idea in one sentence.** RLHF first trains a reward model to predict which of two responses humans prefer, then uses reinforcement learning to push the policy toward high-reward responses while a KL penalty keeps it close to where it started.
+
+**Building intuition.** Humans find it much easier to say "answer A is better than answer B" than to write a perfect answer or assign an absolute score. So we collect pairwise comparisons and fit a model that assigns each response a scalar score, such that the preferred response usually scores higher.
+
+Suppose the reward model scores the preferred response $2.0$ and the rejected one $0.5$. The predicted probability that humans prefer the first is $\sigma(2.0 - 0.5) = \sigma(1.5) \approx 0.82$, and the loss on this pair is $-\ln 0.82 \approx 0.20$. If the scores were reversed, the probability would be $0.18$ and the loss $1.70$, a strong signal to fix the ranking.
+
+**The Bradley-Terry reward model.** Given prompt $x$ and responses $y_w \succ y_l$ ($y_w$ preferred, the "winner"; $y_l$ the "loser"):
 
 $$
 P(y_w \succ y_l \mid x) = \sigma\!\left(r_\phi(x, y_w) - r_\phi(x, y_l)\right), \qquad \mathcal{L}_{\text{RM}} = -\mathbb{E}\left[\log \sigma\!\left(r_\phi(x, y_w) - r_\phi(x, y_l)\right)\right]
 $$
 
-The reward model is usually the SFT model with a scalar head. Rewards are identified only up to a per-prompt constant; normalise.
+Here $r_\phi$ is the reward model with parameters $\phi$, $\sigma$ is the logistic sigmoid, and the expectation is over preference pairs. The reward model is usually the SFT model with a scalar head. Only differences matter, so rewards are identified only up to a per-prompt constant; normalise them before use.
 
-**RLHF objective** (Ouyang et al., 2022, InstructGPT):
+**The RLHF objective** (Ouyang et al., 2022, InstructGPT):
 
 $$
 \max_{\pi_\theta} \; \mathbb{E}_{x \sim \mathcal{D},\, y \sim \pi_\theta(\cdot \mid x)}\left[r_\phi(x, y)\right] - \beta\, \mathbb{D}_{\mathrm{KL}}\!\left[\pi_\theta(\cdot \mid x) \,\Vert\, \pi_{\text{ref}}(\cdot \mid x)\right]
 $$
 
-optimised with PPO. In practice the KL is applied per token as a reward shaping term $-\beta \log \frac{\pi_\theta(y_t \mid \cdot)}{\pi_{\text{ref}}(y_t \mid \cdot)}$ with the RM score added at the final token; a value network (critic) estimates returns for GAE advantages; the PPO clipped surrogate $\min(\rho_t A_t, \mathrm{clip}(\rho_t, 1-\epsilon, 1+\epsilon) A_t)$ limits each update. Four models in memory (policy, reference, reward, value), generation in the loop, and many sensitive hyperparameters: this is why simpler alternatives took over for many uses.
+Here $\pi_\theta$ is the policy being trained, $\pi_{\text{ref}}$ is the frozen reference (usually the SFT model), $\mathcal{D}$ is the prompt distribution, and $\beta$ controls how strongly the policy is held near the reference. The KL term stops the policy from drifting into strange text that fools the reward model.
 
-### DPO and friends
+**How it is optimised in practice: PPO.**
 
-**DPO** (Rafailov et al., 2023). The KL-regularised objective above has a closed-form optimum for each $x$:
+- The KL is applied per token as a reward-shaping term $-\beta \log \frac{\pi_\theta(y_t \mid \cdot)}{\pi_{\text{ref}}(y_t \mid \cdot)}$, with the RM score added at the final token.
+- A value network (critic) estimates returns for GAE (generalised advantage estimation) advantages $A_t$, which say how much better a token turned out than expected.
+- The PPO clipped surrogate $\min(\rho_t A_t, \mathrm{clip}(\rho_t, 1-\epsilon, 1+\epsilon) A_t)$ limits each update. Here $\rho_t$ is the ratio of new to old policy probability for token $t$ and $\epsilon$ (often about 0.2) bounds how far that ratio can move in one update.
+
+The diagram below shows one RLHF iteration and the four models it needs.
+
+```mermaid
+flowchart LR
+    P[prompt] --> POL[policy generates response]
+    POL --> RM[reward model scores]
+    POL --> REF[reference model: KL per token]
+    RM --> ADV[value model and GAE advantages]
+    REF --> ADV
+    ADV --> UPD[PPO clipped update of policy]
+    UPD --> POL
+```
+
+**Why simpler alternatives took over for many uses.** Four models in memory (policy, reference, reward, value), generation in the loop, and many sensitive hyperparameters make PPO-based RLHF expensive and fragile.
+
+### 11. DPO and its variants
+
+**The idea in one sentence.** DPO shows that the RLHF objective can be optimised directly on preference pairs with a simple classification-style loss, with no reward model and no sampling.
+
+**Building intuition.** The key insight is that, for the KL-regularised objective, every policy implicitly defines a reward: how much more likely the policy makes a response than the reference does. So instead of fitting a reward model and then running RL, we can fit the policy so that its implicit reward ranks chosen above rejected.
+
+**The derivation, step by step** (Rafailov et al., 2023).
+
+Step 1. The KL-regularised objective above has a closed-form optimum for each $x$:
 
 $$
 \pi^*(y \mid x) = \frac{1}{Z(x)}\, \pi_{\text{ref}}(y \mid x) \exp\!\left(\frac{r(x, y)}{\beta}\right)
 $$
 
-Invert for the reward: $r(x, y) = \beta \log \frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)} + \beta \log Z(x)$. Substitute into Bradley-Terry; $Z(x)$ cancels in the difference. Parametrise $\pi^*$ by $\pi_\theta$ and maximise the likelihood of preferences:
+Here $Z(x)$ is the normaliser that makes the probabilities over $y$ sum to 1. In words: start from the reference and tilt it toward high-reward responses, more strongly when $\beta$ is small.
+
+Step 2. Invert for the reward: $r(x, y) = \beta \log \frac{\pi^*(y \mid x)}{\pi_{\text{ref}}(y \mid x)} + \beta \log Z(x)$.
+
+Step 3. Substitute into Bradley-Terry, which only uses the difference $r(x, y_w) - r(x, y_l)$. The $\beta \log Z(x)$ term is the same for both responses, so it cancels. That is the crucial step, because $Z(x)$ is intractable.
+
+Step 4. Parametrise $\pi^*$ by $\pi_\theta$ and maximise the likelihood of the preferences:
 
 $$
 \mathcal{L}_{\text{DPO}} = -\mathbb{E}\left[\log \sigma\!\left(\beta \log \frac{\pi_\theta(y_w \mid x)}{\pi_{\text{ref}}(y_w \mid x)} - \beta \log \frac{\pi_\theta(y_l \mid x)}{\pi_{\text{ref}}(y_l \mid x)}\right)\right]
 $$
 
-No reward model, no sampling, two forward passes (policy and frozen reference) per pair. Caveats: it is offline (preferences collected from other policies), so it can push probability mass to unseen responses; with near-deterministic preferences the implicit reward margins can grow unboundedly, overfitting; likelihoods of *both* chosen and rejected often decrease during training. Online or iterative DPO (re-sampling pairs from the current policy and re-labelling with a judge) closes much of the gap to PPO.
+Here each log-ratio is the policy's log-probability of a full response minus the reference's.
 
-Variants:
+**Worked example.** Take $\beta = 0.1$. At the start, $\pi_\theta = \pi_{\text{ref}}$, both log-ratios are 0, and the loss is $-\log \sigma(0) = \ln 2 \approx 0.69$. After some training, suppose the chosen response's log-probability is $-50$ under the policy and $-52$ under the reference (log-ratio $+2$), and the rejected response's is $-60$ versus $-58$ (log-ratio $-2$). The margin is $0.1 \times (2 - (-2)) = 0.4$, $\sigma(0.4) \approx 0.60$, and the loss falls to about $0.51$.
+
+**What you gain.** No reward model, no sampling, and two forward passes (policy and frozen reference) per pair.
+
+**Caveats.**
+
+- It is **offline**: preferences were collected from other policies, so it can push probability mass to unseen responses.
+- With near-deterministic preferences, the implicit reward margins can grow unboundedly, overfitting.
+- The likelihoods of *both* chosen and rejected often decrease during training; the margin grows because the rejected one falls faster.
+- **Online or iterative DPO** (re-sampling pairs from the current policy and re-labelling with a judge) closes much of the gap to PPO.
+
+**Variants.**
 
 - **IPO** (Azar et al., 2023): replaces the log-sigmoid with a squared loss pulling the log-ratio margin toward $1/(2\tau)$, which regularises toward the reference even with deterministic preferences.
-- **KTO** (Ethayarajh et al., 2024): uses unpaired binary feedback (good or bad) with a prospect-theory value function relative to a reference point; useful when you have thumbs-up/down logs rather than pairs, which is exactly what product logs look like.
+- **KTO** (Ethayarajh et al., 2024): uses unpaired binary feedback (good or bad) with a prospect-theory value function relative to a reference point. It is useful when you have thumbs-up/down logs rather than pairs, which is exactly what product logs look like.
 - **ORPO** (Hong et al., 2024): adds an odds-ratio penalty to the SFT loss, removing the reference model and the separate SFT stage.
-- **SimPO** (Meng et al., 2024): reference-free, uses length-normalised average log-probability as the implicit reward plus a target margin; reduces length exploitation.
+- **SimPO** (Meng et al., 2024): reference-free; uses length-normalised average log-probability as the implicit reward plus a target margin, which reduces length exploitation.
 
-### RL with verifiable rewards and GRPO
+| Method | Needs pairs | Needs reference model | Key idea |
+| --- | --- | --- | --- |
+| PPO RLHF | Pairs for reward model | Yes, plus reward and value models | Online RL against learned reward |
+| DPO | Yes | Yes | Closed-form implicit reward, logistic loss |
+| IPO | Yes | Yes | Squared loss toward fixed margin |
+| KTO | No, binary labels | Yes | Prospect-theory value per response |
+| ORPO | Yes | No | Odds-ratio penalty added to SFT |
+| SimPO | Yes | No | Length-normalised reward plus margin |
 
-When correctness is checkable (math answers, unit tests, schema validity, exact retrieval of a known item), skip the learned reward model and use the checker: **RLVR**. **GRPO** (Shao et al., 2024, DeepSeekMath) removes PPO's critic: for each prompt sample a group of $G$ responses, score them, and use the group-normalised reward as every token's advantage:
+### 12. RL with verifiable rewards and GRPO
+
+**The idea in one sentence.** When an answer can be checked automatically, use the checker as the reward instead of a learned reward model, and GRPO makes the RL cheaper by comparing several answers to the same prompt instead of training a critic.
+
+**Building intuition.** For a math problem with a known answer, you do not need a model to guess whether a response is good: you can just check it. That is **RLVR** (RL with verifiable rewards). Correctness is checkable for math answers, unit tests, schema validity, and exact retrieval of a known item.
+
+GRPO then asks: how good was this response *compared with its siblings*? Sample four responses to one prompt and check them. Suppose the rewards are $(1, 0, 0, 1)$. The mean is $0.5$ and the standard deviation is $0.5$, so the advantages are $(+1, -1, -1, +1)$: push up the two correct responses, push down the two wrong ones. If only one of four is correct, $(1, 0, 0, 0)$, the mean is $0.25$ and the standard deviation is about $0.433$, giving advantages of about $+1.73$ for the correct response and $-0.58$ for each wrong one. A rare success on a hard prompt gets a big boost.
+
+**The formulas.** **GRPO** (Shao et al., 2024, DeepSeekMath) removes PPO's critic. For each prompt, sample a group of $G$ responses, score them, and use the group-normalised reward as every token's advantage:
 
 $$
 \hat{A}_i = \frac{r_i - \mathrm{mean}(r_1, \dots, r_G)}{\mathrm{std}(r_1, \dots, r_G)}
 $$
 
-The loss is PPO's clipped surrogate with $\hat{A}_i$, plus a KL penalty to the reference estimated per token as $\frac{\pi_{\text{ref}}}{\pi_\theta} - \log \frac{\pi_{\text{ref}}}{\pi_\theta} - 1$ (an unbiased, non-negative estimator). DeepSeek-R1 (2025) showed large-scale GRPO with rule-based rewards elicits long chain-of-thought reasoning, even from a base model (R1-Zero).
+Here $r_i$ is the reward of response $i$ and $\hat{A}_i$ is the advantage applied to every token of that response.
 
-Known issues: groups where all responses get the same reward give zero advantage and waste compute (filter or resample, as in DAPO); per-response length normalisation and std normalisation introduce biases toward longer incorrect responses and toward too-easy or too-hard prompts (analysed in Liu et al., 2025, *Understanding R1-Zero-Like Training*, which proposes Dr. GRPO); entropy collapse reduces exploration; and verifiers can be gamed (format hacks, partial-credit exploits).
+The loss is PPO's clipped surrogate with $\hat{A}_i$, plus a KL penalty to the reference estimated per token as
 
-### Reward hacking and process versus outcome rewards
+$$
+\frac{\pi_{\text{ref}}}{\pi_\theta} - \log \frac{\pi_{\text{ref}}}{\pi_\theta} - 1
+$$
 
-Any learned reward is a proxy. Gao et al. (2023, *Scaling Laws for Reward Model Overoptimization*) showed the gold reward first rises then falls as the policy moves away from its initialisation (measured by KL), with larger reward models delaying the peak. Familiar hacks: length (longer answers win with human and LLM raters), sycophancy, hedging, formatting tricks, and in RLVR, exploiting checker weaknesses.
+Here both probabilities are for the sampled token. This is an unbiased, non-negative estimator of the KL. If the two models agree (ratio 1), it is $0$; if the ratio is $0.5$, it is $0.5 + 0.693 - 1 \approx 0.19$.
 
-**Outcome reward models** score the final answer. **Process reward models** score each reasoning step; Lightman et al. (2023, *Let's Verify Step by Step*) found PRMs trained on step-level human labels selected correct solutions more reliably than ORMs in best-of-N on MATH. Process labels are expensive; automatic labels via Monte Carlo rollouts from each step (Math-Shepherd style) are cheaper but noisy. At RL scale PRMs are themselves hackable, and several recent large reasoning recipes chose outcome rewards with verifiers instead.
+The diagram below shows one GRPO step.
 
-### Synthetic data and self-distillation
+```mermaid
+flowchart LR
+    P[prompt] --> G[sample G responses from policy]
+    G --> V[verifier: tests, answer match, schema]
+    V --> N[normalise rewards within group]
+    N --> L[clipped surrogate plus KL to reference]
+    L --> U[update policy]
+    U --> G
+```
 
-Synthetic data now feeds every stage: instruction generation (Self-Instruct), rewriting web text into higher-quality forms, rejection-sampled reasoning traces (STaR-style: keep only traces that reach the right answer), teacher-to-student distillation, and synthetic query-document pairs for embedding training. Risks: **model collapse** when models train recursively on their own outputs without fresh data (Shumailov et al., 2024): tails of the distribution vanish first; accumulating synthetic data alongside real data rather than replacing it largely avoids collapse. Also: homogenised style, inherited teacher errors and biases, licence terms of the teacher model, and evaluation contamination when the teacher saw the benchmark.
+**Results.** DeepSeek-R1 (2025) showed that large-scale GRPO with rule-based rewards elicits long chain-of-thought reasoning, even from a base model (R1-Zero).
 
-### Evaluation
+**Known issues.**
 
-- **Contamination**: benchmark items leak into pretraining via the web. Detection: n-gram overlap (13-gram was used in GPT-3's analysis), perplexity or Min-K% probability membership tests, canary strings, and comparison on freshly written or perturbed variants. Paraphrased contamination evades n-gram checks, so held-out, privately authored, time-split evals are the real defence.
-- **Benchmarks** saturate and get gamed. For a product team, the evaluation that matters is task-specific and tied to online metrics.
-- **LLM-as-judge** (Zheng et al., 2023): scalable, correlates reasonably with humans on many tasks, but has position bias, verbosity bias and self-preference. Mitigate by swapping order and averaging, rubric-based scoring, reference answers, calibrating against a human-labelled set with agreement metrics (Cohen's $\kappa$), and periodic re-audits. LLM relevance judges for search can approach human-assessor agreement when carefully prompted and calibrated (Thomas et al., 2023, Bing relevance labelling).
+- **Zero-advantage groups**: if all responses get the same reward, say $(1, 1, 1, 1)$, the standard deviation is 0 and every advantage is zero, which wastes compute. Filter or resample such prompts, as in DAPO.
+- **Normalisation biases**: per-response length normalisation and std normalisation introduce biases toward longer incorrect responses and toward too-easy or too-hard prompts (analysed in Liu et al., 2025, *Understanding R1-Zero-Like Training*, which proposes Dr. GRPO).
+- **Entropy collapse** reduces exploration: the policy becomes so confident that all samples look alike.
+- **Verifiers can be gamed**: format hacks and partial-credit exploits.
 
-### Embedding models from LLMs
+| Aspect | PPO RLHF | GRPO with verifier |
+| --- | --- | --- |
+| Reward source | Learned reward model | Rule-based checker |
+| Advantage | Value network plus GAE | Group-normalised reward |
+| Models in memory | Policy, reference, reward, value | Policy, reference |
+| Best for | Subjective quality | Checkable tasks such as math and code |
 
-The modern recipe:
+### 13. Reward hacking and process versus outcome rewards
+
+**The idea in one sentence.** Any learned reward is only a proxy for what we want, so optimising it too hard eventually makes the true quality go down.
+
+**Building intuition.** If a reward model slightly prefers longer answers, a policy optimised against it will learn to pad. At first, quality and reward rise together. Past some point, the policy finds what the reward model likes but humans do not, and true quality falls while the proxy reward keeps rising. This is Goodhart's law applied to RL.
+
+**The evidence.** Gao et al. (2023, *Scaling Laws for Reward Model Overoptimization*) showed that the gold reward first rises then falls as the policy moves away from its initialisation (measured by KL), with larger reward models delaying the peak.
+
+The diagram below shows the cause-and-effect chain.
+
+```mermaid
+flowchart LR
+    A[proxy reward model] --> B[policy optimised hard]
+    B --> C[KL from start grows]
+    C --> D[proxy reward keeps rising]
+    C --> E[gold reward rises then falls]
+    E --> F[mitigate: KL penalty, bigger RM, early stop, verifiers]
+```
+
+**Familiar hacks.** Length (longer answers win with human and LLM raters), sycophancy (agreeing with the user), hedging, formatting tricks, and in RLVR, exploiting checker weaknesses.
+
+**Outcome versus process rewards.**
+
+- **Outcome reward models (ORMs)** score the final answer.
+- **Process reward models (PRMs)** score each reasoning step. Lightman et al. (2023, *Let's Verify Step by Step*) found PRMs trained on step-level human labels selected correct solutions more reliably than ORMs in best-of-N on MATH. (Best-of-N: sample N solutions and keep the one the reward model scores highest.)
+
+Process labels are expensive. Automatic labels via Monte Carlo rollouts from each step (Math-Shepherd style: a step is good if many continuations from it reach the right answer) are cheaper but noisy. At RL scale, PRMs are themselves hackable, and several recent large reasoning recipes chose outcome rewards with verifiers instead.
+
+| Reward type | Signal | Cost of labels | Main risk |
+| --- | --- | --- | --- |
+| Outcome | Final answer only | Cheap with a verifier | Sparse credit, right answer by wrong reasoning |
+| Process | Every step | Expensive for humans, noisy if automatic | Hackable at RL scale |
+
+### 14. Synthetic data and self-distillation
+
+**The idea in one sentence.** Models now generate much of the training data for other models, which is powerful but risks collapse, homogenised style and inherited errors if done carelessly.
+
+**Building intuition.** Suppose you need 100,000 math reasoning traces. Writing them by hand is slow. Instead, ask a model to solve each problem 8 times and keep only the traces that reach the known correct answer. If it gets 3 of 8 right on average, you keep 37.5% of samples, and every kept trace is at least correct at the end. That is rejection sampling, and it is one of several synthetic data patterns.
+
+**Where synthetic data feeds in.** Every stage now uses it:
+
+- Instruction generation (Self-Instruct).
+- Rewriting web text into higher-quality forms.
+- Rejection-sampled reasoning traces (STaR-style: keep only traces that reach the right answer).
+- Teacher-to-student distillation.
+- Synthetic query-document pairs for embedding training (Section 16).
+
+**Risks.**
+
+- **Model collapse** when models train recursively on their own outputs without fresh data (Shumailov et al., 2024): the tails of the distribution vanish first. Accumulating synthetic data alongside real data, rather than replacing it, largely avoids collapse.
+- Homogenised style.
+- Inherited teacher errors and biases.
+- Licence terms of the teacher model.
+- Evaluation contamination when the teacher saw the benchmark.
+
+**A common confusion.** "Collapse" does not mean any use of synthetic data is harmful. The failure mode is *replacing* real data generation after generation. Mixing synthetic data into a pool that keeps its real data is the standard, safe practice.
+
+### 15. Evaluation
+
+**The idea in one sentence.** Evaluating LLMs is hard because benchmarks leak into training data, saturate, and can be gamed, so trustworthy evaluation relies on held-out, task-specific tests and carefully calibrated LLM judges.
+
+**Building intuition.** If a benchmark question appears on a public web page, it is probably in the pretraining crawl, and a high score may reflect memory rather than skill. If the same model also writes the answer key, or a judge model prefers its own style, scores drift away from what users experience. Good evaluation removes each of these shortcuts.
+
+**Contamination.** Benchmark items leak into pretraining via the web. Detection methods:
+
+- n-gram overlap (13-gram was used in GPT-3's analysis);
+- perplexity or Min-K% probability membership tests (if the model assigns suspiciously high probability even to its least likely tokens in an item, it has probably seen it);
+- canary strings (unique markers embedded in benchmark files so their presence in training data can be detected);
+- comparison on freshly written or perturbed variants.
+
+Paraphrased contamination evades n-gram checks, so held-out, privately authored, time-split evals are the real defence.
+
+**Benchmarks** saturate and get gamed. For a product team, the evaluation that matters is task-specific and tied to online metrics.
+
+**LLM-as-judge** (Zheng et al., 2023) is scalable and correlates reasonably with humans on many tasks, but it has known biases:
+
+- **position bias**: preferring the first (or second) answer shown;
+- **verbosity bias**: preferring longer answers;
+- **self-preference**: preferring outputs from its own model family.
+
+Mitigate by swapping order and averaging, rubric-based scoring, reference answers, calibrating against a human-labelled set with agreement metrics (Cohen's $\kappa$), and periodic re-audits.
+
+**Worked example of Cohen's kappa.** Cohen's $\kappa$ measures agreement beyond chance:
+
+$$
+\kappa = \frac{p_o - p_e}{1 - p_e}
+$$
+
+Here $p_o$ is the observed agreement rate between the judge and human labels, and $p_e$ is the agreement expected by chance given each rater's label frequencies. If the judge agrees with humans on 85% of items and chance agreement is 50%, then $\kappa = (0.85 - 0.5) / (1 - 0.5) = 0.7$, which is usually read as substantial agreement. Raw agreement of 85% sounds high, but on a dataset where 90% of items are "relevant", always saying "relevant" would score 90%; kappa corrects for this.
+
+LLM relevance judges for search can approach human-assessor agreement when carefully prompted and calibrated (Thomas et al., 2023, Bing relevance labelling). See [Chapter 21](./21_evaluation_metrics_and_the_online_offline_gap.md) for how offline metrics relate to online outcomes.
+
+### 16. Embedding models from LLMs
+
+**The idea in one sentence.** Modern text embedders start from a pretrained encoder or decoder LLM and are trained with contrastive learning, first on huge amounts of weakly paired text and then on curated pairs with hard negatives.
+
+**Building intuition.** A generator predicts the next token; an embedder maps a whole text to one vector so that related texts land close together. To convert one into the other, show the model a query and its matching document, and train it so their vectors are closer than the query's vectors to the other documents in the batch. With a batch of 4,096 pairs, each query has 1 positive and 4,095 in-batch negatives for free, which is why large batches help.
+
+**The modern recipe.**
 
 1. **Backbone**: an encoder (E5, GTE, BGE families) or a decoder LLM (E5-Mistral, NV-Embed, GTE-Qwen).
 2. **Weakly supervised contrastive pretraining** on hundreds of millions of naturally occurring pairs (title-body, question-answer, query-click) with InfoNCE and large in-batch negatives (E5: Wang et al., 2022; GTE: Li et al., 2023).
-3. **Supervised fine-tuning** with labelled pairs and mined hard negatives, filtered by a cross-encoder to remove false negatives.
-4. **Instructions** on the query side so one model serves many tasks (Instructor, Su et al., 2023; E5-Mistral's task-description prefixes).
-5. For decoders: last-token pooling, or bidirectional conversion (LLM2Vec: enable bidirectional attention, train with masked next-token prediction, then unsupervised SimCSE-style contrastive learning).
+3. **Supervised fine-tuning** with labelled pairs and mined hard negatives, filtered by a cross-encoder to remove false negatives (documents mined as "negatives" that are actually relevant).
+4. **Instructions** on the query side so one model serves many tasks (Instructor, Su et al., 2023; E5-Mistral's task-description prefixes). For example, a prefix such as "Given a product search query, retrieve relevant products" changes what "similar" means.
+5. **Pooling for decoders**: last-token pooling (a causal decoder's last token has seen the whole text), or bidirectional conversion (LLM2Vec: enable bidirectional attention, train with masked next-token prediction, then unsupervised SimCSE-style contrastive learning).
 6. **Synthetic data**: E5-Mistral (Wang et al., 2024, *Improving Text Embeddings with Large Language Models*) generated diverse synthetic retrieval tasks with a proprietary LLM across many languages and fine-tuned Mistral-7B with LoRA for under a thousand steps, reaching state of the art at the time.
-7. **Matryoshka** losses (Kusupati et al., 2022) so prefixes of the embedding are usable at smaller dimensions.
+7. **Matryoshka** losses (Kusupati et al., 2022) so prefixes of the embedding are usable at smaller dimensions. For example, the first 256 dimensions of a 768-dimensional vector still work as a standalone embedding, cutting index memory by two thirds.
+
+The diagram below shows the recipe as a pipeline.
+
+```mermaid
+flowchart LR
+    B[encoder or decoder backbone] --> W[weak contrastive pretraining on mined pairs]
+    W --> S[supervised fine-tuning with hard negatives]
+    SY[synthetic query-document pairs] --> S
+    CE[cross-encoder filters false negatives] --> S
+    S --> I[instruction prefixes and Matryoshka loss]
+    I --> E[embedding model]
+```
 
 The InfoNCE loss and negative mining are covered in depth in [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md).
 
-### Continued pretraining for a domain
+### 17. Continued pretraining for a domain
 
-Domain-adaptive pretraining (Gururangan et al., 2020, *Don't Stop Pretraining*) still pays: continue next-token training on domain text (catalogue, reviews, support logs, queries) before SFT. Recipe: re-warm the learning rate to a fraction of the original peak and re-decay; mix in 5% to 25% general "replay" data to limit forgetting (Ibrahim et al., 2024, *Simple and Scalable Strategies to Continually Pre-train Large Language Models*); consider tokenizer extension only when fertility on domain text is bad, and initialise new embeddings as the mean of their sub-token embeddings; measure domain perplexity *and* a general regression suite. Expect gains concentrated in domain terminology, entities and style; expect losses in general reasoning if replay is too low.
+**The idea in one sentence.** Continuing next-token training on your own domain text before SFT still pays off, provided you re-warm the learning rate carefully and mix in general data to limit forgetting.
+
+**Building intuition.** A general model has seen little of your product catalogue, internal support logs or the odd way users phrase shopping queries. Domain-adaptive pretraining (Gururangan et al., 2020, *Don't Stop Pretraining*) lets it absorb that vocabulary and style before you teach it tasks. Suppose you have 100B domain tokens and choose 15% replay: you then add about 15B general tokens, so the model keeps practising what it already knew while learning the new domain.
+
+**The recipe.** Continue next-token training on domain text (catalogue, reviews, support logs, queries) before SFT:
+
+- **Re-warm** the learning rate to a fraction of the original peak and re-decay. (A WSD pre-decay checkpoint, Section 5, makes this easy.)
+- **Replay**: mix in 5% to 25% general data to limit forgetting (Ibrahim et al., 2024, *Simple and Scalable Strategies to Continually Pre-train Large Language Models*).
+- **Tokenizer extension**: consider it only when **fertility** (tokens per word) on domain text is bad, for example if product codes split into many tiny pieces. Initialise new embeddings as the mean of their sub-token embeddings.
+- **Measure** domain perplexity *and* a general regression suite.
+
+**What to expect.** Gains concentrate in domain terminology, entities and style. Expect losses in general reasoning if replay is too low.
+
+| Replay fraction | Domain gain | General capability |
+| --- | --- | --- |
+| Too low, near 0% | Highest | Noticeable regression in general reasoning |
+| 5% to 25% | Strong | Largely preserved |
+| Very high | Diluted | Preserved |
+
+For how these domain models are then used in search and recommendation, see [Chapter 19](./19_llms_for_search_and_recommendation.md).
+
+### Key takeaways
+
+- LLM training is a pipeline of stages (pretraining, continued pretraining, SFT, preference optimisation, RLVR, evaluation), each with its own objective, data regime and failure mode; diagnose problems by first asking which stage caused them.
+- Pretraining quality is dominated by data: extraction, filtering, MinHash LSH dedup (candidate probability $1 - (1 - s^r)^b$), quality classifiers, decontamination, mixture tuning and annealing.
+- Stable large runs rely on gradient clipping, $\beta_2 = 0.95$, QK-norm, z-loss, bf16, frequent checkpoints and rewinding past bad data; $\mu$P or fitted scaling rules transfer hyperparameters, and WSD schedules decouple training length from the schedule.
+- Mixed-precision Adam costs 16 bytes per parameter before activations; ZeRO/FSDP shards that cost, TP stays inside a node, PP crosses nodes with a bubble of $(p-1)/(m+p-1)$, and DP is outermost.
+- SFT teaches format, not knowledge; quality beats quantity, chat templates are a contract, and LoRA/QLoRA give cheap adaptation that learns less and forgets less.
+- RLHF trains a Bradley-Terry reward model and optimises a KL-regularised objective with PPO; DPO solves the same objective in closed form with a logistic loss on log-ratios, with IPO, KTO, ORPO and SimPO addressing its weaknesses.
+- GRPO with verifiable rewards drops the critic by normalising rewards within a group of samples; watch zero-advantage groups, normalisation biases, entropy collapse and gamed verifiers, and remember that every learned reward can be over-optimised.
+- Trustworthy evaluation needs decontamination, private time-split evals and calibrated LLM judges; embedders come from contrastive training on LLM backbones, and domain continued pretraining needs re-warming plus 5% to 25% replay.
 
 ## Question bank
 

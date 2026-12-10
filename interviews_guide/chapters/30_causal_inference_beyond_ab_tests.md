@@ -31,34 +31,124 @@ Where senior candidates plateau: they treat causal inference as a bag of estimat
 
 ## Primer: what you must own
 
-### Potential outcomes, estimands and SUTVA
+A/B tests answer causal questions cleanly, but much of the time you cannot run one: the change already shipped, the experiment would be too slow or unethical, or you want to learn from years of logged data. This primer gives you the toolkit for those cases. It starts with the language of causality (potential outcomes, causal graphs and the do-operator), then moves to estimators that adjust for observed confounders (propensity scores, doubly robust methods, double machine learning), then to heterogeneous effects and uplift, then to quasi-experimental designs that work even with unobserved confounders (instruments, difference-in-differences, synthetic control, regression discontinuity). It closes with recommender-specific problems, long-term effects, sensitivity analysis and a guide to choosing a design.
 
-For unit $i$ and binary treatment $T_i \in \{0,1\}$, write potential outcomes $Y_i(1)$ and $Y_i(0)$. The individual effect $Y_i(1) - Y_i(0)$ is never observed: this is the fundamental problem of causal inference. We observe $Y_i = T_i Y_i(1) + (1-T_i) Y_i(0)$. The estimands that matter:
+Each section starts with the idea in one sentence, builds intuition with a small example, and only then introduces formulas, with every symbol defined where it appears. Causal graphs are drawn as flowcharts: an arrow from A to B means "A directly causes B".
 
-- **ATE** $\tau = \mathbb{E}[Y(1) - Y(0)]$: the effect of treating everyone.
-- **ATT** $\mathbb{E}[Y(1) - Y(0) \mid T=1]$: the effect on those who were treated, the right question for "was our past coupon campaign worth it".
-- **CATE** $\tau(x) = \mathbb{E}[Y(1) - Y(0) \mid X = x]$: the heterogeneous effect, the input to targeting.
-- **LATE**: the effect on compliers, what instrumental variables identify.
+### 1. Potential outcomes, estimands and SUTVA
 
-Identification from observational data requires three assumptions:
+**The idea in one sentence.** Every unit has two possible futures, one with the treatment and one without, and a causal effect is the difference between them, but we only ever see one of the two.
 
-1. **Consistency / SUTVA.** $Y_i = Y_i(T_i)$: there is one version of treatment, and unit $i$'s outcome does not depend on other units' treatments (no interference).
-2. **Unconfoundedness (ignorability).** $\{Y(0), Y(1)\} \perp T \mid X$: given observed covariates, treatment is as good as random.
-3. **Overlap (positivity).** $0 < e(x) = P(T=1 \mid X=x) < 1$ for all $x$ in the support.
+**Building intuition.** Imagine a coupon campaign. For each customer there is the amount they would spend if they got a coupon and the amount they would spend if they did not. These are called **potential outcomes**. Only one of them ever happens, so the other is a "counterfactual": what would have happened in the world we did not observe.
 
-Under these, $\tau(x) = \mathbb{E}[Y \mid T=1, X=x] - \mathbb{E}[Y \mid T=0, X=x]$, and the ATE is its average over $X$. Randomisation buys assumption 2 by design; everything in this chapter is about buying it some other way, or replacing it with a different assumption.
+Suppose we could see both futures for four customers (we never can, which is the point):
 
-**SUTVA in our systems is violated more often than not.** In two-sided marketplaces, treating buyers with a discount moves inventory away from control buyers. In ads, a bidding change in treatment spends budget control would have won in the same auction. In social products, a notification to user A changes what user B sees. In recommendation, a model trained on pooled logs from treatment and control leaks treatment behaviour into control (the feedback-loop interference covered in [Recommender systems end to end](./14_recommender_systems_end_to_end.md)). "Multiple versions of treatment" also bites: "received a recommendation" bundles position, surface, creative and timing. Name the version you mean.
+| Customer | Spend without coupon $Y(0)$ | Spend with coupon $Y(1)$ | Individual effect | Got coupon? | What we observe |
+|---|---|---|---|---|---|
+| A | 10 | 12 | +2 | No | 10 |
+| B | 20 | 21 | +1 | No | 20 |
+| C | 50 | 60 | +10 | Yes | 60 |
+| D | 40 | 42 | +2 | Yes | 42 |
 
-### Graphs: DAGs, d-separation and the three junctions
+- The average effect over everyone (ATE) is $(2+1+10+2)/4 = 3.75$.
+- The average effect over the customers who actually got coupons (ATT) is $(10+2)/2 = 6$.
+- The naive comparison of observed means is $(60+42)/2 - (10+20)/2 = 51 - 15 = 36$.
 
-A causal DAG encodes assumptions as arrows: $A \to B$ means $A$ is a direct cause of $B$. Three junctions determine everything:
+The naive number is ten times too large. The reason: the marketing team gave coupons to big spenders, so the treated group would have spent 45 on average even without coupons, against 15 for the untreated group. That gap of $45 - 15 = 30$ is **selection bias**, and indeed $36 = 6 + 30$: the naive difference equals the ATT plus the selection bias. All of causal inference is about removing that second term.
 
-- **Fork (confounder)** $T \leftarrow C \to Y$: $C$ opens a non-causal path; conditioning on $C$ blocks it.
+**The notation.** For unit $i$ and binary treatment $T_i \in \{0,1\}$, write potential outcomes $Y_i(1)$ and $Y_i(0)$. Here $T_i = 1$ means unit $i$ was treated, $Y_i(1)$ is its outcome under treatment and $Y_i(0)$ its outcome without. The individual effect $Y_i(1) - Y_i(0)$ is never observed: this is the **fundamental problem of causal inference**. We observe
+
+$$
+Y_i = T_i Y_i(1) + (1-T_i) Y_i(0).
+$$
+
+This just says: if $T_i = 1$ we see $Y_i(1)$, otherwise we see $Y_i(0)$.
+
+**The estimands that matter.** An estimand is the exact quantity you are trying to estimate. Choosing it is the first decision in any causal analysis.
+
+- **ATE** (average treatment effect) $\tau = \mathbb{E}[Y(1) - Y(0)]$: the effect of treating everyone.
+- **ATT** (average treatment effect on the treated) $\mathbb{E}[Y(1) - Y(0) \mid T=1]$: the effect on those who were treated, the right question for "was our past coupon campaign worth it".
+- **CATE** (conditional average treatment effect) $\tau(x) = \mathbb{E}[Y(1) - Y(0) \mid X = x]$: the heterogeneous effect for units with features $X = x$, the input to targeting.
+- **LATE** (local average treatment effect): the effect on compliers, what instrumental variables identify (Section 9).
+
+**The three identifying assumptions.** "Identification" means the estimand can be written in terms of quantities you can observe. From observational data it requires three assumptions:
+
+1. **Consistency / SUTVA** (stable unit treatment value assumption). $Y_i = Y_i(T_i)$: there is one version of treatment, and unit $i$'s outcome does not depend on other units' treatments (no interference).
+2. **Unconfoundedness (ignorability).** $\{Y(0), Y(1)\} \perp T \mid X$: given observed covariates $X$, treatment is as good as random. The symbol $\perp$ means "is independent of".
+3. **Overlap (positivity).** $0 < e(x) = P(T=1 \mid X=x) < 1$ for all $x$ in the support. Here $e(x)$ is the probability of treatment for a unit with features $x$; every kind of unit must have some chance of landing in either group.
+
+Under these,
+
+$$
+\tau(x) = \mathbb{E}[Y \mid T=1, X=x] - \mathbb{E}[Y \mid T=0, X=x],
+$$
+
+and the ATE is its average over $X$. In words: within a group of identical-looking units, compare treated and untreated averages, then average those comparisons. Randomisation buys assumption 2 by design; everything in this chapter is about buying it some other way, or replacing it with a different assumption.
+
+The diagram shows how the assumptions chain together to turn an unobservable quantity into an observable one.
+
+```mermaid
+flowchart LR
+    A[Causal question] --> B[Pick estimand: ATE, ATT, CATE, LATE]
+    B --> C[Consistency and SUTVA]
+    B --> D[Unconfoundedness given X]
+    B --> E[Overlap]
+    C --> F[Effect written with observed data]
+    D --> F
+    E --> F
+    F --> G[Estimator and confidence interval]
+```
+
+**SUTVA in our systems is violated more often than not.** Interference means one unit's treatment leaks into another unit's outcome.
+
+- In two-sided marketplaces, treating buyers with a discount moves inventory away from control buyers.
+- In ads, a bidding change in treatment spends budget control would have won in the same auction.
+- In social products, a notification to user A changes what user B sees.
+- In recommendation, a model trained on pooled logs from treatment and control leaks treatment behaviour into control (the feedback-loop interference covered in [Recommender systems end to end](./14_recommender_systems_end_to_end.md)).
+
+"Multiple versions of treatment" also bites: "received a recommendation" bundles position, surface, creative and timing. Name the version you mean.
+
+### 2. Graphs: DAGs, d-separation and the three junctions
+
+**The idea in one sentence.** A causal graph writes your assumptions down as arrows, and three simple patterns of arrows tell you which variables you must adjust for and which you must leave alone.
+
+**Building intuition.** A causal DAG (directed acyclic graph: arrows, no loops) encodes assumptions as arrows: $A \to B$ means $A$ is a direct cause of $B$. Association can flow along any path between two variables, whichever way the arrows point. Some paths carry causal effect, some carry only spurious correlation. Your job is to block the spurious paths and keep the causal ones open. Three junctions determine everything:
+
+- **Fork (confounder)** $T \leftarrow C \to Y$: $C$ causes both treatment and outcome, which opens a non-causal path; conditioning on $C$ blocks it.
 - **Chain (mediator)** $T \to M \to Y$: $M$ carries part of the causal effect; conditioning on $M$ blocks it, which is wrong if you want the total effect.
-- **Collider** $T \to S \leftarrow Y$: the path is blocked by default; conditioning on $S$ (or a descendant) opens it and creates spurious association.
+- **Collider** $T \to S \leftarrow Y$: two arrows collide at $S$. The path is blocked by default; conditioning on $S$ (or a descendant of $S$) opens it and creates spurious association.
 
-Two variables are d-separated given $Z$ if every path between them is blocked by $Z$. A DAG implies conditional independences testable in data; most of its content (the missing arrows) is not testable and must be defended with domain knowledge.
+The diagram shows the three junctions side by side.
+
+```mermaid
+flowchart LR
+    subgraph Fork
+        C1[Confounder C] --> T1[Treatment T]
+        C1 --> Y1[Outcome Y]
+    end
+    subgraph Chain
+        T2[Treatment T] --> M2[Mediator M] --> Y2[Outcome Y]
+    end
+    subgraph Collider
+        T3[Treatment T] --> S3[Collider S]
+        Y3[Outcome Y] --> S3
+    end
+```
+
+**A worked collider example.** Take a population of user-item pairs split into four equal groups: item popular or not, and user interest high or low. Popularity and interest are independent, so in the population half of all pairs have high interest, for popular and unpopular items alike. Now suppose an item is exposed if it is popular *or* the user has high interest (they searched for it). Exposure is a collider. Among exposed pairs:
+
+| Group | Share of population | Exposed? |
+|---|---|---|
+| Popular, high interest | 25% | Yes |
+| Popular, low interest | 25% | Yes |
+| Unpopular, high interest | 25% | Yes |
+| Unpopular, low interest | 25% | No |
+
+Within the exposed data, popular items have high interest 50% of the time, but unpopular items have high interest 100% of the time. Conditioning on exposure created a negative association between popularity and interest that does not exist in the population. A model trained on these logs would conclude that niche items are loved, and over-predict their CTR if shown broadly.
+
+**d-separation.** Two variables are **d-separated** given a set $Z$ if every path between them is blocked by $Z$. A path is blocked if it contains a fork or chain whose middle node is in $Z$, or a collider whose middle node (and all its descendants) is not in $Z$. A DAG implies conditional independences testable in data; most of its content (the missing arrows) is not testable and must be defended with domain knowledge.
+
+**The recsys graph.** The diagram below is the canonical recommender causal graph: popularity confounds recommendation and click, user interest drives both exposure and click, and only exposed interactions are logged.
 
 ```mermaid
 flowchart LR
@@ -75,13 +165,33 @@ flowchart LR
 The recsys examples every candidate should be fluent in:
 
 - **Popularity as confounder.** Popular items are recommended more (the ranker learned popularity) and clicked more (they are good, and socially proven). The naive comparison "recommended items get 3x the clicks of non-recommended items" mixes the effect of the recommendation with the effect of popularity. Adjust for popularity, or find variation in recommendation that is independent of it.
-- **Exposure as collider.** Logged interaction data only exists for exposed items, and exposure is caused both by the recommender (driven by predicted relevance) and by the user's own behaviour (browsing depth, search). Training on "items the user saw" conditions on exposure, which opens paths between item attributes and user preference that do not exist in the population. The classic symptom: in logged data, niche items look like they have higher CTR than they would if shown broadly, because they were only shown to users who sought them out. This is the causal reading of missing-not-at-random feedback.
+- **Exposure as collider.** Logged interaction data only exists for exposed items, and exposure is caused both by the recommender (driven by predicted relevance) and by the user's own behaviour (browsing depth, search). Training on "items the user saw" conditions on exposure, which opens paths between item attributes and user preference that do not exist in the population. The classic symptom: in logged data, niche items look like they have higher CTR than they would if shown broadly, because they were only shown to users who sought them out (exactly the worked example above). This is the causal reading of missing-not-at-random feedback.
 - **Clicks as mediator.** Recommendation $\to$ click $\to$ purchase. If you want the total effect of the recommendation on purchases, do not condition on clicks. If you condition on "users who clicked", you also open a collider path when click is caused by both the recommendation and unobserved intent.
 - **M-bias.** A pre-treatment variable can be a collider: $T \leftarrow A \to Z \leftarrow B \to Y$. Adjusting for $Z$ opens a path that was closed. "Adjust for all pre-treatment covariates" is usually fine in practice, but it is a heuristic, not a theorem.
 
-### Interventions, the backdoor criterion and do-calculus
+**A common confusion.** "Control for everything you have" is not a safe default. Controlling for a confounder removes bias; controlling for a mediator removes part of the effect you want; controlling for a collider adds bias. The graph, not the data, tells you which is which.
 
-Pearl's $do(T=t)$ operator denotes setting $T$ by intervention, deleting all arrows into $T$. $P(Y \mid do(T=t))$ differs from $P(Y \mid T=t)$ exactly when there are open backdoor paths (paths into $T$).
+### 3. Interventions, the backdoor criterion and do-calculus
+
+**The idea in one sentence.** Seeing that $T = t$ and making $T = t$ are different things, and the backdoor criterion tells you which variables to adjust for so that the observational data answers the "making" question.
+
+**Building intuition.** Observing that users who saw a recommendation clicked more is "seeing". Forcing the recommendation on a random set of users is "doing". The two give different answers whenever something (like popularity) influences both whether a recommendation is shown and whether it is clicked. Pearl's $do(T=t)$ operator denotes setting $T$ by intervention, which in the graph means deleting all arrows into $T$: nothing else decides $T$ any more. $P(Y \mid do(T=t))$ differs from $P(Y \mid T=t)$ exactly when there are open **backdoor paths** (paths between $T$ and $Y$ that start with an arrow into $T$).
+
+The diagram shows this "graph surgery": the intervention cuts the arrow from the confounder into the treatment, leaving only the causal path.
+
+```mermaid
+flowchart LR
+    subgraph Observational
+        Z1[Popularity Z] --> T1[Boosted T]
+        Z1 --> Y1[CTR Y]
+        T1 --> Y1
+    end
+    subgraph AfterDo
+        Z2[Popularity Z] --> Y2[CTR Y]
+        D2[Intervention sets T] --> T2[Boosted T]
+        T2 --> Y2
+    end
+```
 
 **Backdoor criterion.** A set $Z$ satisfies the backdoor criterion relative to $(T, Y)$ if no element of $Z$ is a descendant of $T$, and $Z$ blocks every path between $T$ and $Y$ that contains an arrow into $T$. Then
 
@@ -89,17 +199,7 @@ $$
 P(Y \mid do(T=t)) = \sum_z P(Y \mid T=t, Z=z)\, P(Z=z).
 $$
 
-This is adjustment (standardisation): stratify, compute effects within strata, reweight by the population distribution of $Z$, not the treated distribution. It is the graphical counterpart of unconfoundedness given $Z$.
-
-**Front-door criterion.** If $T \to M \to Y$ is the only causal route, $M$ is unconfounded with $T$, and all backdoor paths from $M$ to $Y$ are blocked by $T$, then even with an unobserved confounder between $T$ and $Y$:
-
-$$
-P(Y \mid do(t)) = \sum_m P(m \mid t) \sum_{t'} P(Y \mid m, t')\, P(t').
-$$
-
-Rarely usable in practice but a good test of whether a candidate understands that identification is about graph structure, not about having a big model.
-
-**Do-calculus** consists of three rules that let you insert or delete observations, exchange actions and observations, and insert or delete actions under d-separation conditions in mutilated graphs. It is complete: if an effect is identifiable from a DAG, repeated application of the rules finds the formula (Shpitser and Pearl; Huang and Valtorta, 2006). In interviews, know what the rules achieve and be able to apply backdoor and front-door by hand; nobody expects you to recite the rules' exact conditions.
+Here $z$ ranges over the values of the adjustment set, $P(Y \mid T=t, Z=z)$ is the outcome distribution within stratum $z$ among units with treatment $t$, and $P(Z=z)$ is the share of stratum $z$ in the whole population. This is adjustment (standardisation): stratify, compute effects within strata, reweight by the population distribution of $Z$, not the treated distribution. It is the graphical counterpart of unconfoundedness given $Z$.
 
 **A worked Simpson's paradox with popularity.** A team compares a new "boost" treatment that was applied by an editor to some items:
 
@@ -109,44 +209,141 @@ Rarely usable in practice but a good test of whether a candidate understands tha
 | Tail | 1.2% (2,000) | 1.0% (8,000) |
 | Pooled | 4.24% | 1.70% |
 
-Pooled, boosting looks like it multiplies CTR by 2.5x. But editors boosted head items. Within strata the lifts are +0.5 and +0.2 points. Backdoor adjustment with the population mix (50% head, 50% tail by item count here) gives boosted $0.5 \times 5.0 + 0.5 \times 1.2 = 3.1\%$ vs not boosted $0.5 \times 4.5 + 0.5 \times 1.0 = 2.75\%$: an ATE of +0.35 points, about a sevenfold smaller lift than the naive +2.54. Which weights to use depends on the estimand: ATT would use the boosted items' mix (80% head), giving $0.8 \times 0.5 + 0.2 \times 0.2 = 0.44$ points.
+Step by step:
 
-### Propensity scores, matching and inverse propensity weighting
+1. **Pooled rates.** Boosted: $(8{,}000 \times 5.0\% + 2{,}000 \times 1.2\%)/10{,}000 = (400 + 24)/10{,}000 = 4.24\%$. Not boosted: $(2{,}000 \times 4.5\% + 8{,}000 \times 1.0\%)/10{,}000 = (90 + 80)/10{,}000 = 1.70\%$. Pooled, boosting looks like it multiplies CTR by 2.5x, a naive lift of +2.54 points.
+2. **Why that is wrong.** Editors boosted head items: 80% of boosted items are head, but only 20% of non-boosted items are. Head items have higher CTR anyway. Popularity is a confounder.
+3. **Within strata.** The lifts are +0.5 points (head) and +0.2 points (tail).
+4. **Backdoor adjustment** with the population mix (50% head, 50% tail by item count here) gives boosted $0.5 \times 5.0 + 0.5 \times 1.2 = 3.1\%$ vs not boosted $0.5 \times 4.5 + 0.5 \times 1.0 = 2.75\%$: an ATE of +0.35 points, about a sevenfold smaller lift than the naive +2.54.
+5. **Which weights?** That depends on the estimand: ATT would use the boosted items' mix (80% head), giving $0.8 \times 0.5 + 0.2 \times 0.2 = 0.44$ points.
 
-The **propensity score** $e(x) = P(T=1 \mid X=x)$ is a balancing score (Rosenbaum and Rubin, 1983): if unconfoundedness holds given $X$, it holds given $e(X)$. That collapses a high-dimensional adjustment problem into one dimension, which is what makes matching and stratification feasible.
+**Front-door criterion.** Sometimes the confounder is unobserved, so backdoor adjustment is impossible. If $T \to M \to Y$ is the only causal route, $M$ is unconfounded with $T$, and all backdoor paths from $M$ to $Y$ are blocked by $T$, then even with an unobserved confounder between $T$ and $Y$:
 
-- **Matching.** Pair each treated unit with one or more controls of similar $e(x)$ (or similar $X$ under a Mahalanobis metric), estimate ATT as the mean difference. Check balance after matching with standardised mean differences (rule of thumb: below 0.1 for every covariate). Matching on the propensity score is intuitive for stakeholders but statistically inefficient and its bootstrap inference is unreliable (Abadie and Imbens, 2008); in production prefer weighting or AIPW.
-- **Inverse propensity weighting.**
+$$
+P(Y \mid do(t)) = \sum_m P(m \mid t) \sum_{t'} P(Y \mid m, t')\, P(t').
+$$
+
+Here $m$ ranges over mediator values and $t'$ over treatment values. Read it in two steps: the first factor $P(m \mid t)$ is the (unconfounded) effect of $T$ on $M$; the inner sum is the effect of $M$ on $Y$, computed by backdoor-adjusting for $T$. Chaining the two gives the effect of $T$ on $Y$. Rarely usable in practice but a good test of whether a candidate understands that identification is about graph structure, not about having a big model.
+
+```mermaid
+flowchart LR
+    U[Unobserved confounder] --> T[Treatment T]
+    U --> Y[Outcome Y]
+    T --> M[Mediator M]
+    M --> Y
+```
+
+The diagram above is the front-door setting: the confounder $U$ blocks backdoor adjustment, but the fully mediated route through $M$ still identifies the effect.
+
+**Do-calculus** consists of three rules that let you insert or delete observations, exchange actions and observations, and insert or delete actions under d-separation conditions in mutilated graphs (graphs with some arrows removed by intervention). It is complete: if an effect is identifiable from a DAG, repeated application of the rules finds the formula (Shpitser and Pearl; Huang and Valtorta, 2006). In interviews, know what the rules achieve and be able to apply backdoor and front-door by hand; nobody expects you to recite the rules' exact conditions.
+
+### 4. Propensity scores, matching and inverse propensity weighting
+
+**The idea in one sentence.** Instead of adjusting for every confounder separately, adjust for one number, the probability that a unit was treated given its features, and use it to match or reweight units so treated and control groups look alike.
+
+**Building intuition.** Imagine a marketing team sent a coupon mostly to heavy users. Comparing coupon receivers with non-receivers mixes the coupon effect with the "heavy user" effect. If you knew, for each user, how likely they were to get the coupon, you could compare users who had the same likelihood but ended up on different sides. Among users with a 30% chance of receiving it, who got it is as good as a coin flip, given the features you used. That probability is the propensity score.
+
+The **propensity score** is
+
+$$
+e(x) = P(T=1 \mid X=x).
+$$
+
+Here $T$ is the binary treatment, $X$ the observed covariates and $e(x)$ the chance of treatment for a unit with covariates $x$. It is a **balancing score** (Rosenbaum and Rubin, 1983): if unconfoundedness holds given $X$, it holds given $e(X)$. That collapses a high-dimensional adjustment problem into one dimension, which is what makes matching and stratification feasible.
+
+The diagram below shows the standard workflow for propensity-based estimation.
+
+```mermaid
+flowchart LR
+    A[Covariates X and treatment T] --> B[Fit propensity model]
+    B --> C[Check overlap of scores]
+    C --> D[Match or weight units]
+    D --> E[Check covariate balance]
+    E -->|balanced| F[Estimate effect]
+    E -->|not balanced| B
+```
+
+**Matching.** Pair each treated unit with one or more controls of similar $e(x)$ (or similar $X$ under a Mahalanobis metric, a distance that rescales covariates by their covariance), then estimate ATT as the mean difference. Check balance after matching with standardised mean differences, the difference in a covariate's mean between groups divided by its pooled standard deviation (rule of thumb: below 0.1 for every covariate). Matching on the propensity score is intuitive for stakeholders but statistically inefficient, and its bootstrap inference is unreliable (Abadie and Imbens, 2008). In production prefer weighting or AIPW.
+
+**Inverse propensity weighting (IPW).** Weight each treated unit by $1/\hat e$ and each control by $1/(1-\hat e)$. A treated unit that was unlikely to be treated stands in for many similar units that were not, so it gets a large weight.
 
 $$
 \hat\tau_{\text{IPW}} = \frac{1}{n}\sum_{i=1}^{n}\left[\frac{T_i Y_i}{\hat e(X_i)} - \frac{(1-T_i) Y_i}{1-\hat e(X_i)}\right].
 $$
 
-Unbiased when $e$ is known (as in a logged randomised policy), consistent when $\hat e$ is consistent. The normalised (Hajek) version divides each sum by its sum of weights and is almost always preferable: slightly biased, much lower variance.
+Here $n$ is the number of units, $Y_i$ the observed outcome of unit $i$, $T_i \in \{0,1\}$ its treatment and $\hat e(X_i)$ its estimated propensity. The estimator is unbiased when $e$ is known (as in a logged randomised policy) and consistent when $\hat e$ is consistent. The normalised (Hajek) version divides each of the two sums by its own sum of weights instead of $n$, and is almost always preferable: slightly biased, much lower variance.
 
-**The overlap problem in numbers.** If 2% of units have $\hat e = 0.01$, their treated observations carry weight 100. The effective sample size $\text{ESS} = (\sum_i w_i)^2 / \sum_i w_i^2$ collapses: one hundred units with weight 100 among ten thousand with weight 1 give $\sum w = 20{,}000$ and $\sum w^2 \approx 1.01 \times 10^6$, so ESS is about 400 out of 10,100 units, a 25x loss. Remedies: trimming to $e \in [0.05, 0.95]$ (which changes the estimand to the overlap population, say so), overlap weights $w = 1-e$ for treated and $e$ for control (Li, Morgan and Zaslavsky, 2018), which target the population with the most clinical equipoise, or stabilised weights. Extreme propensities are also a diagnostic: if a model can predict treatment with AUC 0.98, there is no comparable control group for most treated units and no estimator will save you.
+**A small worked example.** Four users: two treated with $\hat e = 0.8$ and outcomes 10 and 12, two controls with $\hat e = 0.8$ and $\hat e = 0.2$, outcomes 8 and 4. Treated terms: $10/0.8 + 12/0.8 = 27.5$. Control terms: $8/0.2 + 4/0.8 = 40 + 5 = 45$. IPW gives $(27.5 - 45)/4 = -4.375$. Hajek normalises: treated weights sum to $2.5$, so the treated mean is $27.5/2.5 = 11$; control weights sum to $5 + 1.25 = 6.25$, so the control mean is $45/6.25 = 7.2$; the estimate is $11 - 7.2 = 3.8$. The raw version is pulled around by the weight total, which is exactly the variance the Hajek version removes.
 
-**Propensity models are classifiers optimised for the wrong thing.** A propensity model needs calibration and balance, not AUC. Adding features that predict treatment but not outcome (instruments) inflates variance and can amplify bias from residual confounding. Include confounders and outcome predictors; exclude pure treatment predictors.
+**The overlap problem in numbers.** If 2% of units have $\hat e = 0.01$, their treated observations carry weight 100. The effective sample size
 
-### Doubly robust estimation: AIPW
+$$
+\text{ESS} = \frac{(\sum_i w_i)^2}{\sum_i w_i^2}
+$$
 
-The augmented IPW estimator combines an outcome model $\hat\mu_t(x) \approx \mathbb{E}[Y \mid T=t, X=x]$ with a propensity model:
+(here $w_i$ is unit $i$'s weight) collapses. One hundred units with weight 100 among ten thousand with weight 1 give $\sum w = 20{,}000$ and $\sum w^2 \approx 1.01 \times 10^6$, so ESS is about 400 out of 10,100 units, a 25x loss. Remedies:
+
+- **Trimming** to $e \in [0.05, 0.95]$. This changes the estimand to the overlap population; say so.
+- **Overlap weights** $w = 1-e$ for treated and $w = e$ for control (Li, Morgan and Zaslavsky, 2018), which target the population with the most clinical equipoise (units for whom treatment was most uncertain).
+- **Stabilised weights**, which multiply by the marginal treatment probability to shrink the spread.
+
+Extreme propensities are also a diagnostic: if a model can predict treatment with AUC 0.98, there is no comparable control group for most treated units and no estimator will save you.
+
+**A common confusion: propensity models are classifiers optimised for the wrong thing.** A propensity model needs calibration and balance, not AUC. Adding features that predict treatment but not outcome (instruments) inflates variance and can amplify bias from residual confounding. Include confounders and outcome predictors; exclude pure treatment predictors.
+
+| Method | Estimand it naturally targets | Strength | Weakness |
+|---|---|---|---|
+| Matching | ATT | Easy to explain | Inefficient, unreliable bootstrap |
+| IPW (Horvitz-Thompson) | ATE | Unbiased with known $e$ | High variance |
+| Hajek IPW | ATE | Much lower variance | Slight bias |
+| Overlap weights | Overlap population | Bounded weights | Different estimand |
+
+### 5. Doubly robust estimation: AIPW
+
+**The idea in one sentence.** Predict each unit's outcome under both arms with a model, then use propensity weights to correct that model's mistakes, so you get a good answer if either the outcome model or the propensity model is right.
+
+**Building intuition.** Think of two independent witnesses to the same event. The outcome model guesses what each user would have done with and without treatment. The propensity model knows who was likely to be treated. AIPW starts from the outcome model's answer, then looks at the residuals (actual minus predicted) on the units we did observe and reweights them by inverse propensity to fix any systematic error. If the outcome model is perfect, residuals average to zero and the correction does nothing. If the propensity model is perfect, the weighted residuals exactly undo the outcome model's bias.
+
+The augmented IPW (AIPW) estimator combines an outcome model $\hat\mu_t(x) \approx \mathbb{E}[Y \mid T=t, X=x]$ with a propensity model:
 
 $$
 \hat\tau_{\text{AIPW}} = \frac{1}{n}\sum_{i=1}^{n}\left[\hat\mu_1(X_i) - \hat\mu_0(X_i) + \frac{T_i\,(Y_i - \hat\mu_1(X_i))}{\hat e(X_i)} - \frac{(1-T_i)\,(Y_i - \hat\mu_0(X_i))}{1-\hat e(X_i)}\right].
 $$
 
-Read it as: regression estimate plus an IPW-weighted correction for the regression's residuals. It is **doubly robust**: consistent if either the outcome model or the propensity model is correct (derivation in Q30.7). More importantly, it is the efficient influence function of the ATE, so it attains the semiparametric efficiency bound when both are correct, and its bias is a product of the two models' errors. That product structure is the bridge to double machine learning. Chapter 01 covers the same estimator in its off-policy evaluation form for logged bandit data; here the policy is "treat everyone" vs "treat no one", and the propensity usually has to be estimated.
+Here $\hat\mu_1(X_i)$ and $\hat\mu_0(X_i)$ are the predicted outcomes for unit $i$ under treatment and control, $\hat e(X_i)$ is its estimated propensity, and $Y_i$, $T_i$ are its observed outcome and treatment. Read it as: regression estimate plus an IPW-weighted correction for the regression's residuals.
 
-### Double/debiased machine learning
+**A small worked example.** A treated user with $\hat e = 0.5$, $\hat\mu_1 = 10$, $\hat\mu_0 = 7$, observed $Y = 12$. The regression part is $10 - 7 = 3$. The residual is $12 - 10 = 2$, weighted by $1/0.5$ gives $4$. This user's contribution is $3 + 4 = 7$. If the outcome model had predicted $\hat\mu_1 = 12$ exactly, the correction would be $0$ and the contribution $12 - 7 = 5$. Averaged over many users, the corrections cancel the outcome model's bias when the propensities are right.
 
-Consider the partially linear model
+```mermaid
+flowchart LR
+    A[Outcome model predicts both arms] --> C[Regression estimate]
+    B[Propensity model] --> D[Weights 1 over e]
+    A --> E[Residuals on observed arm]
+    E --> F[Weighted correction]
+    D --> F
+    C --> G[AIPW estimate]
+    F --> G
+```
+
+The diagram shows how the two models feed one estimate: the outcome model supplies both the baseline and the residuals, and the propensity model supplies the weights for the correction.
+
+**Why it matters.** AIPW is **doubly robust**: consistent if either the outcome model or the propensity model is correct (derivation in Q30.7). More importantly, it is the efficient influence function of the ATE, so it attains the semiparametric efficiency bound (the lowest variance any regular estimator can achieve under these assumptions) when both are correct, and its bias is a product of the two models' errors. That product structure is the bridge to double machine learning in the next section.
+
+**Connection to other chapters.** [Chapter 01](./01_probability_statistics_and_experimentation.md) covers the same estimator in its off-policy evaluation form for logged bandit data. Here the policy is "treat everyone" vs "treat no one", and the propensity usually has to be estimated rather than read from logs.
+
+### 6. Double/debiased machine learning
+
+**The idea in one sentence.** You can use any flexible ML model to adjust for high-dimensional confounders and still get a valid confidence interval for the treatment effect, as long as you residualise both outcome and treatment and fit the nuisance models on held-out folds.
+
+**Building intuition.** Suppose you want the effect of watch-time promotions on retention, and confounders include a 256-dimensional user embedding. Linear regression cannot adjust for that well; a gradient-boosted model can, but its regularisation biases things. The DML trick is the old economics idea of "partialling out" (Frisch-Waugh-Lovell): remove from the outcome everything $X$ predicts, remove from the treatment everything $X$ predicts, and regress what is left on what is left. Whatever variation in treatment survives is unexplained by $X$, so it behaves like an experiment.
+
+**The model.** Consider the partially linear model
 
 $$
-Y = \theta T + g(X) + \varepsilon, \qquad T = m(X) + v, \qquad \mathbb{E}[\varepsilon \mid X, T] = 0,\ \mathbb{E}[v \mid X] = 0,
+Y = \theta T + g(X) + \varepsilon, \qquad T = m(X) + v, \qquad \mathbb{E}[\varepsilon \mid X, T] = 0,\ \mathbb{E}[v \mid X] = 0.
 $$
 
-where $X$ is high-dimensional (user history, embeddings) and $g$, $m$ are arbitrary. We want $\theta$ with valid confidence intervals while using flexible ML for $g$ and $m$.
+Here $\theta$ is the constant treatment effect we want, $X$ is high-dimensional (user history, embeddings), $g$ is an arbitrary function of $X$ that drives the outcome, $m$ is an arbitrary function that drives treatment, and $\varepsilon$, $v$ are noise terms. We want $\theta$ with valid confidence intervals while using flexible ML for $g$ and $m$.
 
 **Why naive plug-in fails.** Fit $\hat g$ with a regularised learner and set $\hat\theta = \sum_i T_i (Y_i - \hat g(X_i)) / \sum_i T_i^2$. Then
 
@@ -154,64 +351,165 @@ $$
 \sqrt{n}(\hat\theta - \theta) = \underbrace{\frac{n^{-1/2}\sum_i T_i \varepsilon_i}{n^{-1}\sum_i T_i^2}}_{\text{well behaved}} + \underbrace{\frac{n^{-1/2}\sum_i m(X_i)\,(g(X_i) - \hat g(X_i))}{n^{-1}\sum_i T_i^2}}_{\text{regularisation bias}} + \dots
 $$
 
-ML estimators converge slower than $n^{-1/2}$ (say $\lVert \hat g - g \rVert \sim n^{-\varphi}$ with $\varphi < 1/2$), so the second term is of order $n^{1/2 - \varphi} \to \infty$. Regularisation shrinks $\hat g$ toward something that correlates with $m(X)$, i.e. with treatment, and that bias leaks into $\hat\theta$.
+The first term is ordinary noise and converges to a normal distribution. The second is the problem. ML estimators converge slower than $n^{-1/2}$ (say $\lVert \hat g - g \rVert \sim n^{-\varphi}$ with $\varphi < 1/2$), so the second term is of order $n^{1/2 - \varphi} \to \infty$. In words: regularisation shrinks $\hat g$ toward something that correlates with $m(X)$, that is, with treatment, and that bias leaks into $\hat\theta$.
 
-**Orthogonalisation (Frisch-Waugh-Lovell with ML).** Partial $X$ out of both sides. Let $\ell(X) = \mathbb{E}[Y \mid X] = \theta m(X) + g(X)$. Estimate $\hat\ell$ and $\hat m$ with any ML, form residuals $\tilde Y = Y - \hat\ell(X)$, $\tilde T = T - \hat m(X)$, and regress:
+**Orthogonalisation (Frisch-Waugh-Lovell with ML).** Partial $X$ out of both sides. Let $\ell(X) = \mathbb{E}[Y \mid X] = \theta m(X) + g(X)$. Estimate $\hat\ell$ and $\hat m$ with any ML, form residuals $\tilde Y = Y - \hat\ell(X)$ and $\tilde T = T - \hat m(X)$, and regress:
 
 $$
 \hat\theta = \frac{\sum_i \tilde T_i \tilde Y_i}{\sum_i \tilde T_i^2}.
 $$
 
-This solves the empirical moment of the score $\psi(W;\theta,\eta) = \big(Y - \ell(X) - \theta(T - m(X))\big)\big(T - m(X)\big)$ with nuisance $\eta = (\ell, m)$. The score is **Neyman orthogonal**: its Gateaux derivative with respect to the nuisances vanishes at the truth,
+Here $\tilde Y_i$ is the part of unit $i$'s outcome not predicted by $X$, and $\tilde T_i$ is the part of its treatment not predicted by $X$.
+
+**A small worked example.** Three users with residuals $(\tilde T, \tilde Y) = (0.5, 1.0), (-0.5, -0.8), (0.2, 0.3)$. Then $\sum \tilde T \tilde Y = 0.5 + 0.4 + 0.06 = 0.96$ and $\sum \tilde T^2 = 0.25 + 0.25 + 0.04 = 0.54$, so $\hat\theta = 0.96/0.54 \approx 1.78$. It is just a slope through the origin on residuals.
+
+**Neyman orthogonality, step by step.** The estimator solves the empirical moment of the score
+
+$$
+\psi(W;\theta,\eta) = \big(Y - \ell(X) - \theta(T - m(X))\big)\big(T - m(X)\big)
+$$
+
+with data $W = (Y, T, X)$ and nuisance $\eta = (\ell, m)$ (functions we must estimate but do not care about). The score is **Neyman orthogonal**: its Gateaux derivative (directional derivative) with respect to the nuisances vanishes at the truth,
 
 $$
 \partial_r\, \mathbb{E}\big[\psi(W; \theta_0, \eta_0 + r(\eta - \eta_0))\big]\Big|_{r=0} = 0.
 $$
 
-Check: perturbing $\ell$ by $\delta_\ell$ gives $-\mathbb{E}[\delta_\ell(X)\, v] = 0$ because $\mathbb{E}[v \mid X] = 0$; perturbing $m$ by $\delta_m$ gives $\mathbb{E}[\theta\delta_m(X) v] - \mathbb{E}[\varepsilon\, \delta_m(X)] = 0$. First-order errors in the nuisances do not move the estimate; the remaining bias is second order, of size roughly $\sqrt{n}\, \lVert \hat m - m \rVert\, \lVert \hat \ell - \ell \rVert$. That vanishes if each nuisance converges faster than $n^{-1/4}$, a rate that random forests, boosted trees and neural nets plausibly achieve on structured data.
+Here $\theta_0$, $\eta_0$ are the true values and $r$ scales a perturbation of the nuisances. Check it directly:
 
-**Cross-fitting.** If the same data fit $\hat\eta$ and evaluate the score, overfitting creates a correlation between $\hat\eta$ errors and the noise. Split into $K$ folds, fit nuisances on $K-1$ folds, compute residuals on the held-out fold, pool. This removes the need for Donsker conditions and lets you use arbitrary learners (Chernozhukov et al., 2018, *Double/debiased machine learning for treatment and structural parameters*). Use 5 folds; repeat with multiple splits and take the median estimate to reduce split sensitivity.
+1. Perturbing $\ell$ by $\delta_\ell$ gives $-\mathbb{E}[\delta_\ell(X)\, v] = 0$ because $\mathbb{E}[v \mid X] = 0$.
+2. Perturbing $m$ by $\delta_m$ gives $\mathbb{E}[\theta\delta_m(X) v] - \mathbb{E}[\varepsilon\, \delta_m(X)] = 0$.
+3. So first-order errors in the nuisances do not move the estimate. The remaining bias is second order, of size roughly $\sqrt{n}\, \lVert \hat m - m \rVert\, \lVert \hat \ell - \ell \rVert$.
+4. That vanishes if each nuisance converges faster than $n^{-1/4}$, a rate that random forests, boosted trees and neural nets plausibly achieve on structured data.
 
-Production notes: DML gives you a valid interval only if unconfoundedness holds given $X$. It does not fix confounding, it fixes the statistical problem of using ML for adjustment. The interactive (binary-treatment) version of DML uses exactly the AIPW score with cross-fitted nuisances; for binary treatments prefer it over the partially linear model, which estimates a variance-weighted average effect rather than the ATE when effects are heterogeneous.
+**Cross-fitting.** If the same data fit $\hat\eta$ and evaluate the score, overfitting creates a correlation between $\hat\eta$ errors and the noise. Split into $K$ folds, fit nuisances on $K-1$ folds, compute residuals on the held-out fold, pool. This removes the need for Donsker conditions (technical limits on model complexity) and lets you use arbitrary learners (Chernozhukov et al., 2018, *Double/debiased machine learning for treatment and structural parameters*). Use 5 folds; repeat with multiple splits and take the median estimate to reduce split sensitivity.
 
-### Heterogeneous treatment effects: meta-learners and causal forests
+The diagram shows one round of cross-fitted DML.
 
-Targeting decisions need $\tau(x)$, not $\tau$. The meta-learners (Künzel et al., 2019; Nie and Wager, 2021; Kennedy, 2023) reduce CATE estimation to supervised learning:
+```mermaid
+flowchart TD
+    A[Split data into K folds] --> B[Fit outcome model l on K-1 folds]
+    A --> C[Fit treatment model m on K-1 folds]
+    B --> D[Outcome residuals on held-out fold]
+    C --> E[Treatment residuals on held-out fold]
+    D --> F[Pool residuals over all folds]
+    E --> F
+    F --> G[Regress outcome residual on treatment residual]
+    G --> H[Theta with confidence interval]
+```
 
-- **S-learner.** One model $\hat\mu(x, t)$; $\hat\tau(x) = \hat\mu(x,1) - \hat\mu(x,0)$. With regularised trees, treatment is often never split on and the CATE shrinks to zero. Fine when effects are large and simple.
-- **T-learner.** Separate $\hat\mu_1$, $\hat\mu_0$; subtract. Each model's errors add, and when arms are imbalanced (2% treated) the treated model is noisy, producing spurious heterogeneity.
-- **X-learner.** Fit T-learner models, impute individual effects $D^1_i = Y_i - \hat\mu_0(X_i)$ for treated and $D^0_i = \hat\mu_1(X_i) - Y_i$ for control, regress each on $X$ to get $\hat\tau_1, \hat\tau_0$, combine $\hat\tau(x) = e(x)\hat\tau_0(x) + (1-e(x))\hat\tau_1(x)$. Strong when one arm is small.
-- **R-learner.** Minimise the Robinson-residual loss
+**Production notes.**
+
+- DML gives you a valid interval only if unconfoundedness holds given $X$. It does not fix confounding; it fixes the statistical problem of using ML for adjustment.
+- The interactive (binary-treatment) version of DML uses exactly the AIPW score with cross-fitted nuisances. For binary treatments prefer it over the partially linear model, which estimates a variance-weighted average effect rather than the ATE when effects are heterogeneous.
+
+### 7. Heterogeneous treatment effects: meta-learners and causal forests
+
+**The idea in one sentence.** Targeting decisions need the effect for each kind of user, the conditional average treatment effect $\tau(x) = \mathbb{E}[Y(1) - Y(0) \mid X = x]$, not just one average $\tau$.
+
+**Building intuition.** A discount might lift purchases by 4 points for price-sensitive new users and by 0 for loyal subscribers. The average of 1 point hides that you should send it to one group only. Meta-learners turn this into ordinary supervised learning by choosing what to regress on what. The meta-learners (Künzel et al., 2019; Nie and Wager, 2021; Kennedy, 2023) reduce CATE estimation to supervised learning:
+
+- **S-learner.** One model $\hat\mu(x, t)$ with treatment as a feature; $\hat\tau(x) = \hat\mu(x,1) - \hat\mu(x,0)$. With regularised trees, treatment is often never split on and the CATE shrinks to zero. Fine when effects are large and simple.
+- **T-learner.** Separate models $\hat\mu_1$, $\hat\mu_0$ per arm; subtract. Each model's errors add, and when arms are imbalanced (2% treated) the treated model is noisy, producing spurious heterogeneity.
+- **X-learner.** Fit T-learner models, impute individual effects $D^1_i = Y_i - \hat\mu_0(X_i)$ for treated and $D^0_i = \hat\mu_1(X_i) - Y_i$ for control, regress each on $X$ to get $\hat\tau_1, \hat\tau_0$, and combine $\hat\tau(x) = e(x)\hat\tau_0(x) + (1-e(x))\hat\tau_1(x)$. Strong when one arm is small, because the weight shifts toward the model trained on the larger arm's imputations.
+- **R-learner.** Minimise the Robinson-residual loss below, the heterogeneous generalisation of DML's orthogonal regression.
+- **DR-learner.** Regress the cross-fitted AIPW pseudo-outcome on $X$.
+
+The R-learner objective is
 
 $$
-\hat\tau = \arg\min_\tau \sum_i \Big[(Y_i - \hat\ell(X_i)) - (T_i - \hat e(X_i))\,\tau(X_i)\Big]^2 + \Lambda(\tau),
+\hat\tau = \arg\min_\tau \sum_i \Big[(Y_i - \hat\ell(X_i)) - (T_i - \hat e(X_i))\,\tau(X_i)\Big]^2 + \Lambda(\tau).
 $$
 
-the heterogeneous generalisation of DML's orthogonal regression. Equivalent to a weighted regression of $\tilde Y / \tilde T$ on $X$ with weights $\tilde T^2$.
+Here $\hat\ell(X_i)$ predicts the outcome from covariates only, $\hat e(X_i)$ is the propensity, $\tau(\cdot)$ is the CATE function being learned and $\Lambda(\tau)$ a regulariser. It is equivalent to a weighted regression of $\tilde Y / \tilde T$ on $X$ with weights $\tilde T^2$.
 
-- **DR-learner.** Compute the cross-fitted AIPW pseudo-outcome $\phi_i = \hat\mu_1 - \hat\mu_0 + T_i(Y_i - \hat\mu_1)/\hat e - (1-T_i)(Y_i - \hat\mu_0)/(1-\hat e)$ and regress it on $X$. Since $\mathbb{E}[\phi \mid X] = \tau(X)$ under correct nuisances, and errors are again second order, it has oracle-type guarantees.
-
-**Causal forests** (Wager and Athey, 2018; Athey, Tibshirani and Wager, 2019, generalised random forests) grow trees that split to maximise heterogeneity in effects, use **honesty** (one subsample chooses splits, another estimates leaf effects), and solve a local orthogonalised moment equation, which yields asymptotically normal pointwise estimates with confidence intervals. In practice they are the strongest default for tabular CATE with up to a few hundred features; for embeddings-heavy settings use DR or R-learners with neural nets.
-
-The uncomfortable truth: CATE models are hard to validate because there is no ground truth per unit. You validate them through policy value on held-out randomised data (Qini, below), calibration by bucket (does the top decile's predicted uplift match its measured uplift), and tests of heterogeneity such as the best linear predictor test of Chernozhukov et al. Training data for CATE should come from a randomised experiment whenever possible; CATE from observational data stacks confounding risk on top of high variance.
-
-### Uplift modelling and Qini curves
-
-Uplift modelling is CATE estimation for targeting: coupons, notifications, retargeting ads, retention offers. The population divides into four types by response with and without treatment: **persuadables** (respond only if treated), **sure things** (respond anyway), **lost causes** (never respond) and **sleeping dogs** (respond only if not treated, e.g. users who churn when reminded they are paying). A response model targets sure things and persuadables indiscriminately and pays for sure things; an uplift model targets persuadables and avoids sleeping dogs.
-
-Evaluation on a held-out randomised set: rank users by predicted uplift, and for the top fraction $\phi$ compute
+The DR-learner pseudo-outcome is
 
 $$
-Q(\phi) = Y_T(\phi) - Y_C(\phi)\,\frac{N_T(\phi)}{N_C(\phi)},
+\phi_i = \hat\mu_1 - \hat\mu_0 + \frac{T_i(Y_i - \hat\mu_1)}{\hat e} - \frac{(1-T_i)(Y_i - \hat\mu_0)}{1-\hat e},
 $$
 
-with $Y_T, Y_C$ the counts of responders and $N_T, N_C$ the counts of users among treated and control in the top $\phi$. This is the **Qini curve**: incremental responders if you treated the top $\phi$. The uplift curve variant uses $\big(Y_T/N_T - Y_C/N_C\big)(N_T + N_C)$. The area between the curve and the random-targeting diagonal is the Qini coefficient (or AUUC). Report the curve, not just the area: the decision is where to cut, and that depends on cost.
+with all nuisances evaluated at $X_i$ and cross-fitted. Since $\mathbb{E}[\phi \mid X] = \tau(X)$ under correct nuisances, and errors are again second order, it has oracle-type guarantees (it does nearly as well as if the nuisances were known).
 
-**Decision rule with costs.** Treat user $x$ if $\tau(x) \cdot v > c$, where $v$ is the value of a response and $c$ the cost of treating (coupon face value redeemed by sure things counts as cost too). With a budget, sort by $\tau(x) v - c$ and treat until the budget or the marginal value hits zero. Treat negative-uplift users never.
+**Worked X-learner combination.** With $e(x) = 0.02$ (2% treated), suppose $\hat\tau_1(x) = 0.9$ and $\hat\tau_0(x) = 0.5$. The X-learner gives $0.02 \times 0.5 + 0.98 \times 0.9 = 0.892$, almost entirely $\hat\tau_1$. That is the design. $\hat\tau_1$ is fitted on imputations $D^1 = Y - \hat\mu_0(X)$, and $\hat\mu_0$ was trained on the large control arm, so those imputations are accurate. $\hat\tau_0$ relies on $\hat\mu_1$, trained on the tiny treated arm, so it is noisy and gets weight 0.02.
 
-### Instrumental variables
+| Learner | Core move | Best when | Watch out for |
+|---|---|---|---|
+| S | One model, toggle treatment | Large, simple effects | Shrinks CATE to zero |
+| T | One model per arm | Balanced arms | Spurious heterogeneity |
+| X | Impute effects, cross-weight | One small arm | More moving parts |
+| R | Residual-on-residual loss | Need orthogonality | Unstable when $\tilde T$ small |
+| DR | Regress AIPW pseudo-outcome | General default | Extreme propensities |
 
-When the treatment $D$ (say, podcast consumption) is confounded by unobserved intent, an **instrument** $Z$ rescues identification if it satisfies:
+**Causal forests** (Wager and Athey, 2018; Athey, Tibshirani and Wager, 2019, generalised random forests) grow trees that split to maximise heterogeneity in effects rather than in outcomes, use **honesty** (one subsample chooses splits, another estimates leaf effects), and solve a local orthogonalised moment equation, which yields asymptotically normal pointwise estimates with confidence intervals. In practice they are the strongest default for tabular CATE with up to a few hundred features; for embeddings-heavy settings use DR or R-learners with neural nets.
+
+**The uncomfortable truth.** CATE models are hard to validate because there is no ground truth per unit: you never see both $Y(1)$ and $Y(0)$ for one user. You validate them through:
+
+- policy value on held-out randomised data (Qini, next section);
+- calibration by bucket: does the top decile's predicted uplift match its measured uplift;
+- tests of heterogeneity such as the best linear predictor test of Chernozhukov et al.
+
+Training data for CATE should come from a randomised experiment whenever possible; CATE from observational data stacks confounding risk on top of high variance.
+
+### 8. Uplift modelling and Qini curves
+
+**The idea in one sentence.** Uplift modelling is CATE estimation for targeting (coupons, notifications, retargeting ads, retention offers): send the treatment to the users it changes, not to the users who would respond anyway.
+
+**Building intuition.** The population divides into four types by response with and without treatment:
+
+| Type | Responds if treated | Responds if not treated | Should you treat |
+|---|---|---|---|
+| Persuadables | Yes | No | Yes |
+| Sure things | Yes | Yes | No, you pay for nothing |
+| Lost causes | No | No | No |
+| Sleeping dogs | No | Yes | Never, you cause harm |
+
+Sleeping dogs are real: users who churn when a reminder tells them they are paying. A response model, which predicts $P(\text{respond} \mid \text{treated})$, targets sure things and persuadables indiscriminately and pays for sure things. An uplift model targets persuadables and avoids sleeping dogs.
+
+The diagram contrasts what the two kinds of model rank users by.
+
+```mermaid
+flowchart LR
+    U[All users] --> R[Response model]
+    U --> M[Uplift model]
+    R -->|ranks by response if treated| R1[Sure things and persuadables]
+    M -->|ranks by change in response| M1[Persuadables only]
+    M -->|lowest scores| M2[Sleeping dogs excluded]
+```
+
+**Evaluation on a held-out randomised set.** Rank users by predicted uplift, and for the top fraction $\phi$ compute
+
+$$
+Q(\phi) = Y_T(\phi) - Y_C(\phi)\,\frac{N_T(\phi)}{N_C(\phi)}.
+$$
+
+Here $Y_T(\phi)$ and $Y_C(\phi)$ are the counts of responders, and $N_T(\phi)$ and $N_C(\phi)$ the counts of users, among treated and control users in the top $\phi$. The ratio rescales control responders to the treated group's size. This is the **Qini curve**: incremental responders if you treated the top $\phi$. The uplift curve variant uses $\big(Y_T/N_T - Y_C/N_C\big)(N_T + N_C)$. The area between the curve and the random-targeting diagonal is the Qini coefficient (or AUUC, area under the uplift curve). Report the curve, not just the area: the decision is where to cut, and that depends on cost.
+
+**Worked example.** In the top 10% by predicted uplift there are 1,000 treated users with 120 responders and 800 control users with 48 responders. Then $Q = 120 - 48 \times 1{,}000/800 = 120 - 60 = 60$ incremental responders. The uplift-curve version gives $(0.12 - 0.06) \times 1{,}800 = 108$, because it scales to all 1,800 users in the slice rather than to the treated ones.
+
+**Decision rule with costs.** Treat user $x$ if
+
+$$
+\tau(x) \cdot v > c,
+$$
+
+where $\tau(x)$ is the predicted uplift in response probability, $v$ is the value of a response and $c$ the cost of treating (coupon face value redeemed by sure things counts as cost too). For example, with $v = 50$ dollars and $c = 2$ dollars, treat only users with uplift above $2/50 = 4$ points. With a budget, sort by $\tau(x) v - c$ and treat until the budget runs out or the marginal value hits zero. Treat negative-uplift users never.
+
+### 9. Instrumental variables
+
+**The idea in one sentence.** When you cannot randomise the treatment itself, find something random that nudges people toward it, and scale the nudge's effect on the outcome by its effect on the treatment.
+
+**Building intuition.** The treatment $D$ (say, podcast consumption) is confounded by unobserved intent: people who love audio both listen to podcasts and stay longer. You cannot measure intent, so adjustment fails. But if a coin flip changes how often podcasts are shown, the coin is unrelated to intent, and any retention difference between coin outcomes must flow through the extra listening it caused. The coin is an **instrument** $Z$.
+
+```mermaid
+flowchart LR
+    Z[Instrument Z: randomised nudge] --> D[Treatment D: podcast listening]
+    U[Unobserved intent] --> D
+    U --> Y[Outcome Y: retention]
+    D --> Y
+```
+
+The diagram shows the IV graph: $Z$ reaches $Y$ only through $D$, and $Z$ has no arrow from the unobserved confounder $U$. An instrument rescues identification if it satisfies:
 
 1. **Relevance:** $Z$ moves $D$ (testable; first-stage F-statistic).
 2. **Exclusion:** $Z$ affects $Y$ only through $D$ (untestable; argue it).
@@ -221,85 +519,212 @@ When the treatment $D$ (say, podcast consumption) is confounded by unobserved in
 The **Wald estimator** for binary $Z$:
 
 $$
-\hat\tau_{\text{IV}} = \frac{\mathbb{E}[Y \mid Z=1] - \mathbb{E}[Y \mid Z=0]}{\mathbb{E}[D \mid Z=1] - \mathbb{E}[D \mid Z=0]},
+\hat\tau_{\text{IV}} = \frac{\mathbb{E}[Y \mid Z=1] - \mathbb{E}[Y \mid Z=0]}{\mathbb{E}[D \mid Z=1] - \mathbb{E}[D \mid Z=0]}.
 $$
 
-the intent-to-treat effect divided by the first-stage effect. Under the four assumptions it identifies the **LATE**, the effect on compliers: units whose $D$ is changed by $Z$ (Imbens and Angrist, 1994). With covariates or continuous $D$, use two-stage least squares.
+The numerator is the intent-to-treat effect (the effect of the nudge on the outcome); the denominator is the first-stage effect (the effect of the nudge on the treatment). Under the four assumptions it identifies the **LATE** (local average treatment effect), the effect on compliers: units whose $D$ is changed by $Z$ (Imbens and Angrist, 1994). With covariates or continuous $D$, use two-stage least squares: regress $D$ on $Z$, then regress $Y$ on the fitted $D$.
 
-The single most useful IV pattern in our industry: **an A/B test as an instrument for a behaviour you cannot randomise.** You cannot force users to listen to podcasts, but you can randomise a ranking change that promotes podcasts. If treatment raises the share of users who listen from 20% to 26% and 90-day retention from 70.0% to 70.3%, the Wald estimate is $0.3 / 6 = 0.05$, i.e. five retention points per listener among the users nudged into listening. This is how teams estimate the downstream value of "recommender-induced consumption" of a category. The exclusion restriction is the fight: the ranking change also removed other content from the feed, which can affect retention directly. Weak instruments (first-stage F well below 10, the old Stock-Yogo rule; recent work argues for considerably higher thresholds for valid t-tests) produce estimates biased toward OLS and intervals that are too narrow; use Anderson-Rubin intervals when F is marginal.
+**The single most useful IV pattern in our industry: an A/B test as an instrument for a behaviour you cannot randomise.** You cannot force users to listen to podcasts, but you can randomise a ranking change that promotes podcasts. If treatment raises the share of users who listen from 20% to 26% and 90-day retention from 70.0% to 70.3%, the Wald estimate is $0.3 / 6 = 0.05$, that is, five retention points per listener among the users nudged into listening. This is how teams estimate the downstream value of "recommender-induced consumption" of a category.
 
-### Difference-in-differences
+**Where it breaks.**
 
-When a change hits one group at a known time and not another, compare changes, not levels:
+- **Exclusion is the fight.** The ranking change also removed other content from the feed, which can affect retention directly. Then part of the 0.3 points is not due to listening, and the estimate is wrong.
+- **Weak instruments.** First-stage F well below 10 (the old Stock-Yogo rule; recent work argues for considerably higher thresholds for valid t-tests) produces estimates biased toward OLS and intervals that are too narrow. Use Anderson-Rubin intervals when F is marginal.
+- **LATE is not ATE.** Compliers nudged by a ranking tweak are marginal listeners; the effect on die-hard listeners may differ.
+
+### 10. Difference-in-differences
+
+**The idea in one sentence.** When a change hits one group at a known time and not another, compare changes, not levels.
+
+**Building intuition.** A new checkout flow launches in Spain in March but not in Italy. Spain's conversion rose from 3.0% to 3.6%; Italy's rose from 2.5% to 2.8% over the same period, perhaps due to seasonality. Spain started higher, so comparing levels is meaningless, and Spain's raw +0.6 points includes the seasonal rise. Subtracting Italy's change removes it: $(3.6 - 3.0) - (2.8 - 2.5) = 0.6 - 0.3 = 0.3$ points.
 
 $$
 \hat\tau_{\text{DiD}} = \big(\bar Y_{\text{treat,post}} - \bar Y_{\text{treat,pre}}\big) - \big(\bar Y_{\text{ctrl,post}} - \bar Y_{\text{ctrl,pre}}\big).
 $$
 
-Identification rests on **parallel trends**: absent treatment, the treated group's outcome would have moved like the control's. It allows fixed level differences but not differential trends. Evidence comes from pre-period event-study plots (leads should be near zero), placebo tests on fake treatment dates and on outcomes that should not move. It does not come from a p-value on pre-trends alone, which is underpowered and induces pre-testing bias.
+Here each $\bar Y$ is the mean outcome of the treated or control group in the pre- or post-period.
 
-**Staggered adoption.** When markets launch at different times, the two-way fixed effects regression $Y_{it} = \alpha_i + \lambda_t + \tau D_{it} + \varepsilon_{it}$ implicitly uses already-treated units as controls for later-treated ones, and with time-varying effects the weights on some comparisons go negative: the TWFE coefficient can even have the wrong sign (Goodman-Bacon, 2021; de Chaisemartin and D'Haultfoeuille, 2020). Use estimators that only compare to not-yet-treated or never-treated units (Callaway and Sant'Anna, 2021; Sun and Abraham, 2021) and report effects by cohort and time since adoption.
+**The key assumption.** Identification rests on **parallel trends**: absent treatment, the treated group's outcome would have moved like the control's. It allows fixed level differences but not differential trends. Evidence comes from pre-period event-study plots (estimated "effects" in periods before treatment, called leads, should be near zero) and placebo tests on fake treatment dates and on outcomes that should not move. It does not come from a p-value on pre-trends alone, which is underpowered and induces pre-testing bias.
 
-Inference: cluster standard errors at the level treatment was assigned (market, not user). With five treated markets, clustered errors are unreliable; use randomisation inference or wild cluster bootstrap and be honest that the interval is wide.
-
-### Synthetic control
-
-When one unit (a country, a city, a large advertiser) is treated, build a weighted combination of untreated donor units that matches its pre-period trajectory (Abadie, Diamond and Hainmueller, 2010):
+**Staggered adoption.** When markets launch at different times, the two-way fixed effects (TWFE) regression
 
 $$
-\hat Y_{1t}(0) = \sum_{j=2}^{J+1} w_j Y_{jt}, \qquad w_j \ge 0,\ \sum_j w_j = 1,
+Y_{it} = \alpha_i + \lambda_t + \tau D_{it} + \varepsilon_{it}
 $$
 
-with weights chosen to minimise pre-period discrepancy on outcomes and predictors. The effect is $Y_{1t} - \hat Y_{1t}(0)$ post-treatment. The convex-hull constraint prevents extrapolation: if the treated unit is the largest market, no convex combination can match it, and you should match on normalised or log outcomes or use augmented synthetic control. Inference is by **placebo**: run the procedure pretending each donor was treated and see where the real effect ranks in the distribution of post/pre RMSPE ratios. With 20 donors the smallest achievable p-value is about 1/21. Synthetic difference-in-differences (Arkhangelsky et al., 2021) blends unit and time weights and is often more robust. Production use: market-level pricing changes, regulatory changes (a law that forces a feed to become non-personalised in one jurisdiction), brand campaigns, and marketplace launches where user-level randomisation would violate SUTVA.
+(with $\alpha_i$ a unit effect, $\lambda_t$ a time effect, $D_{it}$ an indicator that unit $i$ is treated at time $t$) implicitly uses already-treated units as controls for later-treated ones. With time-varying effects the weights on some comparisons go negative, and the TWFE coefficient can even have the wrong sign (Goodman-Bacon, 2021; de Chaisemartin and D'Haultfoeuille, 2020). Use estimators that only compare to not-yet-treated or never-treated units (Callaway and Sant'Anna, 2021; Sun and Abraham, 2021) and report effects by cohort and time since adoption.
 
-### Regression discontinuity
+The diagram shows why staggered TWFE goes wrong and what the fix compares instead.
 
-When treatment is assigned by a threshold on a running variable $R$, units just above and just below the cutoff $c$ are comparable:
+```mermaid
+flowchart TD
+    A[Market A launches in March] --> C[TWFE comparison]
+    B[Market B launches in June] --> C
+    C -->|uses A as control for B after March| D[A still changing from its own launch]
+    D --> E[Negative weights, possibly wrong sign]
+    F[Modern estimators] -->|compare only to| G[Not-yet-treated or never-treated units]
+```
+
+**Inference.** Cluster standard errors at the level treatment was assigned (market, not user). With five treated markets, clustered errors are unreliable; use randomisation inference or wild cluster bootstrap and be honest that the interval is wide.
+
+### 11. Synthetic control
+
+**The idea in one sentence.** When only one unit (a country, a city, a large advertiser) is treated, build its counterfactual as a weighted blend of untreated donor units that tracked it closely before the change (Abadie, Diamond and Hainmueller, 2010).
+
+**Building intuition.** A pricing change launches only in Brazil. No single country looks like Brazil, but 0.5 Mexico + 0.3 Colombia + 0.2 Argentina might match Brazil's weekly bookings for the past two years. After launch, that blend is "Brazil without the change". If the blend predicts 100,000 weekly bookings and Brazil records 104,000, the estimated effect is 4,000 bookings a week.
+
+$$
+\hat Y_{1t}(0) = \sum_{j=2}^{J+1} w_j Y_{jt}, \qquad w_j \ge 0,\ \sum_j w_j = 1.
+$$
+
+Here unit 1 is the treated unit, units $2$ to $J+1$ are the $J$ donors, $Y_{jt}$ is donor $j$'s outcome at time $t$, and $w_j$ its weight. Weights are chosen to minimise pre-period discrepancy on outcomes and predictors. The effect is $Y_{1t} - \hat Y_{1t}(0)$ post-treatment.
+
+**Caveats and inference.**
+
+- The convex-hull constraint (non-negative weights summing to one) prevents extrapolation. But if the treated unit is the largest market, no convex combination can match it; match on normalised or log outcomes or use augmented synthetic control.
+- Inference is by **placebo**: run the procedure pretending each donor was treated and see where the real effect ranks in the distribution of post/pre RMSPE ratios (root mean squared prediction error after vs before treatment). With 20 donors the smallest achievable p-value is about 1/21.
+- Synthetic difference-in-differences (Arkhangelsky et al., 2021) blends unit and time weights and is often more robust.
+
+**Production use.** Market-level pricing changes, regulatory changes (a law that forces a feed to become non-personalised in one jurisdiction), brand campaigns, and marketplace launches where user-level randomisation would violate SUTVA.
+
+### 12. Regression discontinuity
+
+**The idea in one sentence.** When treatment is assigned by a threshold on a running variable $R$ (a score that decides eligibility), units just above and just below the cutoff $c$ are comparable, so the jump in outcomes at the cutoff is the causal effect there.
+
+**Building intuition.** A seller with rating above 4.5 gets a badge. Sellers rated 4.49 and 4.51 are essentially identical, yet only one has the badge. If sales jump from 100 to 112 orders a month right at 4.5, while the curve is smooth everywhere else, the badge is worth about 12 orders a month for sellers near 4.5.
 
 $$
 \tau_{\text{RD}} = \lim_{r \downarrow c} \mathbb{E}[Y \mid R = r] - \lim_{r \uparrow c} \mathbb{E}[Y \mid R = r].
 $$
 
-Estimate with local linear regression on each side within a bandwidth $h$ chosen by a data-driven MSE-optimal rule, with bias-corrected robust intervals (Calonico, Cattaneo and Titiunik, 2014). **Fuzzy RD**, where crossing the cutoff raises the probability of treatment rather than determining it, is an IV with the indicator $\mathbb{1}[R \ge c]$ as instrument. Threats: manipulation of the running variable (test with a density test at the cutoff, McCrary-style), other things changing at the same cutoff, and the fact that the estimate is local to units near $c$.
+Here the first limit is the expected outcome approaching the cutoff from above, and the second from below.
 
-Our systems are full of cutoffs. A ranker scores items and the top $K$ enter a carousel; an ads auction has a reserve price; a quality classifier above 0.8 makes an item eligible for the home feed; a fraud score above a threshold triggers friction; a seller with rating above 4.5 gets a badge. Each is a free quasi-experiment if you log the score and the threshold. The item ranked $K$ vs the item ranked $K+1$ has nearly identical score but very different exposure; the jump in downstream outcomes estimates the causal effect of the slot, cleaner than any position-bias model trained on observational clicks. Caveat: rank is a discrete running variable and neighbours compete for the same attention, so compare score-based cutoffs when possible.
+**Estimation.** Use local linear regression on each side within a bandwidth $h$ chosen by a data-driven MSE-optimal rule, with bias-corrected robust intervals (Calonico, Cattaneo and Titiunik, 2014). **Fuzzy RD**, where crossing the cutoff raises the probability of treatment rather than determining it, is an IV with the indicator $\mathbb{1}[R \ge c]$ as instrument.
 
-### The causal effect of recommendations
+**Threats.**
 
-The question every recsys leader eventually faces: how much of the engagement attributed to the recommender is incremental, and how much would have happened through search, direct navigation or another surface? Observational click-through rates overstate the effect because recommendations are shown for items the user was likely to engage with anyway, the confounding is through user intent.
+- Manipulation of the running variable: units nudge themselves over the line. Test with a density test at the cutoff, McCrary-style (a pile-up just above $c$ is a red flag).
+- Other things changing at the same cutoff.
+- The estimate is local to units near $c$.
 
-Sharma, Hofman and Watts (2015, *Estimating the causal impact of recommendation systems from observational data*) used a natural experiment on Amazon logs: find focal products that received an exogenous traffic shock (e.g. from external media coverage) while direct traffic to the recommended product stayed flat. Then the increase in click-throughs to the recommended product is attributable to the recommendation. Their estimate: roughly three-quarters of observed recommendation click-throughs would likely have occurred without the recommendation. The exact share varies by category and is debated, but the order of magnitude has been replicated often enough that you should assume a large fraction of recommendation-attributed engagement is not incremental until shown otherwise.
+**Why it matters in practice: our systems are full of cutoffs.** A ranker scores items and the top $K$ enter a carousel; an ads auction has a reserve price; a quality classifier above 0.8 makes an item eligible for the home feed; a fraud score above a threshold triggers friction; a seller with rating above 4.5 gets a badge. Each is a free quasi-experiment if you log the score and the threshold. The item ranked $K$ vs the item ranked $K+1$ has nearly identical score but very different exposure; the jump in downstream outcomes estimates the causal effect of the slot, cleaner than any position-bias model trained on observational clicks. Caveat: rank is a discrete running variable and neighbours compete for the same attention, so compare score-based cutoffs when possible.
 
-The cleaner modern answers: holdouts (a small percentage of users or sessions with recommendations replaced by a popularity baseline or removed; see Chapter 01 for long-running holdouts), surface-level switchback or geo experiments, and RD on slot cutoffs. Any of these produces numbers that are smaller than attributed engagement and far more useful for investment decisions.
+```mermaid
+flowchart LR
+    A[Log score and threshold] --> B[Keep units within bandwidth h]
+    B --> C[Density test at cutoff]
+    C -->|no pile-up| D[Local linear fit each side]
+    C -->|pile-up| X[Manipulation: design invalid]
+    D --> E[Jump at cutoff with robust interval]
+```
 
-### Training on logged data: deconfounded recommenders
+The diagram is the practical RD checklist: log, restrict to the bandwidth, rule out manipulation, then fit and read the jump.
 
-A recommender trained on logged interactions learns $P(\text{click} \mid \text{exposed}, u, i)$ under the old policy's exposure distribution, confounded by whatever drove exposure. Families of fixes:
+### 13. The causal effect of recommendations
 
-- **Propensity-weighted training.** Weight each logged interaction by $1/P(\text{exposure} \mid u, i)$ (Schnabel et al., 2016, *Recommendations as treatments*). Needs exposure propensities: logged by the serving policy if it is stochastic, otherwise estimated, with the usual overlap problems. Doubly robust variants combine an imputation model of missing ratings with propensity weighting.
-- **Exposure modelling / substitute confounders.** Wang, Liang, Charlin and Blei (2020, *Causal inference for recommender systems*) proposed the deconfounded recommender: fit a model of which items each user is exposed to (e.g. Poisson factorisation of the exposure matrix), use its fitted exposure as a substitute for unobserved confounders, and condition the outcome model on it. It inherits the logic of the deconfounder for multiple causes; that framework is debated in the literature on whether a substitute confounder can be identified without further assumptions, so treat it as a useful regulariser against exposure bias rather than a guarantee of causal identification.
-- **Randomised exploration data.** A small uniformly random or epsilon-greedy slice gives unbiased data for evaluation and debiasing (e.g., as a teacher or as a correction set). The most robust fix and the one most often vetoed for its short-term cost. See [Reinforcement learning for recommendation](./26_reinforcement_learning_for_recommendation.md) and [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md) for the sample-selection-bias version in conversion modelling.
+**The idea in one sentence.** Much of the engagement attributed to a recommender would have happened anyway through search, direct navigation or another surface, so attributed clicks overstate incremental value.
 
-### Long-term effects via surrogates
+**Building intuition.** A user about to buy a phone case sees one in "customers also bought" and clicks it. The log credits the recommender, but the user would likely have searched for a case a minute later. Recommendations are shown for items the user was likely to engage with anyway; the confounding is through user intent. Observational click-through rates therefore overstate the effect.
 
-Experiments run two weeks; the outcome that matters (12-month retention, lifetime value) arrives after the decision. The **surrogate index** (Athey, Chetty, Imbens and Kang, 2019, *The surrogate index: combining short-term proxies to estimate long-term treatment effects more rapidly and precisely*) learns, from historical observational data, a model $h(S) = \mathbb{E}[Y_{\text{long}} \mid S, X]$ where $S$ is a vector of short-term outcomes (sessions, diversity of consumption, subscriptions, saves). In a new experiment, the effect on $h(S)$ estimates the long-term effect, under two assumptions:
+**The classic natural experiment.** Sharma, Hofman and Watts (2015, *Estimating the causal impact of recommendation systems from observational data*) used Amazon logs. They found focal products that received an exogenous traffic shock (for example from external media coverage) while direct traffic to the recommended product stayed flat. Then the increase in click-throughs to the recommended product is attributable to the recommendation. Their estimate: roughly three-quarters of observed recommendation click-throughs would likely have occurred without the recommendation. The exact share varies by category and is debated, but the order of magnitude has been replicated often enough that you should assume a large fraction of recommendation-attributed engagement is not incremental until shown otherwise. In numbers: if logs attribute 1,000,000 weekly purchases to recommendations, plan on something like 250,000 being incremental.
+
+**The cleaner modern answers.**
+
+- Holdouts: a small percentage of users or sessions with recommendations replaced by a popularity baseline or removed (see [Chapter 01](./01_probability_statistics_and_experimentation.md) for long-running holdouts).
+- Surface-level switchback or geo experiments.
+- RD on slot cutoffs (previous section).
+
+Any of these produces numbers that are smaller than attributed engagement and far more useful for investment decisions.
+
+### 14. Training on logged data: deconfounded recommenders
+
+**The idea in one sentence.** A recommender trained on logged interactions learns $P(\text{click} \mid \text{exposed}, u, i)$ under the old policy's exposure distribution, confounded by whatever drove exposure, so you must correct for how items were chosen to be shown.
+
+**Building intuition.** If the old policy showed horror films mostly to horror fans, the logs say horror films get clicked a lot, but only among people pre-selected to like them. A new model trained naively learns "horror is popular" and over-recommends it. This feedback loop is the cause-and-effect chain below.
+
+```mermaid
+flowchart LR
+    A[Old policy picks exposures] --> B[Logged clicks on exposed items only]
+    B --> C[New model trained on logs]
+    C --> D[New policy repeats old exposure bias]
+    D --> A
+    E[Fix: propensity weights, exposure model, or random slice] -.-> C
+```
+
+Families of fixes:
+
+- **Propensity-weighted training.** Weight each logged interaction by $1/P(\text{exposure} \mid u, i)$, where $u$ is the user and $i$ the item (Schnabel et al., 2016, *Recommendations as treatments*). An item shown to a user with probability 0.05 counts 20 times; one shown with probability 0.5 counts twice. This needs exposure propensities: logged by the serving policy if it is stochastic, otherwise estimated, with the usual overlap problems. Doubly robust variants combine an imputation model of missing ratings with propensity weighting.
+- **Exposure modelling / substitute confounders.** Wang, Liang, Charlin and Blei (2020, *Causal inference for recommender systems*) proposed the deconfounded recommender: fit a model of which items each user is exposed to (for example Poisson factorisation of the exposure matrix), use its fitted exposure as a substitute for unobserved confounders, and condition the outcome model on it. It inherits the logic of the deconfounder for multiple causes. That framework is debated in the literature on whether a substitute confounder can be identified without further assumptions, so treat it as a useful regulariser against exposure bias rather than a guarantee of causal identification.
+- **Randomised exploration data.** A small uniformly random or epsilon-greedy slice gives unbiased data for evaluation and debiasing (for example as a teacher or as a correction set). The most robust fix, and the one most often vetoed for its short-term cost.
+
+See [Reinforcement learning for recommendation](./26_reinforcement_learning_for_recommendation.md) and [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md) for the sample-selection-bias version in conversion modelling.
+
+### 15. Long-term effects via surrogates
+
+**The idea in one sentence.** Experiments run two weeks, but the outcome that matters (12-month retention, lifetime value) arrives after the decision, so predict the long-term outcome from many short-term signals and measure the experiment's effect on that prediction.
+
+**Building intuition.** From years of history you know how week-two sessions, saves, consumption diversity and subscriptions relate to 12-month retention. Fit that relationship once. In a new two-week experiment, feed each user's short-term signals into it; the difference in predicted retention between arms is your estimate of the long-term effect.
+
+The **surrogate index** (Athey, Chetty, Imbens and Kang, 2019, *The surrogate index: combining short-term proxies to estimate long-term treatment effects more rapidly and precisely*) learns, from historical observational data,
+
+$$
+h(S) = \mathbb{E}[Y_{\text{long}} \mid S, X],
+$$
+
+where $S$ is a vector of short-term outcomes (sessions, diversity of consumption, subscriptions, saves), $X$ are pre-treatment covariates and $Y_{\text{long}}$ is the long-term outcome. In a new experiment, the effect on $h(S)$ estimates the long-term effect.
+
+**Worked example.** Suppose the fitted index is $h = 0.40 + 0.02 \times \text{weekly sessions} + 0.05 \times \text{saves}$ (retention probability). Control averages 5 sessions and 1 save: $h = 0.40 + 0.10 + 0.05 = 0.55$. Treatment averages 5.5 sessions and 1.2 saves: $h = 0.40 + 0.11 + 0.06 = 0.57$. The predicted long-term effect is +2 retention points, available in two weeks rather than twelve months.
+
+```mermaid
+flowchart LR
+    subgraph Historical
+        H1[Short-term surrogates S] --> H2[Fit index h of S and X]
+        H3[Observed long-term outcome] --> H2
+    end
+    subgraph NewExperiment
+        E1[Treatment vs control] --> E2[Surrogates S after two weeks]
+        E2 --> E3[Apply h]
+        E3 --> E4[Estimated long-term effect]
+    end
+    H2 --> E3
+```
+
+The diagram shows the two phases: learn the index on history, then apply it to a fresh experiment. It works under two assumptions:
 
 1. **Surrogacy:** treatment is independent of the long-term outcome given the surrogates (all of the treatment's effect flows through $S$).
 2. **Comparability:** the relation between $S$ and $Y_{\text{long}}$ is the same in the historical data and in the experiment.
 
-Surrogacy is more plausible with many surrogates than with one, which is the point of the index. It fails when the treatment changes a pathway the surrogates do not measure: a notification change that lifts week-two sessions but erodes trust, or a clickbait ranking that lifts clicks but not satisfaction. Validate on past experiments that ran long enough: does the surrogate-predicted effect match the realised 6-month effect across, say, 30 historical launches? Chapter 21 ([Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md)) covers the metric-design side.
+**Where it breaks.** Surrogacy is more plausible with many surrogates than with one, which is the point of the index. It fails when the treatment changes a pathway the surrogates do not measure: a notification change that lifts week-two sessions but erodes trust, or a clickbait ranking that lifts clicks but not satisfaction. Validate on past experiments that ran long enough: does the surrogate-predicted effect match the realised 6-month effect across, say, 30 historical launches? Chapter 21 ([Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md)) covers the metric-design side.
 
-### Sensitivity analysis and E-values
+### 16. Sensitivity analysis and E-values
 
-Every observational estimate rests on "no unmeasured confounding". Sensitivity analysis asks how strong an unmeasured confounder would have to be to explain the effect away. The **E-value** (VanderWeele and Ding, 2017) for an observed risk ratio $RR > 1$:
+**The idea in one sentence.** Every observational estimate rests on "no unmeasured confounding", so report how strong a hidden confounder would have to be to explain the effect away.
+
+**Building intuition.** You find that users who enable notifications are 1.3 times as likely to be retained, after adjusting for observed covariates. A sceptic says "engaged users enable notifications". Rather than argue, you compute the confounder strength needed to erase the 1.3 and ask whether anything plausible is that strong.
+
+The **E-value** (VanderWeele and Ding, 2017) for an observed risk ratio $RR > 1$:
 
 $$
 E = RR + \sqrt{RR\,(RR - 1)}.
 $$
 
-It is the minimum strength of association, on the risk-ratio scale, that an unmeasured confounder would need with both treatment and outcome, conditional on measured covariates, to fully explain away the estimate. For $RR = 1.3$, $E = 1.3 + \sqrt{0.39} \approx 1.92$; for $RR = 2$, $E \approx 3.41$. Compute it for the confidence limit closest to 1 too. Benchmark against measured covariates: if the strongest observed confounder (say, prior-month activity) has a risk ratio of 3 with both treatment and outcome, an E-value of 1.9 is not reassuring. For continuous outcomes and regression, use the omitted-variable-bias framework of Cinelli and Hazlett (2020), which expresses robustness as the partial $R^2$ a confounder would need.
+Here $RR$ is the adjusted risk ratio of the outcome between treated and untreated. $E$ is the minimum strength of association, on the risk-ratio scale, that an unmeasured confounder would need with both treatment and outcome, conditional on measured covariates, to fully explain away the estimate.
 
-### Choosing a design
+**Worked numbers.**
+
+- For $RR = 1.3$: $E = 1.3 + \sqrt{1.3 \times 0.3} = 1.3 + \sqrt{0.39} \approx 1.92$.
+- For $RR = 2$: $E = 2 + \sqrt{2} \approx 3.41$.
+- Compute it for the confidence limit closest to 1 too. If the interval for $RR = 1.3$ has lower limit 1.1, its E-value is $1.1 + \sqrt{0.11} \approx 1.43$, a much weaker defence.
+
+**Benchmark against measured covariates.** If the strongest observed confounder (say, prior-month activity) has a risk ratio of 3 with both treatment and outcome, an E-value of 1.9 is not reassuring: an unmeasured confounder only two-thirds as strong as one you already know about would erase the effect.
+
+**For continuous outcomes and regression**, use the omitted-variable-bias framework of Cinelli and Hazlett (2020), which expresses robustness as the partial $R^2$ a confounder would need (the share of residual variance in treatment and outcome it would have to explain).
+
+### 17. Choosing a design
+
+**The idea in one sentence.** Pick the design that leans on the most defensible assumption available, preferring randomisation and natural experiments over statistical adjustment.
+
+**Building intuition.** Each question below asks whether the world handed you something close to a coin flip. If it did, use it; only when every door is closed do you fall back on adjusting for observed covariates and then stress-testing that adjustment. The decision tree below walks through the questions in order.
 
 ```mermaid
 flowchart TD
@@ -316,6 +741,26 @@ flowchart TD
 ```
 
 The order is deliberate: each step down trades a design-based assumption for a modelling assumption. Selection-on-observables is last because it is the easiest to run and the hardest to defend.
+
+| Design | Key assumption | Estimand | Section |
+|---|---|---|---|
+| A/B test | Randomisation, SUTVA | ATE | [Chapter 01](./01_probability_statistics_and_experimentation.md) |
+| IV / encouragement | Exclusion, monotonicity | LATE on compliers | 9 |
+| Regression discontinuity | No manipulation, continuity at cutoff | Effect at the cutoff | 12 |
+| Difference-in-differences | Parallel trends | ATT | 10 |
+| Synthetic control | Pre-period fit carries over | Effect on the treated unit | 11 |
+| AIPW / DML | Unconfoundedness, overlap | ATE or ATT | 5, 6, 16 |
+
+### Key takeaways
+
+- Start with the estimand (ATE, ATT, LATE, CATE) and the identifying assumption; the estimator comes last, and no model size fixes a confounding problem.
+- Draw the DAG: adjust for confounders on backdoor paths, never for colliders or mediators, and use backdoor or front-door formulas by hand.
+- Propensity methods need overlap, calibration and balance, not AUC; check effective sample size and say when trimming changes the estimand.
+- AIPW and cross-fitted DML let you use flexible ML for nuisances with valid intervals, because their bias is a product of two model errors.
+- For targeting, estimate CATE or uplift (DR-learner, R-learner, causal forests), validate on randomised holdouts with Qini curves, and treat only where $\tau(x) \cdot v > c$.
+- Prefer design-based quasi-experiments: an A/B test as an instrument, cutoffs for RD, staggered launches for modern DiD, synthetic control for single markets.
+- Assume much recommendation-attributed engagement is not incremental, debias training on logged data, and use validated surrogate indices for long-term effects.
+- Always finish observational claims with sensitivity analysis: E-values or partial $R^2$, benchmarked against the strongest measured confounder.
 
 ## Question bank
 

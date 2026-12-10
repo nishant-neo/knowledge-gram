@@ -29,15 +29,30 @@ Staff candidates reason about the mechanics: the identifier is the inductive bia
 
 ## Primer: what you must own
 
-### The paradigm
+This primer covers generative retrieval: the idea of replacing a vector index with a model that directly *writes out* the identifier of the right document or item. It starts with the paradigm and its first systems (DSI and NCI), then spends several sections on the identifier itself, because the way you name documents is the single biggest design choice. After that it covers decoding (constrained beam search), the flagship recommendation system (TIGER), the hard operational problems (scale and freshness), a direct comparison with dense retrieval, the quieter use of semantic IDs as ranking features, large generative recommenders, evaluation and failure modes. Each section opens with the idea in one sentence, builds intuition with a small example, and only then shows the formulas.
 
-Dense retrieval learns $f(q)$ and $g(d)$ and searches $\arg\max_d f(q)^\top g(d)$ with an external index. Generative retrieval learns a conditional distribution over document identifiers,
+### 1. The paradigm: retrieval as decoding
+
+**The idea in one sentence.** Instead of embedding queries and documents and searching an external index, generative retrieval trains one sequence-to-sequence model to output the identifier of a relevant document, token by token.
+
+**Building intuition.** Think of a librarian. A dense retriever is a librarian who turns your question into coordinates, then walks to the shelf whose coordinates are closest. A generative retriever is a librarian who has memorised the catalogue and simply *says* the call number: "section 3, shelf 7, book 42". There is no separate map of the library to consult; the knowledge lives in the librarian's head.
+
+To make this concrete, suppose every document has a two-token identifier, such as `3-7`. Given a query, the model first predicts the first token. Say it gives token 3 a probability of 0.6. Then, *conditioned on having said 3*, it predicts the second token and gives 7 a probability of 0.5. The probability of the full identifier `3-7` is the product, $0.6 \times 0.5 = 0.3$. Retrieval means finding the identifiers with the highest such products.
+
+**The formula.** Dense retrieval learns two encoders, $f(q)$ for queries and $g(d)$ for documents, and searches $\arg\max_d f(q)^\top g(d)$ with an external index (see [Chapter 7](./07_ann_search_and_vector_indexing.md) for how that index works). Generative retrieval instead learns a conditional distribution over document identifiers (docids):
 
 $$
 P_\theta(z \mid q) = \prod_{l=1}^{L} P_\theta(z_l \mid z_{<l}, q),
 $$
 
-where $z = (z_1, \dots, z_L)$ is the docid as a token sequence. Retrieval is decoding: beam search over identifiers, constrained to the set of valid identifiers. The corpus lives in the parameters; the "index" is the prefix trie of valid identifiers.
+Here $q$ is the query, $\theta$ are the model's parameters, $z = (z_1, \dots, z_L)$ is the docid written as a sequence of $L$ tokens, $z_l$ is the token at position $l$, and $z_{<l}$ means all tokens before position $l$. Each factor is one step of the decoder, exactly like a language model predicting the next word.
+
+**What replaces the index.** Retrieval is decoding: beam search over identifiers, constrained to the set of valid identifiers (Section 7 explains beam search). Two consequences follow:
+
+- **The corpus lives in the parameters.** The model must have memorised which identifier corresponds to which content.
+- **The "index" is the prefix trie of valid identifiers.** A trie is a tree in which each path from the root spells out a valid identifier. It stops the model from inventing identifiers that do not exist.
+
+The diagram below shows the full flow, from a query (or, in recommendation, a user's history) to a list of items.
 
 ```mermaid
 flowchart LR
@@ -48,20 +63,48 @@ flowchart LR
   B --> R[Top B identifiers mapped to items]
 ```
 
-### DSI and NCI
+**A common confusion.** "Generative" here does not mean the model writes a new document or an answer. It writes an *address*. The output is a pointer into an existing corpus, so this is still retrieval, not retrieval-augmented generation.
 
-**DSI** (Tay et al., 2022, *Transformer Memory as a Differentiable Search Index*). A T5 model is trained on two tasks at once:
+### 2. DSI and NCI: the first systems and what they taught us
+
+**The idea in one sentence.** The first generative retrievers showed that a model can memorise a corpus by learning document-to-ID mappings, but it only learns to *retrieve* when it also sees query-like inputs for every document.
+
+**Building intuition.** Imagine teaching a student a library of 100,000 books. You can show them each book and say its call number (memorisation). You can also ask them real questions and tell them which book answers each one (retrieval practice). If you only have real questions for 10,000 of the books, the student has practised answering questions for just 10% of the library. For the other 90,000 books, they know "this text has call number 3-7-1-42", but they have never learned that a *question* about that text should lead to that number. Reading a page and hearing a question are very different inputs. That gap is exactly what DSI exposed and NCI fixed.
+
+**DSI** (Tay et al., 2022, *Transformer Memory as a Differentiable Search Index*). A T5 model (an encoder-decoder transformer) is trained on two tasks at once:
 
 - **Indexing**: input document text (or a prefix of it), output its docid. This is how the model "memorises" the corpus.
-- **Retrieval**: input a query, output the docid of a relevant document. Requires labelled (query, doc) pairs, available only for a subset of documents.
+- **Retrieval**: input a query, output the docid of a relevant document. This requires labelled (query, doc) pairs, which are available only for a subset of documents.
 
-Training multi-task with an appropriate ratio of indexing to retrieval examples mattered; so did model size. Results on Natural Questions subsets (10K to 320K documents) were competitive with dual encoders at those scales.
+Two things mattered. First, training multi-task with an appropriate ratio of indexing to retrieval examples. Second, model size: bigger models memorised better. Results on Natural Questions subsets (10K to 320K documents) were competitive with dual encoders (two-tower dense retrievers) at those scales.
 
-**NCI** (Wang et al., 2022, *A Neural Corpus Indexer for Document Retrieval*) improved on DSI with: (1) **query generation** (docT5query-style synthetic queries for every document) so that every document has retrieval-task examples, which turned out to be the dominant factor; (2) a **prefix-aware weight-adaptive decoder**, where the output projection depends on the position and prefix, because token "3" at level 1 means something different from "3" at level 2; (3) consistency regularisation.
+**NCI** (Wang et al., 2022, *A Neural Corpus Indexer for Document Retrieval*) improved on DSI with three changes:
 
-The lesson that survived: generative retrieval needs query-like training examples for *every* document. The indexing task alone does not teach the model to map queries to ids.
+1. **Query generation.** A docT5query-style model writes synthetic queries for every document, so that every document has retrieval-task examples. This turned out to be the dominant factor.
+2. **A prefix-aware weight-adaptive decoder.** The output projection (the final layer that scores tokens) depends on the position and the prefix. The reason: token "3" at level 1 means something different from "3" at level 2, so it should not share one output vector.
+3. **Consistency regularisation**, which encourages stable predictions across slightly perturbed inputs.
 
-### Docid design: the identifier is the inductive bias
+The diagram below shows how these training signals combine into one model.
+
+```mermaid
+flowchart LR
+  D[Document text] -->|indexing task| M[Seq2seq model]
+  L[Labelled queries for some docs] -->|retrieval task| M
+  G[Synthetic queries for every doc] -->|retrieval task, NCI| M
+  M --> O[Outputs docid tokens]
+```
+
+**The lesson that survived.** Generative retrieval needs query-like training examples for *every* document. The indexing task alone does not teach the model to map queries to ids. This point comes back at scale (Section 9), where synthetic queries became the most important ingredient.
+
+**Why it matters in practice.** If someone proposes generative retrieval for a corpus where most documents have no queries, the first question is: how good is your query generator on those documents? Weak synthetic queries for the long tail mean weak retrieval for the long tail (see Section 15).
+
+### 3. Docid design: the identifier is the inductive bias
+
+**The idea in one sentence.** How you name documents decides what the model can generalise, because documents that share identifier prefixes share learned decoding paths.
+
+**Building intuition.** Compare two ways of numbering houses. In one city, house numbers are random: number 48213 may sit next to 7. In another city, addresses are hierarchical: country, city, street, house. A courier in the second city who has never visited a particular house can still get to the right street, because the first parts of the address carry meaning. Generative retrieval works the same way. An inductive bias is an assumption built into a model that helps it generalise; here, the identifier scheme *is* that assumption.
+
+**The main schemes.** The table compares the options.
 
 | Scheme | How assigned | Strengths | Weaknesses |
 |---|---|---|---|
@@ -71,105 +114,340 @@ The lesson that survived: generative retrieval needs query-like training example
 | Learned codes (RQ-VAE) | Residual quantisation of content embeddings | Compact, coarse-to-fine, trainable, controllable vocabulary size | Codebook collapse, collisions, ID drift on retrain |
 | Lexical / title IDs | Titles, URLs or n-grams as identifiers | Human-readable, leverages LM pretraining | Ambiguous, non-unique, long |
 
-**Hierarchical k-means (DSI semantic IDs).** Embed every document with a pretrained encoder. Cluster into $k$ groups (DSI used $k=10$); recursively cluster any group larger than $c$ documents (DSI used $c=100$); a leaf with at most $c$ documents assigns each an index. The docid is the path of cluster indices plus the leaf index. Similar documents share prefixes, so the decoder's early steps are a coarse topical routing decision.
+Here $N$ is the number of documents. An atomic scheme needs a softmax (output layer) with one entry per document, so its size grows with the corpus.
 
-**Semantic IDs via RQ-VAE.** The modern default in recommendation. Given a content embedding $x$ (e.g., from a text encoder applied to item metadata), an encoder produces latent $z = E(x)$. Residual quantisation with $L$ codebooks $\{e^l_k\}_{k=1}^{K}$:
+**Hierarchical k-means (DSI semantic IDs).** The recipe has three steps:
+
+1. Embed every document with a pretrained encoder.
+2. Cluster into $k$ groups (DSI used $k=10$). Recursively cluster any group larger than $c$ documents (DSI used $c=100$).
+3. A leaf with at most $c$ documents assigns each document an index.
+
+The docid is the path of cluster indices plus the leaf index.
+
+**A worked example.** Take $N = 100{,}000$ documents and assume clusters are perfectly balanced. Level 1 splits them into 10 clusters of about 10,000. Each is larger than 100, so level 2 splits each into 10 clusters of about 1,000. Level 3 gives clusters of about 100, which is at most $c$, so recursion stops. Each document then gets a leaf index from 0 to 99. A docid looks like `3-7-1-42`: cluster 3, sub-cluster 7, sub-sub-cluster 1, position 42. In practice clusters are uneven, so some paths are deeper than others.
+
+The diagram shows this recursive split.
+
+```mermaid
+flowchart TD
+  A[All 100000 docs] --> B[Cluster 3: about 10000 docs]
+  A --> B2[Other 9 clusters]
+  B --> C[Sub-cluster 7: about 1000 docs]
+  B --> C2[Other 9 sub-clusters]
+  C --> E[Sub-sub-cluster 1: about 100 docs]
+  E --> F[Leaf index 42: docid 3-7-1-42]
+```
+
+**Why it matters.** Similar documents share prefixes, so the decoder's early steps are a coarse topical routing decision ("this is about sports"), and later steps make finer distinctions. A model that has learned to route sports queries to prefix 3 can route a new sports query there even if it has never seen the exact target document.
+
+**A common confusion.** Semantic IDs are not free generalisation. The clustering is fixed by an *external* embedding model. If that embedding groups documents badly for your queries, the decoder inherits the mistake and cannot fix it.
+
+
+### 4. Semantic IDs via RQ-VAE: learned, coarse-to-fine codes
+
+**The idea in one sentence.** Instead of clustering once with a fixed embedding, train a small autoencoder whose bottleneck is a stack of codebooks, so each item gets a short tuple of codes that goes from coarse to fine.
+
+**Building intuition.** Think of describing a colour to a friend over the phone in three passes. First you say "blue" (the biggest, most informative choice). Then you correct the remaining difference: "a bit towards green". Then you correct what is still left: "slightly darker". Each pass describes the *residual*, the part the earlier passes missed. Residual quantisation (RQ) does exactly this with vectors, and a VAE-style autoencoder (an encoder that compresses and a decoder that reconstructs) learns the space in which those passes work well. This is the modern default for semantic IDs in recommendation.
+
+**A small worked example.** Use 2-dimensional vectors and two levels with two codewords each.
+
+- Latent: $z = (0.9, 0.4)$.
+- Level 1 codebook: $e^1_0 = (1, 0)$, $e^1_1 = (0, 1)$. Squared distances: to $e^1_0$ it is $0.01 + 0.16 = 0.17$; to $e^1_1$ it is $0.81 + 0.36 = 1.17$. So $c_1 = 0$, and the residual is $r_1 = (0.9, 0.4) - (1, 0) = (-0.1, 0.4)$.
+- Level 2 codebook: $e^2_0 = (0, 0.5)$, $e^2_1 = (-0.5, 0)$. Squared distances: to $e^2_0$ it is $0.01 + 0.01 = 0.02$; to $e^2_1$ it is $0.16 + 0.16 = 0.32$. So $c_2 = 0$, and $r_2 = (-0.1, -0.1)$.
+- Reconstruction: $\hat z = (1, 0) + (0, 0.5) = (1, 0.5)$, with squared error $0.02$.
+
+The semantic ID is $(0, 0)$. The first code did most of the work; the second refined it.
+
+**The formulas.** Given a content embedding $x$ (for example, from a text encoder applied to item metadata), an encoder produces a latent $z = E(x)$. Residual quantisation uses $L$ codebooks $\{e^l_k\}_{k=1}^{K}$:
 
 $$
 r_0 = z, \qquad c_l = \arg\min_k \lVert r_{l-1} - e^{l}_k \rVert^2, \qquad r_l = r_{l-1} - e^{l}_{c_l}, \qquad \hat z = \sum_{l=1}^{L} e^{l}_{c_l}.
 $$
 
-The decoder reconstructs $\hat x = D(\hat z)$. The loss, with stop-gradient $\operatorname{sg}$ and the straight-through estimator for the encoder:
+Here $r_{l}$ is the residual left after level $l$, $e^l_k$ is the $k$-th codeword of the level-$l$ codebook, $K$ is the codebook size, $c_l$ is the index of the nearest codeword at level $l$, and $\hat z$ is the quantised latent, the sum of the chosen codewords.
+
+The decoder reconstructs $\hat x = D(\hat z)$. The training loss uses a stop-gradient operator $\operatorname{sg}$ (treat its argument as a constant during backpropagation) and the straight-through estimator for the encoder (copy the gradient from $\hat z$ to $z$, because $\arg\min$ has no gradient):
 
 $$
 \mathcal{L} = \lVert x - \hat x \rVert^2 + \sum_{l=1}^{L} \Big( \lVert \operatorname{sg}[r_{l-1}] - e^{l}_{c_l} \rVert^2 + \beta \lVert r_{l-1} - \operatorname{sg}[e^{l}_{c_l}] \rVert^2 \Big).
 $$
 
-The first term trains encoder and decoder; the codebook term moves codewords toward residuals assigned to them; the commitment term ($\beta \approx 0.25$) keeps the encoder from drifting away from the codebook. The semantic ID is $(c_1, \dots, c_L)$. Coarse-to-fine by construction: $c_1$ captures the largest variance direction cluster, later levels refine.
+Here $x$ is the input embedding, $\hat x$ the reconstruction, and $\beta$ a weight on the commitment term. Read the three parts one at a time:
 
-Capacity: $L$ levels of $K$ codes give $K^L$ cells; TIGER used $L=3$, $K=256$, about 16.7M cells.
+1. **Reconstruction term** $\lVert x - \hat x \rVert^2$ trains the encoder and decoder.
+2. **Codebook term** moves each chosen codeword toward the residuals assigned to it (the residual is frozen, so only the codeword moves).
+3. **Commitment term** ($\beta \approx 0.25$) pulls the encoder output toward its codeword (the codeword is frozen), which keeps the encoder from drifting away from the codebook.
 
-### Collisions: unavoidable by arithmetic
+The semantic ID is $(c_1, \dots, c_L)$. It is coarse-to-fine by construction: $c_1$ captures the cluster along the largest variance direction, and later levels refine it.
 
-With $N$ items and $M = K^L$ cells, even a perfectly uniform assignment yields an expected number of colliding pairs
+The diagram shows the data flow through an RQ-VAE.
+
+```mermaid
+flowchart LR
+  A[Item metadata] --> B[Text encoder: embedding x]
+  B --> C[Encoder E: latent z]
+  C --> D[Level 1 codebook: pick c1]
+  D -->|residual r1| E[Level 2 codebook: pick c2]
+  E -->|residual r2| F[Level 3 codebook: pick c3]
+  F --> G[Sum of codewords: z hat]
+  G --> H[Decoder D: reconstruct x]
+  D --> I[Semantic ID c1, c2, c3]
+  E --> I
+  F --> I
+```
+
+**Capacity.** $L$ levels of $K$ codes give $K^L$ cells. TIGER used $L = 3$ and $K = 256$, which gives $256^3 \approx 16.7$ million cells.
+
+**Trade-offs versus the other schemes.** RQ-VAE codes are compact, coarse-to-fine, trainable and let you control vocabulary size. The costs are codebook collapse, collisions and ID drift on retrain (retraining can reassign IDs to existing items). The next two sections cover the first two problems.
+
+### 5. Collisions: unavoidable by arithmetic
+
+**The idea in one sentence.** When many items share a limited number of code cells, some items will receive the same semantic ID, and simple counting shows this happens far sooner than intuition suggests.
+
+**Building intuition.** This is the birthday paradox. With 23 people and 365 possible birthdays, there are $\binom{23}{2} = 253$ pairs of people, and each pair shares a birthday with probability $1/365$. The expected number of shared-birthday pairs is $253 / 365 \approx 0.69$, even though 23 is much smaller than 365. Semantic IDs behave the same way: what matters is the number of *pairs*, which grows with the square of the item count.
+
+**The formula.** With $N$ items and $M = K^L$ cells, even a perfectly uniform assignment yields an expected number of colliding pairs
 
 $$
 \mathbb{E}[\text{pairs}] = \binom{N}{2}\frac{1}{M} \approx \frac{N^2}{2M}.
 $$
 
-For $N = 10^6$, $M = 256^3 \approx 1.68 \times 10^7$: about $3 \times 10^4$ colliding pairs. Real assignments are far from uniform (popular regions of content space are dense), so collisions are much more frequent. And genuine near-duplicates (same product in two colours) *should* land in the same cell. Fixes:
+Here $\binom{N}{2} = N(N-1)/2$ is the number of item pairs and $1/M$ is the chance that a given pair lands in the same cell under uniform assignment.
 
-- **Disambiguation token**: append an extra level $c_{L+1}$ that enumerates items within a cell (TIGER appends a fourth token). Simple; the last token is effectively an atomic ID within the cell, carrying no semantics.
-- **More levels or larger codebooks**: reduces collisions but lengthens decoding and sparsifies training signal per code.
-- **Collision-aware training**: penalise or re-assign to the second-nearest code at the last level when a cell is over capacity (balanced assignment).
+**A worked example.** For $N = 10^6$ and $M = 256^3 \approx 1.68 \times 10^7$:
 
-### Codebook collapse and utilisation
+$$
+\frac{N^2}{2M} = \frac{10^{12}}{3.36 \times 10^{7}} \approx 3 \times 10^4 .
+$$
 
-Collapse: many codewords are never selected ("dead codes"), so effective capacity is a fraction of $K$. Causes: poor initialisation (random codewords far from the data), the encoder output collapsing into a low-dimensional region, and the rich-get-richer dynamic where only selected codes receive gradient.
+So about 30,000 colliding pairs, even though there are almost 17 times more cells than items.
 
-Measure per level:
+**Why reality is worse.** Real assignments are far from uniform: popular regions of content space are dense, so collisions are much more frequent. And some collisions are correct: genuine near-duplicates (the same product in two colours) *should* land in the same cell. You cannot "train away" collisions; you must resolve them.
+
+**Fixes.** The table compares the three standard options.
+
+| Fix | How it works | Cost |
+|---|---|---|
+| Disambiguation token | Append an extra level $c_{L+1}$ that enumerates items within a cell; TIGER appends a fourth token | Simple, but the last token is effectively an atomic ID within the cell and carries no semantics |
+| More levels or larger codebooks | Increase $M = K^L$ | Lengthens decoding and sparsifies the training signal per code |
+| Collision-aware training | Penalise, or re-assign to the second-nearest code at the last level, when a cell is over capacity: balanced assignment | More complex training; slightly worse reconstruction for moved items |
+
+The diagram shows how the disambiguation token resolves a collision.
+
+```mermaid
+flowchart LR
+  A[Red shirt] --> C[Cell 12-200-7]
+  B[Blue shirt] --> C
+  C --> D[Collision]
+  D --> E[Red shirt: 12-200-7-0]
+  D --> F[Blue shirt: 12-200-7-1]
+```
+
+### 6. Codebook collapse and utilisation
+
+**The idea in one sentence.** Codebook collapse means many codewords are never selected ("dead codes"), so the effective capacity is only a fraction of $K$, and this quietly damages collisions and decoding.
+
+**Building intuition.** Imagine a library with 256 shelves where librarians put 90% of the books on 10 shelves. The library nominally has 256 shelves, but finding a book on a crowded shelf is hard, and the empty shelves are wasted. In RQ-VAE, only codewords that get selected receive gradient, so selected ones improve and get selected more often. This is a rich-get-richer dynamic.
+
+**Causes.** There are three usual causes:
+
+- Poor initialisation: random codewords that start far from the data are never nearest to anything.
+- The encoder output collapsing into a low-dimensional region, so only a few codewords are close to it.
+- The rich-get-richer dynamic: only selected codes receive gradient.
+
+**How to measure it.** Compute the perplexity of code usage at each level:
 
 $$
 \text{perplexity}_l = \exp\Big(-\sum_k p_{l,k} \log p_{l,k}\Big), \quad p_{l,k} = \text{fraction of items with } c_l = k.
 $$
 
-Ideal is $K$; in collapse, it can be a small fraction. Also track the fraction of codes used and the maximum cell occupancy.
+Here $p_{l,k}$ is the share of items whose level-$l$ code is $k$. Perplexity is the exponential of the entropy and reads as "the effective number of codes in use". The ideal is $K$; in collapse, it can be a small fraction of $K$.
 
-Fixes: initialise codebooks with k-means on the first batch of residuals (TIGER does this); reset dead codes to random current residuals; EMA codebook updates instead of gradient updates; lower-dimensional, L2-normalised latents (cosine codebooks); balanced or Sinkhorn-style assignment at the last level. Utilisation affects not just capacity but collisions and, downstream, beam-search behaviour: a level-1 code with 40% of items makes the first decoding step nearly uninformative.
+**A worked example.** Take $K = 4$.
 
-### Constrained beam search over a prefix trie
+- Uniform use, $p = (0.25, 0.25, 0.25, 0.25)$: entropy is $\ln 4$, so perplexity is $4$. Full utilisation.
+- Skewed use, $p = (0.7, 0.1, 0.1, 0.1)$: entropy is $0.7 \times 0.357 + 3 \times 0.1 \times 2.303 \approx 0.94$, so perplexity is $e^{0.94} \approx 2.56$. All four codes are "used", but effectively only about 2.6 are.
+- Half dead, $p = (0.5, 0.5, 0, 0)$: perplexity is $2$.
 
-The set of valid identifiers is stored as a trie. At each decoding step, for each beam, only children of the current prefix are allowed; all other logits are masked to $-\infty$.
+The middle case shows why the fraction of codes used is not enough on its own. Also track the maximum cell occupancy.
 
-Two facts every Staff candidate must articulate:
+**Fixes.**
 
-1. **Beam search is not exact top-$k$.** With beam width $B$, a document is returned only if *every prefix* of its identifier is in the top $B$ partial hypotheses at that step. Log-probabilities of prefixes are upper bounds on those of completions (each extra token adds a non-positive log-probability), so a document whose first token is unlikely but whose completion is confident can be pruned early. This is the *prefix bottleneck*. Dense ANN has an analogous approximation (IVF probes), but its errors are independent of the identifier structure.
+- Initialise codebooks with k-means on the first batch of residuals (TIGER does this).
+- Reset dead codes to random current residuals.
+- Use EMA (exponential moving average) codebook updates instead of gradient updates.
+- Use lower-dimensional, L2-normalised latents (cosine codebooks).
+- Use balanced or Sinkhorn-style assignment at the last level (Sinkhorn iterations rescale an assignment matrix so each code receives roughly equal mass).
+
+The diagram shows the cause-and-effect chain from collapse to retrieval quality.
+
+```mermaid
+flowchart LR
+  A[Bad init or encoder collapse] --> B[Few codes selected]
+  B --> C[Only those codes get gradient]
+  C --> B
+  B --> D[Low perplexity, crowded cells]
+  D --> E[More collisions]
+  D --> F[Uninformative first decoding step]
+  F --> G[Weaker beam search]
+```
+
+**Why it matters in practice.** Utilisation affects not just capacity but collisions and, downstream, beam-search behaviour. A level-1 code that holds 40% of items makes the first decoding step nearly uninformative: the model's first "routing" decision barely narrows the search.
+
+### 7. Constrained beam search over a prefix trie
+
+**The idea in one sentence.** To make the decoder emit only identifiers that actually exist, store all valid identifiers in a trie and mask every token that would leave the trie, then keep the best $B$ partial identifiers at each step.
+
+**Building intuition.** A trie (prefix tree) is like a phone menu: "press 1 for sales, 2 for support"; after pressing 1 you only hear the sales sub-options. At each decoding step, for each beam, only children of the current prefix are allowed; all other logits are masked to $-\infty$, so their probability becomes zero. Beam search then keeps the $B$ most probable partial paths (the "beams") and extends them.
+
+The diagram shows one decoding step.
+
+```mermaid
+flowchart LR
+  A[Current beams: B prefixes] --> B[Decoder logits for next token]
+  B --> C[Trie lookup: allowed children per prefix]
+  C --> D[Mask disallowed tokens]
+  D --> E[Score all extensions]
+  E --> F[Keep top B prefixes]
+  F -->|not finished| A
+  F -->|length L reached| G[Return up to B docids]
+```
+
+**Two facts every Staff candidate must articulate.**
+
+1. **Beam search is not exact top-$k$.** With beam width $B$, a document is returned only if *every prefix* of its identifier is in the top $B$ partial hypotheses at that step. Log-probabilities of prefixes are upper bounds on those of completions (each extra token adds a non-positive log-probability), so a document whose first token is unlikely but whose completion is confident can be pruned early. This is the *prefix bottleneck*. Dense ANN has an analogous approximation (IVF probes, see [Chapter 7](./07_ann_search_and_vector_indexing.md)), but its errors are independent of the identifier structure.
 2. **Recall is capped by $B$.** You cannot retrieve more than $B$ items. Getting 1,000 candidates means beam width 1,000, which costs about $B \times L$ decoder steps of compute per query (batched, but with KV-cache memory $\propto B$). For retrieval-stage candidate counts this is expensive compared with a single ANN lookup.
 
-Implementation: a dict-based trie or a compressed sparse structure on device; in Hugging Face, `prefix_allowed_tokens_fn`. On GPU at scale, represent each level's allowed transitions as sparse matrices and gather masks, because Python tries do not batch.
+**A worked example of the prefix bottleneck.** Two-token identifiers, beam width $B = 2$. First-token probabilities: $a = 0.5$, $b = 0.3$, $c = 0.2$. Prefix $a$ has four children $a1, \dots, a4$, each with conditional probability $0.25$, so each full document scores $0.5 \times 0.25 = 0.125$; prefix $b$ is split similarly. Prefix $c$ has a single child $c1$ with conditional probability $1.0$, so $P(c1) = 0.2$, the most probable full document. But after step 1 the beam keeps only $a$ and $b$; $c$ is pruned, and $c1$ can never be returned. A confident completion behind an unlikely first token is lost.
 
-### TIGER: generative retrieval for recommendation
+**Cost example.** With $B = 1{,}000$ and $L = 4$ tokens, a query needs about $4{,}000$ beam-token decoder evaluations, and the KV cache must hold 1,000 parallel hypotheses. An ANN index returns 1,000 neighbours in one lookup.
 
-TIGER (Rajput et al., 2023, *Recommender Systems with Generative Retrieval*):
+**Implementation.** Use a dict-based trie or a compressed sparse structure on device. In Hugging Face, pass `prefix_allowed_tokens_fn` to `generate`. On GPU at scale, represent each level's allowed transitions as sparse matrices and gather masks, because Python tries do not batch.
+
+```python
+def allowed(batch_id, prefix_ids):
+    node = trie
+    for tok in prefix_ids.tolist()[1:]:  # skip decoder start token
+        node = node[tok]
+    return list(node.keys())
+
+out = model.generate(input_ids, num_beams=B, num_return_sequences=B,
+                     max_new_tokens=L, prefix_allowed_tokens_fn=allowed)
+```
+
+### 8. TIGER: generative retrieval for recommendation
+
+**The idea in one sentence.** TIGER treats next-item recommendation as "translate the user's history of semantic IDs into the semantic ID of the next item".
+
+**Building intuition.** Think of a user's history as a sentence written in a special language where each item is a four-syllable word. A sequence-to-sequence transformer reads the sentence so far and writes the next word one syllable at a time. Because similar items share their first syllables, the model learns patterns like "people who watched these thrillers next pick something starting with syllable 17".
+
+**The recipe.** TIGER (Rajput et al., 2023, *Recommender Systems with Generative Retrieval*) has four steps:
 
 1. Embed each item's content (title, brand, category, price text) with a frozen sentence encoder.
 2. Train an RQ-VAE: 3 levels of 256 codes; append a collision token, so each item is a 4-token semantic ID.
 3. Represent a user's history as the concatenation of the semantic IDs of their past items.
 4. Train an encoder-decoder transformer to generate the next item's semantic ID. Retrieve with beam search.
 
-Why it is interesting:
+The diagram shows the TIGER pipeline.
 
-- **Parameter sharing**: the vocabulary is $L \cdot K$ tokens, not $N$ item embeddings. Memory is independent of catalogue size.
-- **Cold start through prefixes**: a new item's semantic ID is computed from its content with the frozen RQ-VAE. Its prefix is shared with similar seen items, so the model can assign it probability through learned prefix patterns, even though the full ID was never a training target. TIGER reports the ability to surface new items given a mixing parameter, a capability atomic-ID models fundamentally lack.
-- **Diversity knob**: sampling temperature at early levels controls topical diversity.
+```mermaid
+flowchart LR
+  A[Item content text] --> B[Frozen sentence encoder]
+  B --> C[RQ-VAE: 3 levels of 256 codes]
+  C --> D[Add collision token: 4-token ID]
+  E[User history of items] --> F[Concatenate their semantic IDs]
+  D --> F
+  F --> G[Encoder-decoder transformer]
+  G --> H[Constrained beam search]
+  H --> I[Next item semantic IDs]
+```
 
-Its weaknesses: the model can produce semantically valid but non-existent IDs unless constrained; the last (collision) token is non-semantic; and the content-only ID ignores collaborative signal, so two items that are bought together but described differently share no prefix. Later work mixes collaborative embeddings into the quantiser input.
+**A worked example.** A user watched items with IDs `17-4-201-0`, `17-4-88-1` and `17-9-3-0`. The encoder input is those 12 tokens in order. The decoder might output `17` (thrillers), then `4` (a sub-genre the user favours), then `150`, then `0`. Constrained beam search ensures `17-4-150-0` is a real item.
 
-### Scaling to millions and billions
+**Why it is interesting.**
 
-What breaks as the corpus grows:
+- **Parameter sharing.** The vocabulary is $L \cdot K$ tokens, not $N$ item embeddings. With $L = 3$, $K = 256$ that is 768 code tokens (plus the collision tokens), whether the catalogue has 100,000 or 10 million items. Memory is independent of catalogue size.
+- **Cold start through prefixes.** A new item's semantic ID is computed from its content with the frozen RQ-VAE. Its prefix is shared with similar seen items, so the model can assign it probability through learned prefix patterns, even though the full ID was never a training target. TIGER reports the ability to surface new items given a mixing parameter, a capability atomic-ID models fundamentally lack.
+- **Diversity knob.** Sampling temperature at early levels controls topical diversity: a higher temperature on $c_1$ spreads results across topics.
 
-- **Memorisation capacity**: atomic and random IDs need parameters proportional to $N$. Semantic IDs help, but the model still has to learn which specific leaf each document occupies.
-- **Training data per document**: synthetic queries for every document become mandatory. Pradeep et al. (2023, *How Does Generative Retrieval Scale to Millions of Passages?*) found that synthetic query generation was the most important ingredient at scale, and that on the full MS MARCO passage corpus (about 8.8M) generative retrieval lagged strong dense retrievers, with naive increases in model size not reliably closing the gap in their experiments.
-- **Beam cost**: retrieving hundreds of candidates needs large beams.
-- **Training throughput**: every document must be seen many times (indexing task) and the corpus must be re-seen to avoid forgetting.
+**Its weaknesses.**
 
-In recommendation the picture differs because the target distribution is dominated by a head of popular items and the model is trained on billions of interactions, not documents. Generative recommenders at industrial scale have reported good results, but often with retrieval targets restricted to a curated or recent pool, or used alongside conventional retrieval.
+- The model can produce semantically valid but non-existent IDs unless constrained.
+- The last (collision) token is non-semantic.
+- The content-only ID ignores collaborative signal, so two items that are bought together but described differently share no prefix. Later work mixes collaborative embeddings into the quantiser input.
 
-At billions of items (ads, UGC), I treat pure generative retrieval as unproven. The practical design is hybrid: generative retrieval as one candidate source among several, with dense and lexical sources covering freshness and the long tail.
+For how sequential recommenders fit into a full stack, see [Chapter 14](./14_recommender_systems_end_to_end.md) and [Chapter 13](./13_user_modeling_and_embeddings.md).
 
-### Freshness: the structural weakness
+### 9. Scaling to millions and billions
 
-Dense retrieval adds a document by encoding it and inserting a vector, seconds. Generative retrieval must teach the model the new identifier.
+**The idea in one sentence.** Generative retrieval works well on corpora of hundreds of thousands of documents, but as the corpus grows the model must memorise more, see more training data per document and run bigger beams, and the evidence that it keeps up is weak.
 
-1. **New docs, existing ID scheme.** With semantic IDs, assign via the frozen quantiser. The model may route to the right prefix but has never been trained to emit the final tokens. Continual fine-tuning on new documents (with synthetic queries) is needed.
-2. **Catastrophic forgetting.** Fine-tuning on new documents degrades retrieval of old ones. DSI++ (Mehta et al., 2023, *DSI++: Updating Transformer Memory with New Documents*) quantified this and proposed sharpness-aware minimisation plus generative memory (replaying pseudo-queries for old documents) to reduce forgetting. Replay costs grow with the corpus.
+**Building intuition.** A student can memorise the call numbers of every book in a school library. Ask the same student to memorise the Library of Congress and two problems appear: there is not enough "brain" for every number, and there is not enough time to study each book. Generative retrieval stores the corpus in model parameters, so it hits both limits.
+
+**What breaks as the corpus grows.**
+
+- **Memorisation capacity.** Atomic and random IDs need parameters proportional to $N$. Semantic IDs help, but the model still has to learn which specific leaf each document occupies.
+- **Training data per document.** Synthetic queries for every document become mandatory. Pradeep et al. (2023, *How Does Generative Retrieval Scale to Millions of Passages?*) found that synthetic query generation was the most important ingredient at scale, and that on the full MS MARCO passage corpus (about 8.8M) generative retrieval lagged strong dense retrievers, with naive increases in model size not reliably closing the gap in their experiments.
+- **Beam cost.** Retrieving hundreds of candidates needs large beams (Section 7).
+- **Training throughput.** Every document must be seen many times (the indexing task) and the corpus must be re-seen to avoid forgetting.
+
+**A worked example of training cost.** Suppose each document needs 10 synthetic queries and each training pair must be seen 5 times. For 100,000 documents that is $100{,}000 \times 10 \times 5 = 5 \times 10^6$ examples. For 8.8M passages it is $4.4 \times 10^8$ examples, 88 times more, before any replay to prevent forgetting. Dense retrieval, by contrast, only needs to encode each passage once.
+
+**Recommendation is different.** In recommendation the target distribution is dominated by a head of popular items, and the model is trained on billions of interactions, not documents. Generative recommenders at industrial scale have reported good results, but often with retrieval targets restricted to a curated or recent pool, or used alongside conventional retrieval.
+
+**The practical position.** At billions of items (ads, UGC, user-generated content), I treat pure generative retrieval as unproven. The practical design is hybrid: generative retrieval as one candidate source among several, with dense and lexical sources covering freshness and the long tail. See [Chapter 4](./04_retrieval_system_architecture.md) for multi-source candidate generation.
+
+The diagram shows that hybrid design.
+
+```mermaid
+flowchart LR
+  Q[Query or user context] --> G[Generative source: stable head]
+  Q --> D[Dense ANN source: tail and fresh items]
+  Q --> L[Lexical source: exact matches]
+  G --> M[Blender and dedup]
+  D --> M
+  L --> M
+  M --> R[Ranker]
+```
+
+### 10. Freshness: the structural weakness
+
+**The idea in one sentence.** Dense retrieval adds a document by encoding it and inserting a vector, in seconds; generative retrieval must teach the model the new identifier, which takes training and risks damaging what it already knows.
+
+**Building intuition.** A dense index is a filing cabinet: to add a file, you drop it in. A generative retriever is a librarian who has memorised where everything is: to add a book, the librarian must study it, and studying a lot of new books can make them forget old ones.
+
+**Four problems, in order of appearance.**
+
+1. **New docs, existing ID scheme.** With semantic IDs, assign the new document an ID via the frozen quantiser. The model may route to the right prefix but has never been trained to emit the final tokens. Continual fine-tuning on new documents (with synthetic queries) is needed.
+2. **Catastrophic forgetting.** Fine-tuning on new documents degrades retrieval of old ones. DSI++ (Mehta et al., 2023, *DSI++: Updating Transformer Memory with New Documents*) quantified this and proposed sharpness-aware minimisation (training toward flat minima that are less disturbed by later updates) plus generative memory (replaying pseudo-queries for old documents) to reduce forgetting. Replay costs grow with the corpus.
 3. **ID drift.** Retraining the RQ-VAE on a new catalogue changes every item's ID. All downstream consumers (the generative model, rankers using semantic ID features, logs) are invalidated. Semantic IDs need **versioning** with explicit migrations, or a frozen quantiser with periodic, planned re-keying.
-4. **Deletions.** Remove from the trie immediately; the model still assigns probability mass to deleted IDs, which wastes beam slots until retraining.
+4. **Deletions.** Remove from the trie immediately. The model still assigns probability mass to deleted IDs, which wastes beam slots until retraining.
 
-The operational answer at most companies: generative source covers the stable part of the catalogue; a dense or lexical source covers items newer than the last generative training cycle; a blender merges them.
+**A worked example of the freshness gap.** Suppose the generative model is retrained weekly and a marketplace adds 2% of its catalogue per day. Just before retraining, about $7 \times 2\% = 14\%$ of items are newer than the model and may be unreachable or poorly ranked through the generative path. A dense index that updates within seconds has essentially no such gap.
 
-### Generative vs dense retrieval
+**The operational answer.** At most companies, the generative source covers the stable part of the catalogue; a dense or lexical source covers items newer than the last generative training cycle; a blender merges them.
+
+The diagram shows the update lifecycle and where each problem bites.
+
+```mermaid
+flowchart TD
+  A[New item arrives] --> B[Frozen quantiser assigns ID]
+  B --> C[Insert into trie]
+  B --> D[Dense index insert: serves now]
+  C --> E[Wait for next fine-tune cycle]
+  E --> F[Fine-tune with synthetic queries]
+  F --> G[Replay old pseudo-queries]
+  G --> H[Generative path can emit new ID]
+  I[Quantiser retrain] --> J[All IDs change: versioned migration]
+```
+
+### 11. Generative vs dense retrieval
+
+**The idea in one sentence.** Dense retrieval keeps the corpus in an external index and scores with one dot product; generative retrieval keeps the corpus inside the model and scores with full decoding, and each choice wins on different axes.
+
+**Building intuition.** Dense retrieval is a fast phone book lookup: you compute your query vector and find the nearest entries. Generative retrieval is asking an expert who has read everything: the answer can reflect a deep reading of your question, but the expert is slow to update and only gives you a short list.
+
+**The comparison.**
 
 | Aspect | Dense retrieval | Generative retrieval |
 |---|---|---|
@@ -180,52 +458,166 @@ The operational answer at most companies: generative source covers the stable pa
 | Cold start | Content encoder handles new items | Via semantic prefixes, partial |
 | Maturity at scale | Very high | Moderate in recommendation, low in web search |
 
-What generative retrieval genuinely offers: deep query-to-candidate interaction during decoding (the decoder conditions every ID token on the full query), end-to-end training without a separate index, and a single model that can also be optimised for downstream objectives (diversity, preference alignment). What it lacks: cheap updates, exact top-$k$ semantics, and a track record at web scale.
+Here $N$ is the number of documents, $D$ the embedding dimension, $B$ the beam width and $L$ the identifier length.
 
-### Semantic IDs as features in rankers
+**A worked example of storage.** For $N = 10^7$ documents with $D = 128$ in 16-bit floats, a dense index stores $10^7 \times 128 \times 2 = 2.56 \times 10^9$ bytes, about 2.6 GB (before ANN overhead or compression; see [Chapter 7](./07_ann_search_and_vector_indexing.md)). A generative retriever stores no per-document vectors, only model weights and a trie. The catch is that those weights must actually *memorise* the corpus, which is the scaling problem from Section 9.
 
-Semantic IDs have a quieter, often more valuable use: as **item ID features in rankers and retrievers that use embedding tables**. Random hashed item IDs memorise well but share nothing between items, so cold and tail items get noisy embeddings. Semantic IDs give structured sharing: items with common prefixes share embedding rows for those prefixes.
+**What generative retrieval genuinely offers.**
 
-Singh et al. (2023, *Better Generalization with Semantic IDs: A Case Study in Ranking for Recommendations*) studied this in a production video recommender: replacing video ID features with semantic-ID-derived features (prefix n-grams of the codes, or a learned subword tokenisation over code sequences) maintained memorisation for head items while improving generalisation for new and tail items.
+- Deep query-to-candidate interaction during decoding: the decoder conditions every ID token on the full query, closer to a cross-encoder (see [Chapter 8](./08_cross_encoders_late_interaction_and_distillation.md)) than to a bi-encoder (see [Chapter 6](./06_bi_encoders_and_contrastive_learning.md)).
+- End-to-end training without a separate index.
+- A single model that can also be optimised for downstream objectives (diversity, preference alignment).
 
-Practical recipe:
+**What it lacks.** Cheap updates, exact top-$k$ semantics, and a track record at web scale.
+
+The decision tree below summarises when to reach for each.
+
+```mermaid
+flowchart TD
+  A[Choose a retrieval source] --> B[Corpus changes fast]
+  B -->|yes| C[Dense or lexical]
+  B -->|no| D[Need many candidates per query]
+  D -->|hundreds or more| C
+  D -->|tens| E[Deep query-item interaction pays off]
+  E -->|yes| F[Generative source, alongside dense]
+  E -->|no| C
+```
+
+### 12. Semantic IDs as features in rankers
+
+**The idea in one sentence.** Semantic IDs have a quieter, often more valuable use: as **item ID features in rankers and retrievers that use embedding tables**, where shared prefixes let new and tail items borrow learned embeddings from similar items.
+
+**Building intuition.** Random hashed item IDs memorise well but share nothing between items, so cold and tail items get noisy embeddings: a brand-new item's embedding row is essentially random until it collects interactions. Semantic IDs give structured sharing: items with common prefixes share embedding rows for those prefixes. It is like a new employee inheriting a department's reputation before building their own.
+
+**A worked example.** Take $K = 256$ and an item with semantic ID $(17, 4, 201)$. The model looks up four embeddings: one for $c_1 = 17$, one for the prefix $(17, 4)$, one for $(17, 4, 201)$ and one for the full ID. A new item $(17, 4, 150)$ arrives. Its rows for $17$ and $(17, 4)$ are already well trained by thousands of similar items; only its two finest rows are fresh. So half of its representation is informative from day one. Table sizes also grow with depth: 256 rows for $c_1$, $256^2 = 65{,}536$ for $(c_1, c_2)$, and about 16.7M possible triples, which are usually hashed into a smaller table.
+
+**The evidence.** Singh et al. (2023, *Better Generalization with Semantic IDs: A Case Study in Ranking for Recommendations*) studied this in a production video recommender. Replacing video ID features with semantic-ID-derived features (prefix n-grams of the codes, or a learned subword tokenisation over code sequences, similar to how text tokenisers merge frequent character pairs) maintained memorisation for head items while improving generalisation for new and tail items.
+
+The diagram shows how the prefix features feed a ranker.
+
+```mermaid
+flowchart LR
+  A[Semantic ID 17-4-201] --> B[Embed c1]
+  A --> C[Embed c1, c2]
+  A --> D[Embed c1, c2, c3]
+  A --> E[Embed full ID]
+  F[Hashed raw item ID] --> G[Embed raw ID]
+  B --> H[Sum or concatenate]
+  C --> H
+  D --> H
+  E --> H
+  G --> H
+  H --> I[Ranker towers]
+```
+
+**Practical recipe.**
 
 - Feature set: embeddings for $c_1$, $(c_1,c_2)$, $(c_1,c_2,c_3)$, and the full ID, summed or concatenated. Coarser prefixes generalise; finer ones memorise.
 - Keep a hashed raw item ID feature for the head if memorisation matters; let the model learn the blend.
 - Version the quantiser with the ranker; a re-keyed semantic ID silently scrambles every learned embedding.
 
-### LLM-based and large generative recommenders
+**A common confusion.** Using semantic IDs as features does not require generative retrieval at all. It is a drop-in change to an existing ranker (see [Chapter 11](./11_ctr_prediction.md)), which is why it is often the first place semantic IDs pay off in production.
 
-**HSTU / Generative Recommenders** (Zhai et al., 2024, *Actions Speak Louder than Words: Trillion-Parameter Sequential Transducers for Generative Recommendations*). Reformulates both retrieval and ranking as sequential transduction over a user's chronological stream of (item, action) events. Key points:
+### 13. LLM-based and large generative recommenders
+
+**The idea in one sentence.** A newer line of work treats the whole recommendation problem, not just retrieval, as sequence generation over a user's event history, using large transformers that show scaling behaviour classic recommenders did not.
+
+**Building intuition.** A classic deep learning recommendation model (DLRM) is given hundreds of hand-built features ("clicks in last 7 days", "category affinity") and predicts a score. A generative recommender instead reads the raw diary of what the user did, event by event, and predicts what comes next, the way a language model predicts the next word.
+
+**HSTU / Generative Recommenders** (Zhai et al., 2024, *Actions Speak Louder than Words: Trillion-Parameter Sequential Transducers for Generative Recommendations*). It reformulates both retrieval and ranking as sequential transduction over a user's chronological stream of (item, action) events. Key points:
 
 - Heterogeneous features are folded into the sequence rather than being hand-built as hundreds of dense features: the model reads raw engagement history.
 - The HSTU block replaces softmax attention with pointwise (SiLU-gated) aggregated attention and adds relative position and time biases. Removing the softmax normalisation preserves the *intensity* of engagement (how many relevant past events there were), which matters for recommendation.
 - For ranking, candidates are interleaved into the sequence and scored with target-aware attention; an inference algorithm (M-FALCON) amortises the shared user-history computation across many candidates with micro-batching and KV caching.
 - The paper reports scaling-law-like quality improvements with compute, which classic DLRMs did not show, and large online gains. Treat specific numbers as the authors' reported results.
 
-**End-to-end generative recommenders (OneRec-style).** Kuaishou's OneRec line (Deng et al., 2025, *OneRec: Unifying Retrieve and Rank with Generative Recommender and Iterative Preference Alignment*, and later technical reports) generates a session's list of items as semantic IDs with an encoder-decoder (with mixture-of-experts layers), then aligns the generator with a reward model via preference optimisation (DPO-style). The ambition is to replace the retrieve-prefilter-rank-rerank cascade with one model. Reported results include online deployment on a share of traffic. Open questions that a Principal should raise: how freshness is handled at the item level, how business constraints (ads, policy, diversity quotas) are enforced inside generation, how reward-model hacking is detected, and what the inference cost per request is compared with the cascade.
+**A worked example: why drop softmax.** User A has 2 past events relevant to a candidate; user B has 20. Suppose each relevant event gets the same raw attention score and irrelevant ones score near zero. Softmax normalises weights to sum to 1, so both users end up with an average of relevant-event values: their outputs look almost the same. Pointwise attention sums un-normalised weights, so user B's signal is about 10 times stronger. That difference, "a little interested" versus "very interested", is exactly what a recommender needs.
 
-**LLM-as-recommender**: prompting or fine-tuning a general LLM to emit item titles or semantic IDs (adding ID tokens to the LLM vocabulary). Useful for conversational and explanation surfaces, and for cold domains; not cost-competitive for high-QPS feed retrieval today. See [LLMs for search and recommendation](./19_llms_for_search_and_recommendation.md).
+**A worked example: why M-FALCON helps.** Scoring $m = 500$ candidates against a history of $n = 1{,}000$ events naively means encoding the history 500 times, about $500{,}000$ history-token encodings. Encoding the history once, caching its keys and values, and letting micro-batches of candidates attend to the cache costs roughly $1{,}000 + 500 = 1{,}500$ token encodings (each candidate still attends over the history).
 
-### Evaluation
+**End-to-end generative recommenders (OneRec-style).** Kuaishou's OneRec line (Deng et al., 2025, *OneRec: Unifying Retrieve and Rank with Generative Recommender and Iterative Preference Alignment*, and later technical reports) generates a session's list of items as semantic IDs with an encoder-decoder (with mixture-of-experts layers), then aligns the generator with a reward model via preference optimisation (DPO-style, direct preference optimisation; see [Chapter 18](./18_llm_training_and_alignment.md)). The ambition is to replace the retrieve-prefilter-rank-rerank cascade with one model. Reported results include online deployment on a share of traffic.
 
-Beyond Recall@$k$ and NDCG@$k$ (computed over the beam):
+The diagram contrasts the classic cascade with the OneRec-style ambition.
 
-- **Invalid ID rate** without constraints (a health metric for the model's memorisation), and **duplicate rate** within the beam.
-- **Per-level accuracy**: is the first token right? Most failures are early-level routing errors.
-- **New-item recall**: recall restricted to targets added after the last training cutoff; stratify by age.
-- **Coverage and popularity bias**: fraction of catalogue ever retrieved, Gini of exposure; generative models trained on interactions tend to collapse toward head items.
-- **Forgetting curve**: recall on old items after each continual-learning update.
-- **Codebook health**: perplexity per level, collision rate, max cell size; monitored on every quantiser retrain.
-- **Latency and cost** as a function of beam width.
+```mermaid
+flowchart LR
+  subgraph Cascade
+    A1[Retrieve] --> A2[Prefilter] --> A3[Rank] --> A4[Rerank]
+  end
+  subgraph OneRec
+    B1[User history] --> B2[Encoder-decoder with MoE] --> B3[Session of semantic IDs]
+    B4[Reward model] -->|preference alignment| B2
+  end
+```
 
-### When it fails
+**Open questions a Principal should raise.**
 
-- Large, fast-changing corpora (news, UGC, marketplaces with high churn).
-- Long-tail documents with few or no queries, where synthetic queries are low quality.
-- Exact-match and entity lookups (SKUs, error codes), where lexical retrieval is near-perfect and generative IDs add noise.
-- Hard filters (in-stock, geography, price range) that must be applied before top-$k$; possible via trie pruning per request, but expensive to maintain dynamically.
-- Multi-tenant or permissioned corpora: per-user access control does not map cleanly onto a shared trie.
+- How is freshness handled at the item level?
+- How are business constraints (ads, policy, diversity quotas) enforced inside generation?
+- How is reward-model hacking detected?
+- What is the inference cost per request compared with the cascade?
+
+**LLM-as-recommender.** Prompting or fine-tuning a general LLM to emit item titles or semantic IDs (adding ID tokens to the LLM vocabulary). Useful for conversational and explanation surfaces, and for cold domains; not cost-competitive for high-QPS feed retrieval today. See [LLMs for search and recommendation](./19_llms_for_search_and_recommendation.md).
+
+### 14. Evaluation
+
+**The idea in one sentence.** Beyond Recall@$k$ and NDCG@$k$ (computed over the beam), a generative retriever needs health metrics for its identifiers, its decoding and its updates, because its failure modes differ from dense retrieval.
+
+**Building intuition.** Recall tells you *whether* the system failed; the extra metrics tell you *where*. Because decoding is a chain of token decisions, the most useful question is often "at which level did it go wrong?".
+
+**A worked example of per-level accuracy.** Suppose the first token is correct 70% of the time, the second is correct 90% of the time given a correct first token, and the third 95% given correct earlier tokens. End-to-end exact-hit accuracy is $0.70 \times 0.90 \times 0.95 \approx 0.60$. Fixing the last level perfectly would raise it only to $0.70 \times 0.90 = 0.63$; fixing the first level perfectly would raise it to $0.90 \times 0.95 \approx 0.86$. This is why most failures are early-level routing errors, and why per-level accuracy points you at the right fix.
+
+**The metric checklist.**
+
+| Metric | What it tells you |
+|---|---|
+| Invalid ID rate without constraints | A health metric for the model's memorisation |
+| Duplicate rate within the beam | Wasted beam slots |
+| Per-level accuracy | Is the first token right? Most failures are early-level routing errors |
+| New-item recall | Recall restricted to targets added after the last training cutoff; stratify by age |
+| Coverage and popularity bias | Fraction of catalogue ever retrieved, Gini of exposure; generative models trained on interactions tend to collapse toward head items |
+| Forgetting curve | Recall on old items after each continual-learning update |
+| Codebook health | Perplexity per level, collision rate, max cell size; monitored on every quantiser retrain |
+| Latency and cost | As a function of beam width |
+
+The diagram maps each metric to the stage of the system it monitors.
+
+```mermaid
+flowchart LR
+  A[Quantiser] -->|perplexity, collisions, max cell| M[Monitoring]
+  B[Model memory] -->|invalid ID rate, forgetting curve| M
+  C[Decoding] -->|per-level accuracy, duplicates, latency| M
+  D[Outputs] -->|recall, NDCG, coverage, Gini, new-item recall| M
+```
+
+For general offline metric definitions and the online-offline gap, see [Chapter 21](./21_evaluation_metrics_and_the_online_offline_gap.md).
+
+### 15. When it fails
+
+**The idea in one sentence.** Generative retrieval is a poor fit wherever the corpus moves fast, documents lack training signal, exact matching dominates, or per-request filtering is required.
+
+**Building intuition.** Every case below breaks one of the assumptions the method depends on: a stable corpus that the model can memorise, enough queries per document to learn from, and a single shared trie that is the same for every request.
+
+**The failure list.**
+
+- **Large, fast-changing corpora** (news, UGC, marketplaces with high churn). Breaks the stable-corpus assumption (Section 10).
+- **Long-tail documents with few or no queries**, where synthetic queries are low quality. Breaks the training-signal assumption (Section 9).
+- **Exact-match and entity lookups** (SKUs, error codes), where lexical retrieval is near-perfect and generative IDs add noise. See [Chapter 5](./05_lexical_and_learned_sparse_retrieval.md).
+- **Hard filters** (in-stock, geography, price range) that must be applied before top-$k$. Possible via trie pruning per request, but expensive to maintain dynamically.
+- **Multi-tenant or permissioned corpora**: per-user access control does not map cleanly onto a shared trie.
+
+**A worked example of the filter problem.** A query asks for in-stock items under USD 50, and only 5% of the catalogue qualifies. With a beam of 100 over the unfiltered trie, you expect only about 5 survivors after post-filtering. To keep 100 results you need either a beam near 2,000 (20 times the decoding cost) or a per-request pruned trie, which must be rebuilt as stock changes.
+
+### Key takeaways
+
+- Generative retrieval replaces "encode and search an index" with "decode the identifier"; the identifier scheme is the model's inductive bias, so docid design matters as much as the model.
+- RQ-VAE semantic IDs are coarse-to-fine codes with $K^L$ cells (TIGER: $256^3 \approx 16.7$M); collisions are unavoidable by arithmetic ($\approx N^2 / 2M$ pairs even when uniform) and need a disambiguation token or balanced assignment.
+- Watch codebook health: per-level perplexity, dead codes, max cell size. Collapse silently hurts collisions and makes early decoding steps uninformative.
+- Constrained beam search is not exact top-$k$: the prefix bottleneck prunes confident completions behind unlikely prefixes, and recall is capped at beam width $B$ at a cost of about $B \times L$ decoder steps.
+- Freshness is the structural weakness: new IDs need fine-tuning, fine-tuning causes forgetting, and quantiser retrains cause ID drift that demands versioning.
+- At large scale, treat pure generative retrieval as unproven; deploy it as one candidate source in a hybrid with dense and lexical retrieval.
+- Semantic IDs as prefix features in rankers are often the highest-value, lowest-risk use: head items keep memorisation, tail and new items gain generalisation.
+- Large generative recommenders (HSTU, OneRec) show promising scaling, but a Principal should probe freshness, constraint enforcement, reward hacking and per-request cost.
 
 ## Question bank
 

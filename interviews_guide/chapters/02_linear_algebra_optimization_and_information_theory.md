@@ -29,140 +29,349 @@ The thing nobody tells you is how often a quarter of modelling work is lost to a
 
 ## Primer: what you must own
 
-### Geometry of similarity: dot product vs cosine
+This primer covers the handful of mathematical ideas that sit under almost every retrieval and ranking model: how vectors are compared, how scores become probabilities, how models are trained, and how we measure information. Each section starts with the idea in one sentence, builds intuition with a small example, and only then introduces the formula. If a formula feels dense, read the plain-language explanation around it first; every symbol is defined where it appears.
 
-For query vector $q$ and item vector $d$, $q^\top d = \lVert q\rVert\,\lVert d\rVert\cos\phi$. For a fixed query, ranking by dot product is ranking by $\lVert d\rVert\cos\phi$; the query norm only scales scores. So:
+### 1. Comparing vectors: dot product versus cosine
 
-- **Item norms become a learned prior.** In a softmax-trained retrieval model, item norms typically correlate with popularity: popular items appear as positives more often and their gradient pushes the norm up, because scaling up a vector that is mostly aligned with its positive queries lowers the loss. Dot product therefore bakes in a popularity prior. This is sometimes exactly right (maximising expected clicks) and sometimes a disaster (head items for every query).
-- **Cosine removes that degree of freedom.** Scores are bounded in $[-1,1]$, so a softmax over them needs a temperature $\tau$ (typically 0.02-0.1) to produce sharp distributions. Popularity must then be added explicitly (a bias term or a downstream feature), which is often a cleaner separation of concerns.
-- **Query norm matters for thresholds and mixing.** If you threshold scores or combine retrieval scores across sources, query norm changes the scale; cosine or normalised queries make scores comparable across queries.
-- **ANN compatibility.** Many indexes are built for Euclidean distance. For unit vectors, $\lVert q - d\rVert^2 = 2 - 2\cos\phi$, so L2 and cosine ranking coincide. Maximum inner product search with variable norms is not a metric problem, but it reduces to nearest neighbour by augmenting each item with $\sqrt{M^2 - \lVert d\rVert^2}$, where $M$ is the maximum norm, and the query with $0$.
+**The idea in one sentence.** A dot product measures both *how aligned* two vectors are and *how long* they are, while cosine similarity measures only alignment.
 
-### Softmax, temperature and log-sum-exp
+**Building intuition.** A two-tower retrieval model turns a query into a vector $q$ and each item into a vector $d$, then scores the pair by comparing the two vectors. There are two common ways to compare them.
 
-$$
-p_i = \mathrm{softmax}(z/\tau)_i = \frac{\exp(z_i/\tau)}{\sum_j \exp(z_j/\tau)}.
-$$
-
-As $\tau\to0$ it becomes argmax; as $\tau\to\infty$, uniform. It is invariant to adding a constant to all logits, which is the basis of numerical stability:
+The **dot product** multiplies matching coordinates and adds them up. With $q = (1, 2)$ and $d = (3, 1)$, the dot product is $1 \times 3 + 2 \times 1 = 5$. Geometrically, it equals the length of $q$, times the length of $d$, times the cosine of the angle $\phi$ between them:
 
 $$
-\log\sum_j e^{z_j} = m + \log\sum_j e^{z_j - m}, \quad m = \max_j z_j.
+q^\top d = \lVert q\rVert \, \lVert d\rVert \cos\phi
 $$
 
-In contrastive losses $\tau$ does more than sharpen: the gradient weight of negative $j$ is proportional to $p_j$, so small $\tau$ concentrates gradient on the hardest negatives (and on false negatives), large $\tau$ spreads it uniformly. Temperature is an implicit hard-negative mining knob.
+Here $\lVert q\rVert$ is the length (norm) of $q$, and $\cos\phi$ is 1 when the vectors point the same way, 0 when they are perpendicular, and $-1$ when they point in opposite directions.
 
-### Gradient of softmax cross-entropy
+**Cosine similarity** divides out both lengths and keeps only $\cos\phi$. It answers "do these vectors point the same way?" and ignores how long they are.
 
-With logits $z$, one-hot target $y$, $p = \mathrm{softmax}(z)$, $L = -\sum_k y_k\log p_k = -z_c + \log\sum_j e^{z_j}$ for true class $c$. Then
+**Why the difference matters.** For one fixed query, every item is scored with the same $\lVert q\rVert$, so the query length only rescales all scores and cannot change their order. The item length $\lVert d\rVert$ *does* change the order. An item with a long vector gets a higher dot-product score than a short item pointing in exactly the same direction.
 
-$$
-\frac{\partial L}{\partial z_j} = -\mathbb{1}[j=c] + \frac{e^{z_j}}{\sum_k e^{z_k}} = p_j - y_j.
-$$
+Consider two items at the same angle to the query ($\cos\phi = 0.8$). Item A has length 1 and item B has length 3. Their dot-product scores are $0.8 \times \lVert q\rVert$ and $2.4 \times \lVert q\rVert$, so item B wins by a factor of three even though it is no more relevant in direction. With cosine, the two items tie.
 
-The gradient is bounded in $[-1,1]$ per logit, is zero only when $p = y$, and for soft targets is $p - y$ as well. For sigmoid with BCE, $\partial L/\partial z = \sigma(z) - y$. This "prediction minus target" form is why these losses pair naturally with exponential-family outputs, and why the training signal on an easy example vanishes.
+**What models do with that freedom.** When a retrieval model is trained with dot product, item lengths tend to grow with popularity. Popular items appear as the correct answer more often, and making their vectors longer is an easy way for the model to raise their scores for many queries at once. The result is that **dot product quietly builds a popularity prior into the model**. Sometimes that is exactly what you want, because popular items really are clicked more. Sometimes it is a problem, because the same few head items then show up for every query.
 
-### Low rank, SVD and matrix factorisation
+**Cosine removes that freedom.** Because cosine scores are always between $-1$ and $1$, the differences between scores are small. To turn them into a sharp probability distribution, cosine-based models divide by a **temperature** $\tau$, typically between 0.02 and 0.1 (Section 2 explains temperature). If popularity should still influence ranking, it has to be added deliberately, for example as a separate bias term or a feature in the next ranking stage. Many teams prefer this because popularity becomes an explicit, tunable choice.
 
-Any $m\times n$ matrix $A = U\Sigma V^\top$. Truncating to the top $k$ singular values gives the best rank-$k$ approximation in Frobenius and spectral norms (Eckart-Young). Recommendation's founding idea: the user-item affinity matrix is approximately low rank, so $R \approx PQ^\top$ with user factors $P\in\mathbb{R}^{m\times k}$ and item factors $Q\in\mathbb{R}^{n\times k}$.
+**Two practical consequences.**
 
-SVD does not apply directly because the matrix is mostly missing (explicit ratings) or mostly zero with ambiguous meaning (implicit feedback). Two standard approaches:
-
-- **Explicit ratings**: minimise squared error on observed entries plus L2; solve by SGD or ALS.
-- **Implicit feedback (weighted ALS)**: define preference $p_{ui} = \mathbb{1}[r_{ui}>0]$ and confidence $c_{ui} = 1 + \alpha r_{ui}$ (or $1 + \alpha\log(1 + r_{ui}/\epsilon)$). Minimise over all pairs, including zeros:
+- **Combining scores.** If you threshold retrieval scores, or merge scores from different retrieval sources, raw dot products are hard to compare because their scale depends on vector lengths. Cosine scores, or dot products of normalised vectors, have a fixed scale.
+- **Search indexes.** Many vector indexes are built to find the nearest neighbours by Euclidean distance. For vectors of length 1, squared distance and cosine are directly linked:
 
 $$
-\min_{X,Y}\sum_{u,i} c_{ui}(p_{ui} - x_u^\top y_i)^2 + \lambda\left(\sum_u\lVert x_u\rVert^2 + \sum_i\lVert y_i\rVert^2\right).
+\lVert q - d\rVert^2 = 2 - 2\cos\phi
 $$
 
-With $Y$ fixed, each $x_u$ has a closed form $x_u = (Y^\top C^u Y + \lambda I)^{-1}Y^\top C^u p_u$. The trick that makes it scale: $Y^\top C^u Y = Y^\top Y + Y^\top (C^u - I) Y$, where $Y^\top Y$ is computed once and the correction involves only the $n_u$ items user $u$ interacted with. Cost per user is $O(k^2 n_u + k^3)$. Unobserved entries are treated as weak negatives, which is the matrix-factorisation analogue of uniform negative sampling.
+So the nearest neighbour by distance is also the most similar item by cosine. Maximum inner product search (finding the largest dot product) is not a distance problem, but a standard trick converts it into one: append one extra coordinate to each item vector so that every item ends up with the same length $M$ (the largest item length), and append a 0 to the query. The extra coordinate for item $d$ is $\sqrt{M^2 - \lVert d\rVert^2}$. After this change, nearest neighbour by distance gives the same ranking as largest dot product. [Chapter 7](./07_ann_search_and_vector_indexing.md) covers indexes in depth.
 
-A two-tower model is a nonlinear, feature-conditioned factorisation; the user tower generalises $x_u$ to unseen users, the item tower generalises $y_i$ to cold items.
+**Why it matters in practice.** The choice between dot product and cosine is really a choice about where popularity lives in your system: implicitly inside the vector lengths, or explicitly in a separate, controllable signal.
 
-### Eigenvectors, PCA and embedding anisotropy
-
-PCA finds orthogonal directions of maximum variance: eigenvectors of the covariance $\Sigma = \frac1n X_c^\top X_c$, equivalently right singular vectors of centred data $X_c$. Uses in this domain:
-
-- **Diagnosing collapse and anisotropy**: if the top few eigenvalues hold most variance, embeddings occupy a narrow cone; cosine similarities are all high and discrimination is poor. The effective rank $\exp(H(\bar\sigma))$, where $\bar\sigma$ is the normalised singular value spectrum and $H$ its entropy, is a single-number health metric.
-- **Dimensionality reduction for serving**: project 768-d embeddings to 128-d with PCA, then normalise; often loses little recall, but only if the model was not trained to use the tail dimensions.
-- **Whitening**: subtract the mean, scale by $\Sigma^{-1/2}$; improves cosine-based retrieval for anisotropic pretrained encoders.
-
-### Product quantisation intuition
-
-PQ splits a $d$-dimensional vector into $M$ subvectors of dimension $d/M$, learns $K$ (commonly 256) centroids per subspace by k-means, and stores each vector as $M$ one-byte codes. A 768-d float32 vector (3072 bytes) becomes 96 bytes with $M=96$. Asymmetric distance computation precomputes, for a query, an $M\times K$ table of subvector inner products; scoring a code is then $M$ table lookups and adds. The error is quantisation distortion in each subspace; OPQ learns a rotation first to balance variance across subspaces. The full treatment is in [ANN search and vector indexing](./07_ann_search_and_vector_indexing.md).
-
-### Convexity and the loss landscape
-
-A function is convex if $f(\lambda a + (1-\lambda)b) \le \lambda f(a) + (1-\lambda)f(b)$. Logistic regression and linear SVMs are convex: one global minimum, convergence guarantees. Matrix factorisation is non-convex but biconvex (convex in $X$ for fixed $Y$ and vice versa), which is why ALS works. Deep networks are non-convex, yet in practice gradient methods find good minima: high-dimensional landscapes have mostly saddle points rather than bad local minima, and overparameterised models have connected low-loss regions.
-
-Two practically useful facts:
-
-- **Sharpness and step size.** For gradient descent on a quadratic with curvature $\lambda_{\max}$, stability requires $\eta < 2/\lambda_{\max}$. Empirically, full-batch training often rises to the "edge of stability" where $\lambda_{\max} \approx 2/\eta$. Loss spikes are frequently the optimizer bouncing out of a region whose curvature has grown beyond what the learning rate tolerates.
-- **Flat vs sharp minima.** Large-batch training tends to find sharper minima that generalise slightly worse; noise in small-batch SGD acts as implicit regularisation. This is debated in detail but robust enough to guide practice.
-
-### Optimizers
-
-**SGD with momentum**: $v_t = \beta v_{t-1} + g_t$, $\theta_t = \theta_{t-1} - \eta v_t$. Averages gradients, damps oscillation across ravines.
-
-**Adagrad**: per-coordinate learning rate $\eta/\sqrt{G_t + \epsilon}$ where $G_t = \sum_{s\le t} g_s^2$. Rare features get large steps, frequent features small. Learning rates only decay, which suits sparse, convex-ish problems (logistic regression on hashed features, embedding rows) and is a problem for long deep-learning runs.
-
-**Adam**:
-
-$$
-m_t = \beta_1 m_{t-1} + (1-\beta_1) g_t,\quad v_t = \beta_2 v_{t-1} + (1-\beta_2) g_t^2,
-$$
-
-$$
-\theta_t = \theta_{t-1} - \eta\,\frac{\hat m_t}{\sqrt{\hat v_t} + \epsilon},\quad \hat m_t = \frac{m_t}{1-\beta_1^t},\ \hat v_t = \frac{v_t}{1-\beta_2^t}.
-$$
-
-**AdamW**: adds decoupled weight decay $-\eta\lambda\theta_{t-1}$ instead of adding $\lambda\theta$ to the gradient. With plain Adam, L2 gradient is divided by $\sqrt{\hat v}$, so heavily updated parameters get less regularisation, which is the opposite of what you usually want.
-
-**Sparse embeddings.** An embedding table with $10^9$ rows and dimension 64 in fp32 is 256 GB. Adam doubles or triples that with $m$ and $v$ states. Worse, for a row not present in the batch, dense Adam still decays its moments and, because $m$ is non-zero, moves it; lazy or sparse Adam updates only touched rows, which changes the semantics. Production systems typically use **row-wise Adagrad** (one accumulator scalar per row, the mean of squared gradients across the row), which cuts optimizer memory to about $1/d$ of the table and naturally gives rare IDs larger steps. Dense layers in the same model use Adam or AdamW. Mixed optimizers are the norm, not a hack.
-
-### Learning-rate schedules, warmup and large batches
-
-- **Warmup** (linear over the first 1-5% of steps): early gradients are large and Adam's $\hat v$ is estimated from very few samples, so effective steps are erratic; transformers with post-LN are especially fragile. Warmup lets the second-moment estimates and normalisation statistics settle.
-- **Decay**: cosine or linear-to-zero for fixed budgets; inverse square root for open-ended training; constant with periodic restarts or warmup-stable-decay schedules for continual training.
-- **Large batch**: for SGD, the linear scaling rule ($\eta \propto B$) with warmup holds up to a critical batch size, beyond which more data per step stops reducing steps. The gradient noise scale $B_{\text{noise}} \approx \mathrm{tr}(\Sigma)/\lVert G\rVert^2$ estimates it. For Adam, square-root scaling is a better starting heuristic. Layer-wise adaptive methods (LARS, LAMB) normalise step size per layer to train at very large batch.
-- **Contrastive caveat**: in in-batch-negative training, batch size is also the number of negatives. Changing batch size changes the objective, the optimal temperature and the popularity bias, not just optimisation dynamics.
-
-### Information theory
-
-- **Entropy** $H(p) = -\sum_x p(x)\log p(x)$: expected surprise; a CTR base rate of 2% has entropy about 0.098 nats.
-- **Cross-entropy** $H(p,q) = -\sum_x p(x)\log q(x) = H(p) + \mathrm{KL}(p\Vert q)$. Minimising CE in $q$ is minimising KL from the data distribution.
-- **KL divergence** $\mathrm{KL}(p\Vert q) = \sum_x p(x)\log\frac{p(x)}{q(x)} \ge 0$, asymmetric. Forward KL $\mathrm{KL}(p\Vert q)$ is mass-covering (penalises $q$ missing mass where $p$ has it); reverse KL $\mathrm{KL}(q\Vert p)$ is mode-seeking.
-- **Mutual information** $I(X;Y) = \mathrm{KL}(p(x,y)\Vert p(x)p(y))$.
-- **Log-loss** for a binary predictor is the empirical cross-entropy; dividing by the base-rate entropy gives normalised entropy (NE), used in industry to compare across traffic with different base rates.
-
-### InfoNCE and sampled softmax
-
-InfoNCE with one positive $y^+$ and $K-1$ negatives drawn from the marginal:
-
-$$
-\mathcal{L} = -\mathbb{E}\left[\log\frac{e^{f(x,y^+)}}{\sum_{j=1}^{K}e^{f(x,y_j)}}\right], \qquad I(X;Y) \ge \log K - \mathcal{L}.
-$$
-
-The bound (derived in Q02.8) is why contrastive learning likes many negatives: the estimate cannot exceed $\log K$.
-
-Sampled softmax approximates the full-catalogue softmax with a sample from a proposal $Q$. The partition function is estimated by importance sampling, which yields the **logQ correction**: use logits $s_j - \log Q(j)$ during training. In-batch negatives are a sample from the item frequency distribution, so popular items are over-represented as negatives; without the correction the model learns to demote popular items. Derivation in Q02.9.
-
-### Numerical stability checklist
-
-- Use fused `log_softmax`, `cross_entropy`, `binary_cross_entropy_with_logits`; never `log(softmax(x))` or `log(sigmoid(x))`.
-- $\log\sigma(x) = -\mathrm{softplus}(-x)$; softplus itself is computed stably as $\max(x,0) + \log(1 + e^{-\lvert x\rvert})$.
-- Normalise embeddings with an epsilon: $x/\max(\lVert x\rVert, \epsilon)$.
-- In fp16, logits above about 11 overflow `exp` (fp16 max is 65504); compute softmax and losses in fp32.
-- Adam's $\epsilon$ (default $10^{-8}$) matters when $\sqrt{\hat v}$ is tiny, e.g., for rarely updated embedding rows; values of $10^{-6}$ to $10^{-4}$ are common in recsys to prevent huge steps.
+The diagram below contrasts the two designs.
 
 ```mermaid
 flowchart LR
-    A[Logits] --> B[Subtract max]
-    B --> C[Exp and sum in fp32]
-    C --> D[Log-sum-exp]
-    D --> E[Loss equals LSE minus target logit]
-    E --> F[Gradient equals p minus y]
+    subgraph DotProduct
+        A1[Query vector] --> C1[Dot product score]
+        B1[Item vector: direction plus length] --> C1
+        C1 --> D1[Ranking mixes relevance and popularity]
+    end
+    subgraph Cosine
+        A2[Query vector] --> C2[Cosine score divided by temperature]
+        B2[Item vector: direction only] --> C2
+        P2[Explicit popularity signal] --> D2[Ranking stage combines them]
+        C2 --> D2
+    end
 ```
+
+### 2. Turning scores into probabilities: softmax and temperature
+
+**The idea in one sentence.** Softmax turns a list of scores into probabilities that add up to 1, and temperature controls how strongly it favours the highest score.
+
+**Building intuition.** Suppose a model gives three items the scores $z = (2, 1, 0)$. We want probabilities. Softmax exponentiates each score and divides by the total:
+
+$$
+p_i = \frac{e^{z_i / \tau}}{\sum_j e^{z_j / \tau}}
+$$
+
+Here $z_i$ is the score of item $i$, $\tau$ is the temperature, and the sum in the denominator runs over all items so that the probabilities add up to 1.
+
+With $\tau = 1$: $e^2 = 7.39$, $e^1 = 2.72$ and $e^0 = 1$, which sum to $11.11$. The probabilities are $0.67$, $0.24$ and $0.09$.
+
+**What temperature does.** Dividing scores by $\tau$ stretches or squashes the gaps between them before exponentiating.
+
+| Temperature | Probabilities for scores (2, 1, 0) | Behaviour |
+| --- | --- | --- |
+| 0.5 | 0.87, 0.12, 0.02 | Sharp: almost all mass on the top item |
+| 1 | 0.67, 0.24, 0.09 | Moderate |
+| 5 | 0.40, 0.33, 0.27 | Flat: close to uniform |
+
+As $\tau$ approaches 0, softmax becomes "pick the maximum". As $\tau$ grows very large, every item gets the same probability.
+
+**Temperature as a hard-negative knob.** In contrastive training (Section 11), the model sees one correct item and many wrong ones, called negatives. The training signal pushing each negative away is proportional to the probability softmax gives that negative. With a small temperature, nearly all of that probability, and therefore nearly all of the learning signal, goes to the few negatives that score highest: the **hard negatives** that look most like the right answer. With a large temperature, the signal is spread evenly across all negatives. So temperature quietly decides how much the model focuses on hard cases. The risk of a very small temperature is that some "hard negatives" are actually correct answers that happen to be unlabelled (false negatives), and the model then learns to push away good results.
+
+**Computing softmax safely.** Exponentials overflow quickly: $e^{100}$ is far larger than a 32-bit float can hold. The fix relies on one property: adding the same constant to every score does not change the softmax. Subtracting the largest score $m$ before exponentiating keeps every exponent at or below 0:
+
+$$
+\log \sum_j e^{z_j} = m + \log \sum_j e^{z_j - m}, \qquad m = \max_j z_j
+$$
+
+This **log-sum-exp trick** is built into library functions such as PyTorch's `log_softmax` and `cross_entropy`, which is why you should always use them rather than computing `log(softmax(x))` yourself.
+
+### 3. How a classifier learns: the gradient of cross-entropy
+
+**The idea in one sentence.** For softmax with cross-entropy loss, the gradient on each score is simply "predicted probability minus target", which is why these losses train so smoothly.
+
+**Building intuition.** Training means nudging each score in the direction that reduces the loss. The **cross-entropy loss** for a single example with correct class $c$ is the negative log of the probability the model gave that class:
+
+$$
+L = -\log p_c = -z_c + \log \sum_j e^{z_j}
+$$
+
+The right-hand form comes from writing out $p_c$ with the softmax formula (temperature 1). If the model gives the correct class probability 0.9, the loss is $-\log 0.9 = 0.105$. If it gives 0.1, the loss is $-\log 0.1 = 2.30$. Confident mistakes are punished heavily.
+
+**The gradient.** Differentiating with respect to each score $z_j$ gives a remarkably simple result:
+
+$$
+\frac{\partial L}{\partial z_j} = p_j - y_j
+$$
+
+Here $y_j$ is the target: 1 for the correct class and 0 otherwise. Using the earlier example with scores $(2, 1, 0)$, probabilities $(0.67, 0.24, 0.09)$ and correct class 1 (the first item), the gradients are $(0.67 - 1, 0.24, 0.09) = (-0.33, 0.24, 0.09)$. Gradient descent moves each score against its gradient: the correct score goes up, and each wrong score goes down in proportion to how much probability it wrongly received.
+
+**Three useful consequences.**
+
+- **The gradient is always bounded**, between $-1$ and $1$ per score, so a single example can never produce an enormous update.
+- **Learning stops on easy examples.** When the model is already right ($p \approx y$), the gradient is near zero. Training effort automatically concentrates on the examples the model gets wrong.
+- **The same form appears elsewhere.** For a single sigmoid output with binary cross-entropy, as in click prediction, the gradient on the logit is $\sigma(z) - y$: again prediction minus target.
+
+### 4. Low-rank structure: SVD and matrix factorisation
+
+**The idea in one sentence.** A huge table of user-item interactions can usually be explained by a small number of hidden factors, and matrix factorisation finds those factors.
+
+**Building intuition.** Picture a table with one row per user and one column per movie, where each cell is a rating. With millions of users and movies, the table is enormous. But tastes are not random: people who like one space opera tend to like others. If a few hidden "taste dimensions" (sci-fi, comedy, arthouse and so on) explain most ratings, we can describe each user by how much they care about each dimension, and each movie by how much it has of each dimension. A user's predicted rating for a movie is then the dot product of the two short vectors.
+
+In matrix form: the rating matrix $R$, with $m$ users and $n$ items, is approximated by the product of a user-factor matrix $P$ ($m \times k$) and an item-factor matrix $Q$ ($n \times k$), where $k$ is small (say 64):
+
+$$
+R \approx P Q^\top
+$$
+
+The storage saving is enormous. A full table of $10^6$ users by $10^5$ items has $10^{11}$ cells; the factors need only $(10^6 + 10^5) \times 64 \approx 7 \times 10^7$ numbers.
+
+**The ideal tool and why it does not apply directly.** The **singular value decomposition** (SVD) writes any matrix as $A = U \Sigma V^\top$, and keeping only the $k$ largest singular values gives the best possible rank-$k$ approximation (the Eckart-Young theorem). But SVD needs a fully known matrix. Real interaction data is almost entirely *unknown*: most users have never seen most items. So recommendation uses adapted methods:
+
+- **Explicit ratings** (stars): fit $P$ and $Q$ only to the observed cells, minimising squared error plus a penalty on large values (L2 regularisation), using stochastic gradient descent or alternating least squares.
+- **Implicit feedback** (clicks, plays, purchases): a missing value no longer means "unknown"; it weakly suggests "not interested". Hu, Koren and Volinsky's weighted approach handles this.
+
+**Implicit feedback in detail.** Each user-item pair gets two numbers. The **preference** $p_{ui}$ is 1 if the user interacted with the item at all, and 0 otherwise. The **confidence** $c_{ui} = 1 + \alpha r_{ui}$ grows with the amount of interaction $r_{ui}$ (for example, the number of plays), so a song played 50 times counts far more than one played once, while non-interactions still count a little (confidence 1). The model then minimises a weighted error over *all* pairs:
+
+$$
+\min_{X, Y} \sum_{u, i} c_{ui} \left(p_{ui} - x_u^\top y_i\right)^2 + \lambda \left(\sum_u \lVert x_u\rVert^2 + \sum_i \lVert y_i\rVert^2\right)
+$$
+
+Here $x_u$ is user $u$'s factor vector, $y_i$ is item $i$'s, and $\lambda$ controls the regularisation strength.
+
+**Why alternating least squares works.** The objective is hard to minimise over $X$ and $Y$ jointly, but if you freeze the item vectors, each user's best vector has an exact closed-form answer (it is an ordinary weighted least-squares problem), and vice versa. So the algorithm alternates: solve for all users, then all items, and repeat. The clever step that makes it scale is that the large shared part of each user's computation, $Y^\top Y$, is computed once per round; each user then only adds a correction for the $n_u$ items they actually interacted with. The cost per user is about $k^2 n_u + k^3$ operations, which is small because $k$ and $n_u$ are small.
+
+One round of the algorithm looks like this:
+
+```mermaid
+flowchart TD
+    A[Start with random user and item vectors] --> B[Freeze item vectors]
+    B --> C[Compute Y transpose Y once]
+    C --> D[Solve each user exactly, in parallel]
+    D --> E[Freeze user vectors]
+    E --> F[Solve each item exactly, in parallel]
+    F --> G{Loss still improving?}
+    G -->|yes| B
+    G -->|no| H[Done: user and item factors]
+```
+
+**The link to modern models.** A two-tower neural model is a generalisation of matrix factorisation. Instead of storing a free vector per user and per item, it *computes* the vectors from features. That is what lets it handle new users and new items that have no interaction history.
+
+### 5. Finding the main directions: eigenvectors and PCA
+
+**The idea in one sentence.** Principal component analysis finds the directions in which a cloud of vectors varies the most, which helps diagnose and compress embeddings.
+
+**Building intuition.** Imagine plotting thousands of item embeddings. If they spread out in every direction, they use their dimensions well. If they all lie in a thin cone pointing roughly the same way, then almost every pair has a high cosine similarity and the embeddings cannot tell items apart. PCA measures this: it finds the direction of greatest spread, then the next greatest at right angles to the first, and so on, and reports how much spread (variance) each direction holds. Mathematically, these directions are the eigenvectors of the data's covariance matrix, equivalently the right singular vectors of the mean-centred data.
+
+**Three uses in retrieval.**
+
+- **Diagnosing collapse.** If the top few directions hold almost all the variance, the embeddings have collapsed into a low-dimensional space. A convenient one-number summary is the **effective rank**: normalise the singular values so they sum to 1, compute their entropy $H$, and take $e^H$. A 256-dimensional embedding with an effective rank of 12 is using only about 12 dimensions' worth of space.
+- **Compressing for serving.** Projecting 768-dimensional embeddings down to their top 128 principal directions and re-normalising often loses little retrieval quality, and cuts memory by a factor of six. It works less well if the model spreads important information into the low-variance directions.
+- **Whitening.** Subtracting the mean and rescaling each principal direction to unit variance spreads a narrow cone back out, which often improves cosine-based retrieval with off-the-shelf pretrained encoders.
+
+### 6. Compressing vectors: product quantisation in brief
+
+**The idea in one sentence.** Product quantisation stores each vector as a few one-byte codes, each pointing to the nearest of 256 learned "prototype" pieces.
+
+**Building intuition.** A 768-dimensional float32 vector takes 3,072 bytes; a billion of them take 3 TB. Product quantisation (PQ) cuts this dramatically:
+
+1. Split each vector into $M$ chunks, for example 96 chunks of 8 dimensions.
+2. For each chunk position, run k-means over the training vectors to learn 256 prototype chunks (a "codebook").
+3. Store each vector as 96 numbers between 0 and 255, each naming the closest prototype for that chunk. That is 96 bytes instead of 3,072, a 32-fold saving.
+
+**Searching compressed vectors quickly.** For a query, precompute a small table: for each chunk position and each of the 256 prototypes, the partial similarity between the query's chunk and that prototype. Scoring a stored vector is then just 96 table lookups and additions, with no multiplication against the full vector. The cost is a loss of accuracy, because each chunk is replaced by its nearest prototype. Optimised PQ (OPQ) first rotates the vectors so that information is spread evenly across chunks, which reduces that loss. [Chapter 7](./07_ann_search_and_vector_indexing.md) covers PQ and other indexes in depth.
+
+### 7. The shape of the loss: convexity and stability
+
+**The idea in one sentence.** Some losses have a single valley that any reasonable optimiser will find; most deep-learning losses do not, yet training still works for reasons worth understanding.
+
+**Convex problems.** A loss is **convex** if the straight line between any two points on its graph never dips below the graph, like a bowl. Convex losses have one global minimum and no traps. Logistic regression is convex, which is why it trains reliably. Matrix factorisation is not convex overall, but it is convex in the user factors when item factors are fixed, and vice versa; that is exactly why the alternating method in Section 4 works.
+
+**Non-convex deep networks.** Neural network losses have countless valleys and saddle points. In practice, gradient methods still find good solutions, because in very high dimensions most stationary points are saddles that the optimiser can escape rather than bad local minima, and large models have broad connected regions of low loss.
+
+**Step size and stability.** Think of the loss near a minimum as a valley with some curvature. If the learning rate is too large for that curvature, each step overshoots the valley floor and lands higher on the opposite wall, and training diverges. For a simple quadratic valley with maximum curvature $\lambda_{\max}$, gradient descent is stable only if the learning rate satisfies:
+
+$$
+\eta < \frac{2}{\lambda_{\max}}
+$$
+
+During training, curvature can grow until it reaches this limit, a regime called the "edge of stability". **Many loss spikes are exactly this:** the model has moved into a sharper region than the current learning rate tolerates, and the optimiser bounces out.
+
+**Sharp versus flat minima.** Training with small batches adds noise to each step, which tends to steer models into broad, flat valleys; very large batches tend to settle in sharper ones. Flat minima often generalise slightly better. The effect is debated in its details, but it is robust enough to explain why large-batch training needs careful tuning.
+
+### 8. Optimisers: how each update is computed
+
+**The idea in one sentence.** Different optimisers differ in how they smooth gradients over time and how they choose a separate step size for each parameter.
+
+**SGD with momentum.** Plain stochastic gradient descent steps against the current gradient $g_t$. Momentum keeps a running sum $v_t$ of recent gradients and steps along that instead:
+
+$$
+v_t = \beta v_{t-1} + g_t, \qquad \theta_t = \theta_{t-1} - \eta v_t
+$$
+
+Here $\theta$ are the parameters, $\eta$ is the learning rate and $\beta$ (typically 0.9) controls how much history is kept. Like a ball rolling downhill, it builds speed along consistent directions and cancels out zig-zagging across a narrow valley.
+
+**Adagrad.** Adagrad gives each parameter its own learning rate, which shrinks as that parameter accumulates gradient:
+
+$$
+\text{step size for a parameter} = \frac{\eta}{\sqrt{G_t + \epsilon}}, \qquad G_t = \sum_{s \le t} g_s^2
+$$
+
+Here $G_t$ adds up all past squared gradients for that parameter and $\epsilon$ is a tiny constant that avoids division by zero. Parameters that are rarely updated, such as the embedding for a rare product ID, keep large steps; frequently updated ones get small steps. That suits sparse problems well. The downside is that step sizes only ever shrink, which can stall long training runs.
+
+**Adam.** Adam combines both ideas. It keeps a running average of gradients $m_t$ (momentum) and of squared gradients $v_t$ (per-parameter scale), and divides one by the square root of the other:
+
+$$
+m_t = \beta_1 m_{t-1} + (1 - \beta_1) g_t, \qquad v_t = \beta_2 v_{t-1} + (1 - \beta_2) g_t^2
+$$
+
+$$
+\theta_t = \theta_{t-1} - \eta \, \frac{\hat m_t}{\sqrt{\hat v_t} + \epsilon}
+$$
+
+The hats denote bias-corrected averages, $\hat m_t = m_t / (1 - \beta_1^t)$ and $\hat v_t = v_t / (1 - \beta_2^t)$. They fix the fact that both averages start at zero and would otherwise be too small in early steps. Typical values are $\beta_1 = 0.9$ and $\beta_2 = 0.999$.
+
+**AdamW and why decay must be decoupled.** Weight decay shrinks parameters toward zero to prevent overfitting. In plain Adam, adding an L2 penalty means adding $\lambda\theta$ to the gradient, but that term then gets divided by $\sqrt{\hat v}$ like the rest of the gradient. Parameters with large gradients get *less* regularisation, the opposite of what you want. **AdamW** applies the decay directly to the weights, $\theta \leftarrow \theta - \eta \lambda \theta$, separately from the adaptive step. It is the default for training transformers.
+
+**Optimisers for huge embedding tables.** Recommendation models often have embedding tables with a billion rows. At 64 dimensions in float32, the table alone is 256 GB. Adam stores two extra numbers per parameter, tripling that to about 768 GB. There is also a subtle correctness issue: in each batch only a few rows are used, and how Adam treats the untouched rows changes its behaviour. Production systems therefore usually use **row-wise Adagrad**, which keeps a single accumulator per row instead of one per number. That cuts optimiser memory by a factor of the embedding dimension and naturally gives rare IDs larger steps. The dense layers of the same model typically use Adam or AdamW. **Mixing optimisers in one model is standard practice**, not a hack.
+
+### 9. Learning-rate schedules, warmup and large batches
+
+**The idea in one sentence.** How the learning rate changes over training matters almost as much as its peak value.
+
+- **Warmup.** Start with a tiny learning rate and increase it linearly over the first 1-5% of steps. Early on, gradients are large and Adam's estimate of their scale ($\hat v$) is based on very few samples, so full-size steps are erratic. Warmup gives those statistics time to settle. Transformers are particularly sensitive to it.
+- **Decay.** After warmup, reduce the learning rate. Cosine decay or a linear decay to zero suits runs with a fixed length. For continuous training that never ends, as with recommenders retrained on streaming data, a constant learning rate with occasional re-warmup, or a warmup-stable-decay schedule, is more common.
+- **Large batches.** For plain SGD, doubling the batch roughly allows doubling the learning rate (the linear scaling rule), up to a "critical batch size". Beyond it, larger batches stop reducing the number of steps needed and simply waste compute. For Adam, scaling the learning rate with the square root of the batch size is a better starting point.
+
+**A trap specific to contrastive training.** When a model uses the other items in the batch as negatives (Section 11), the batch size is also the number of negatives per example. Changing the batch size therefore changes the training objective itself, including the best temperature and the strength of popularity bias, not just the optimisation speed.
+
+### 10. Measuring information: entropy, cross-entropy and KL divergence
+
+**The idea in one sentence.** These quantities measure uncertainty and how badly one probability distribution describes another, and they are what most training losses actually compute.
+
+**Entropy: average surprise.** If an event has probability $p$, observing it carries "surprise" $-\log p$: rare events are surprising, certain ones are not. **Entropy** is the average surprise under a distribution $p$:
+
+$$
+H(p) = -\sum_x p(x) \log p(x)
+$$
+
+For a click/no-click outcome with a 2% click rate, $H = -(0.02 \log 0.02 + 0.98 \log 0.98) \approx 0.098$ nats (natural-log units). Because clicks are rare, most outcomes are unsurprising and the entropy is low.
+
+**Cross-entropy: surprise under the wrong model.** If the true distribution is $p$ but we predict with a model $q$, our average surprise is the **cross-entropy**:
+
+$$
+H(p, q) = -\sum_x p(x) \log q(x) = H(p) + \mathrm{KL}(p \Vert q)
+$$
+
+The log-loss used to train classifiers is exactly this, averaged over the training data. Since $H(p)$ is fixed by the data, minimising cross-entropy is the same as minimising the KL term.
+
+**KL divergence: the extra cost of using the wrong model.**
+
+$$
+\mathrm{KL}(p \Vert q) = \sum_x p(x) \log \frac{p(x)}{q(x)} \ge 0
+$$
+
+It is zero only when $q = p$. It is **not symmetric**, and the direction changes behaviour:
+
+- $\mathrm{KL}(p \Vert q)$, the forward direction, heavily penalises $q$ for giving low probability anywhere $p$ has mass. Fitting $q$ this way makes it *cover* all of $p$, even if that means spreading out.
+- $\mathrm{KL}(q \Vert p)$, the reverse direction, penalises $q$ for putting mass where $p$ has little. Fitting this way makes $q$ *lock onto one peak* of $p$.
+
+**Mutual information** measures how much knowing one variable tells you about another. It is the KL divergence between their joint distribution and what the joint would be if they were independent: $I(X; Y) = \mathrm{KL}(p(x, y) \Vert p(x)p(y))$.
+
+**Normalised entropy for comparing click models.** A raw log-loss of 0.09 might be excellent on traffic with a 2% click rate and terrible on traffic with a 0.5% click rate. Dividing the model's log-loss by the entropy of the base rate gives **normalised entropy** (NE). A value of 1 means "no better than always predicting the average"; lower is better. Industry uses it to compare models across surfaces.
+
+### 11. Learning from comparisons: InfoNCE and sampled softmax
+
+**The idea in one sentence.** Contrastive training teaches a model to pick the right item out of a small set of candidates, and when those candidates are not chosen uniformly, a correction is needed.
+
+**InfoNCE.** For each query $x$, the model sees one correct item $y^+$ and $K - 1$ wrong items, and is trained with an ordinary softmax cross-entropy to pick the right one out of the $K$:
+
+$$
+\mathcal{L} = -\mathbb{E}\left[\log \frac{e^{f(x, y^+)}}{\sum_{j=1}^{K} e^{f(x, y_j)}}\right]
+$$
+
+Here $f(x, y)$ is the model's score for the pair. This loss has a useful interpretation: it gives a lower bound on the mutual information between queries and items, $I(X; Y) \ge \log K - \mathcal{L}$. Because the bound can never exceed $\log K$, **more negatives allow the model to capture more information**, which is one reason contrastive learning benefits from large batches. Q02.8 derives the bound.
+
+**Sampled softmax and the logQ correction.** The ideal training objective is a softmax over the *entire* catalogue, which is impossible with millions of items. Sampled softmax approximates it using a small random sample of items as negatives. The catch is in *how* they are sampled. The cheapest source of negatives is the other items in the same batch, but those are sampled in proportion to popularity: a hit song appears in many batches, a niche one rarely. As a result, popular items are used as negatives far more often than a uniform sample would, and the model learns to push them down too much.
+
+The fix is to subtract the log of each item's sampling probability $Q(j)$ from its score during training:
+
+$$
+s_j \;\rightarrow\; s_j - \log Q(j)
+$$
+
+Popular items have large $Q(j)$, so their training scores are lowered, which offsets how often they appear as negatives. This **logQ correction** is a short line of code with a large effect on retrieval quality. Q02.9 derives it.
+
+The chain of cause and effect, and where the correction breaks it:
+
+```mermaid
+flowchart LR
+    A[Negatives taken from the same batch] --> B[Popular items appear as negatives more often]
+    B --> C[Model pushes popular items down too much]
+    C --> D[Retrieval under-serves popular items]
+    E[Subtract log Q from each score in training] -.->|cancels the over-sampling| B
+```
+
+### 12. A numerical stability checklist
+
+Many training failures are arithmetic problems rather than modelling problems. Keep these rules:
+
+- **Use the fused functions.** Call `log_softmax`, `cross_entropy` and `binary_cross_entropy_with_logits`, which apply the log-sum-exp trick internally. Never compute `log(softmax(x))` or `log(sigmoid(x))` by hand: for large inputs the inner value rounds to 0 or 1 and the log produces infinity.
+- **Compute log-sigmoid stably** as $\log\sigma(x) = -\mathrm{softplus}(-x)$, with softplus evaluated as $\max(x, 0) + \log(1 + e^{-\lvert x\rvert})$.
+- **Guard normalisation.** Divide by $\max(\lVert x\rVert, \epsilon)$ rather than $\lVert x\rVert$, so an all-zero vector does not produce a division by zero.
+- **Keep losses in float32.** In float16 the largest representable number is 65,504, so $e^{z}$ overflows once $z$ exceeds about 11. Compute softmax and losses in float32 even when the rest of the model runs in lower precision.
+- **Raise Adam's epsilon for sparse embeddings.** Rows that are rarely updated have tiny $\hat v$, so the default $\epsilon = 10^{-8}$ can produce huge steps. Values between $10^{-6}$ and $10^{-4}$ are common in recommendation models.
+
+```mermaid
+flowchart LR
+    A[Scores] --> B[Subtract the maximum score]
+    B --> C[Exponentiate and sum in float32]
+    C --> D[Take the log: log-sum-exp]
+    D --> E[Loss equals log-sum-exp minus correct score]
+    E --> F[Gradient equals probability minus target]
+```
+
+### Key takeaways
+
+- Dot product lets vector length encode popularity; cosine removes it so popularity can be controlled explicitly.
+- Temperature sets how sharply softmax picks a winner and how much training focuses on hard negatives.
+- The softmax cross-entropy gradient is "prediction minus target", which keeps updates bounded and focuses learning on mistakes.
+- Interaction data is approximately low rank; matrix factorisation and two-tower models both exploit that.
+- Mixed optimisers are normal: row-wise Adagrad for huge embedding tables, Adam or AdamW for dense layers.
+- In contrastive training, batch size, temperature and the logQ correction all change the objective, not just the training speed.
 
 ## Question bank
 

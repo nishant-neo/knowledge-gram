@@ -29,26 +29,49 @@ Where senior candidates plateau: they treat multimodal as "concatenate a CLIP ve
 
 ## Primer: what you must own
 
-### Vision encoders: CNNs and ViTs
+This primer covers two connected areas. The first half is about *understanding* images, video and audio: vision encoders, contrastive image-text models such as CLIP and SigLIP, how modalities are fused, and how these models feed search, recommendation and ads systems at catalogue scale. The second half is about *generating* images: VAEs, GANs, diffusion and autoregressive image tokens, how to evaluate them, and how to govern generated ad creatives. Each section starts with the idea in one sentence, builds intuition with a small worked example, and only then introduces formulas, with every symbol defined where it appears.
 
-A **CNN** builds representations through stacked local convolutions with weight sharing, giving translation equivariance and locality as hard-coded inductive biases. ResNet-50 costs about 4 GMACs at 224 pixels and has 25M parameters. Those biases make CNNs data-efficient: they train well on ImageNet-1k.
+### 1. Vision encoders: CNNs and ViTs
 
-A **Vision Transformer** (Dosovitskiy et al., 2021) cuts the image into non-overlapping $P \times P$ patches, linearly projects each flattened patch to dimension $d$, adds position embeddings and a class token, and runs a standard transformer encoder. For an $H \times W$ image the sequence length is
+**The idea in one sentence.** A vision encoder turns pixels into vectors; CNNs do it with small sliding filters that bake in assumptions about images, while Vision Transformers cut the image into patches and treat them like words in a sentence.
+
+**Building intuition.** Picture a product photo. A **CNN** (convolutional neural network) slides the same small filter, say $3 \times 3$ pixels, across the whole image. Because the same weights are reused everywhere (**weight sharing**), an edge detector that works in the top-left corner also works in the bottom-right. This gives two hard-coded **inductive biases**, meaning built-in assumptions the model does not have to learn: **locality** (nearby pixels matter most) and **translation equivariance** (if the object moves, the features move with it). ResNet-50 costs about 4 GMACs (billion multiply-accumulates) at 224 pixels and has 25M parameters. Those biases make CNNs data-efficient: they train well on ImageNet-1k.
+
+A **Vision Transformer** or ViT (Dosovitskiy et al., 2021) takes a different route. It cuts the image into non-overlapping $P \times P$ patches, linearly projects each flattened patch to dimension $d$, adds position embeddings and a class token, and runs a standard transformer encoder. For an $H \times W$ image the sequence length is
 
 $$
 N = \frac{H W}{P^2}.
 $$
 
-ViT-B/16 at 224 pixels gives $14 \times 14 = 196$ patches plus a class token; ViT-L/14 at 224 gives 256 patches, and at 336 pixels gives 576 patches. The patch embedding is exactly a convolution with kernel size and stride $P$. Compute scales as roughly $2 \cdot \text{params} \cdot N$ FLOPs for the dense layers plus $O(N^2 d)$ for attention, so doubling resolution quadruples $N$ and more than quadruples cost. This is why VLMs that need fine detail (reading text on packaging, small logos) use tiling or dynamic resolution rather than simply raising input size.
+Here $H$ and $W$ are the image height and width in pixels, $P$ is the patch side length, and $N$ is the number of patch tokens.
 
-ViTs have weak inductive bias: they underperform CNNs on small data and overtake them with large-scale pretraining (JFT, LAION, web image-text pairs) or strong self-supervision (MAE, DINO; see [Self-supervised and representation learning](./27_self_supervised_and_representation_learning.md)). Modern CNNs such as ConvNeXt close much of the gap at equal compute, so the honest statement is that at scale the architecture matters less than data and objective, but ViTs won because they share infrastructure with language transformers, accept variable token counts, and plug directly into LLMs as a token sequence.
+**Worked example.** ViT-B/16 at 224 pixels: $224 / 16 = 14$, so there are $14 \times 14 = 196$ patches plus a class token. ViT-L/14 at 224 pixels: $224 / 14 = 16$, giving 256 patches. At 336 pixels: $336 / 14 = 24$, giving 576 patches. Now double ViT-B/16's input to 448 pixels: $28 \times 28 = 784$ patches, four times as many.
 
-Production notes:
+The patch embedding is exactly a convolution with kernel size and stride $P$. Compute scales as roughly $2 \cdot \text{params} \cdot N$ FLOPs for the dense layers plus $O(N^2 d)$ for attention. So doubling resolution quadruples $N$, which quadruples the dense cost and multiplies the attention cost by 16: more than quadruple overall. This is why VLMs (vision-language models) that need fine detail, such as reading text on packaging or small logos, use tiling or dynamic resolution rather than simply raising input size.
+
+The diagram below shows the ViT pipeline.
+
+```mermaid
+flowchart LR
+    A[Image H by W] --> B[Cut into P by P patches]
+    B --> C[Linear projection to dimension d]
+    C --> D[Add position embeddings and class token]
+    D --> E[Transformer encoder]
+    E --> F[Class token or pooled patches as embedding]
+```
+
+**CNN or ViT?** ViTs have weak inductive bias: they underperform CNNs on small data and overtake them with large-scale pretraining (JFT, LAION, web image-text pairs) or strong self-supervision (MAE, DINO; see [Self-supervised and representation learning](./27_self_supervised_and_representation_learning.md)). Modern CNNs such as ConvNeXt close much of the gap at equal compute. The honest statement is that at scale the architecture matters less than data and objective. ViTs won anyway because they share infrastructure with language transformers, accept variable token counts, and plug directly into LLMs as a token sequence.
+
+**Production notes.**
 
 - **Preprocessing is part of the model.** Resize interpolation, crop policy and normalisation constants must match training. A centre-crop on a tall product image can cut off the product; a different JPEG decoder can shift embeddings measurably. Version the preprocessing with the weights.
 - **Throughput is often decode-bound.** A ViT-L/14 forward pass on a modern GPU processes several hundred images per second; decoding and resizing full-size JPEGs on CPU can be the bottleneck. GPU decoding (nvJPEG and equivalents) or pre-resized thumbnails matter more than model tricks.
 
-### Contrastive image-text pretraining: CLIP
+### 2. Contrastive image-text pretraining: CLIP
+
+**The idea in one sentence.** CLIP trains an image encoder and a text encoder together so that a photo and its own caption land close in a shared vector space, and mismatched pairs land far apart.
+
+**Building intuition.** Imagine a batch of three web photos with captions: a dog, a red dress, a coffee mug. Put the three image vectors as rows and the three caption vectors as columns, and you get a $3 \times 3$ grid of similarities. The diagonal holds the true pairs. CLIP's job is a matching game: for each image, pick its caption out of the row (and for each caption, pick its image out of the column). Every other caption in the batch acts as a free negative example.
 
 CLIP (Radford et al., 2021) trains an image encoder $f$ and text encoder $g$ on about 400M web image-caption pairs. For a batch of $B$ pairs with L2-normalised embeddings $u_i = f(x_i)$, $v_j = g(t_j)$ and a learned inverse temperature $s$, the logits are $z_{ij} = s \, u_i^\top v_j$ and the loss is the symmetric InfoNCE:
 
@@ -56,29 +79,80 @@ $$
 \mathcal{L}_{\text{CLIP}} = -\frac{1}{2B} \sum_{i=1}^{B} \left[ \log \frac{e^{z_{ii}}}{\sum_{j} e^{z_{ij}}} + \log \frac{e^{z_{ii}}}{\sum_{j} e^{z_{ji}}} \right].
 $$
 
-The original used batch size 32,768, initial temperature 0.07 (logit scale about 14.3), and clipped the logit scale at 100. Zero-shot classification turns class names into prompts ("a photo of a {label}"), embeds them with the text tower, and picks the class with highest cosine to the image. ViT-L/14 at 336 pixels reached about 76% zero-shot ImageNet top-1 without seeing an ImageNet label.
+Here $x_i$ is the $i$-th image and $t_j$ the $j$-th caption, $u_i$ and $v_j$ are their unit-length embeddings, $u_i^\top v_j$ is their cosine similarity, and $s$ scales cosines into logits. The first log term is a softmax over each row (image-to-text), the second over each column (text-to-image), and the loss averages both directions.
 
-Why this matters for retrieval teams: CLIP is a bi-encoder, so everything in [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md) applies: in-batch negatives, false negatives (two captions of "a white t-shirt" in one batch), temperature, and the need for large batches. The softmax denominator couples all $B$ items, so in data-parallel training each device must all-gather the embeddings from every other device to compute its rows of the $B \times B$ matrix. Memory for the logits is $O(B^2)$ overall.
+**Worked example.** Take image 1 with cosines $(0.30, 0.10, 0.05)$ to the three captions, and $s = 10$. The logits are $(3, 1, 0.5)$. Then $e^3 = 20.09$, $e^1 = 2.72$, $e^{0.5} = 1.65$, summing to $24.46$. The probability of the correct caption is $20.09 / 24.46 = 0.82$, so this row contributes $-\log 0.82 \approx 0.20$. A larger $s$ makes the softmax sharper, which is why the temperature matters so much.
 
-### SigLIP: the sigmoid loss
+The original used batch size 32,768, initial temperature 0.07 (logit scale $1/0.07 \approx 14.3$), and clipped the logit scale at 100.
 
-SigLIP (Zhai et al., 2023) replaces the softmax with independent binary classification of every pair:
+**Zero-shot classification.** CLIP can classify without training on labels. Turn class names into prompts ("a photo of a {label}"), embed them with the text tower, and pick the class with highest cosine to the image. ViT-L/14 at 336 pixels reached about 76% zero-shot ImageNet top-1 without seeing an ImageNet label.
+
+The diagram below shows the training setup.
+
+```mermaid
+flowchart LR
+    A[Batch of B images] --> B[Image encoder f]
+    C[Batch of B captions] --> D[Text encoder g]
+    B --> E[Normalise to unit length]
+    D --> F[Normalise to unit length]
+    E --> G[B by B similarity matrix times s]
+    F --> G
+    G --> H[Softmax over rows and columns]
+    H --> I[Symmetric InfoNCE loss]
+```
+
+**Why this matters for retrieval teams.** CLIP is a bi-encoder, so everything in [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md) applies: in-batch negatives, false negatives (two captions of "a white t-shirt" in one batch), temperature, and the need for large batches.
+
+**The scaling cost.** The softmax denominator couples all $B$ items, so in data-parallel training each device must all-gather the embeddings from every other device to compute its rows of the $B \times B$ matrix. Memory for the logits is $O(B^2)$ overall. At $B = 32{,}768$ that is about $1.07 \times 10^9$ logits, roughly 4.3 GB in fp32, before gradients.
+
+### 3. SigLIP: the sigmoid loss
+
+**The idea in one sentence.** SigLIP replaces CLIP's "pick the right caption out of the batch" softmax with an independent yes/no question for every image-caption pair.
+
+**Building intuition.** In CLIP, each row of the similarity grid is one multiple-choice question, so every answer depends on every other entry in the row. SigLIP turns the grid into $B^2$ separate true/false questions: "do this image and this caption belong together?" The diagonal answers are "yes", everything else "no". Because each question stands alone, you can grade the grid one block at a time.
+
+SigLIP (Zhai et al., 2023) writes this as:
 
 $$
 \mathcal{L}_{\text{SigLIP}} = -\frac{1}{B} \sum_{i=1}^{B} \sum_{j=1}^{B} \log \sigma\big( y_{ij} ( t \, u_i^\top v_j + b ) \big),
 $$
 
-with $y_{ij} = +1$ if $i = j$ and $-1$ otherwise, learnable temperature $t$ (initialised at 10) and learnable bias $b$ (initialised at $-10$). The bias matters: with $B$ pairs there are $B$ positives and $B^2 - B$ negatives, and without a strongly negative initial bias the first steps are dominated by pushing negatives away.
+Here $\sigma$ is the logistic sigmoid, $y_{ij} = +1$ if $i = j$ and $-1$ otherwise, $t$ is a learnable temperature (initialised at 10) and $b$ is a learnable bias (initialised at $-10$).
 
-Why it scales:
+**Why the bias matters: a worked example.** With $B$ pairs there are $B$ positives and $B^2 - B$ negatives. Take $B = 1{,}000$ and a fresh model where every cosine is about 0. Without the bias, every logit is 0 and every pair costs $\log 2 \approx 0.693$. Negatives then contribute $999{,}000 \times 0.693 \approx 692{,}000$ of the loss while positives contribute only about 693: the first steps are dominated by pushing negatives away. With $b = -10$, a negative pair has loss $-\log \sigma(10) \approx 4.5 \times 10^{-5}$, nearly zero, while a positive pair has loss $-\log \sigma(-10) \approx 10$. The learning signal now starts on the positives, which is where it should be.
+
+**Why it scales.**
 
 1. **No global normalisation.** Each pair's loss depends only on its own logit, so the loss decomposes over blocks of the similarity matrix. Devices can hold their image embeddings, pass text-embedding chunks around a ring, accumulate the loss block by block, and never materialise the full $B \times B$ matrix or do a full all-gather. Memory per device becomes $O(b^2)$ for local batch $b$ rather than $O(bB)$.
-2. **Better at small batches.** Softmax needs many negatives to estimate the partition function; the sigmoid loss is a well-defined objective at any batch size. Reported results show SigLIP beats softmax CLIP at batch sizes below about 16k, with both saturating around 32k; very large batches (hundreds of thousands to a million) gave no further gain.
+2. **Better at small batches.** Softmax needs many negatives to estimate the partition function (the normalising denominator); the sigmoid loss is a well-defined objective at any batch size. Reported results show SigLIP beats softmax CLIP at batch sizes below about 16k, with both saturating around 32k; very large batches (hundreds of thousands to a million) gave no further gain.
 3. **Robust to noisy and duplicate pairs.** A false negative in softmax steals probability mass from the positive; in sigmoid it is a single wrong binary label.
 
-The debated part: at very large batch and with clean data, the two losses perform similarly. SigLIP's advantage is mostly engineering efficiency and small-batch quality, not a fundamentally better representation.
+The diagram below shows the chunked computation that makes SigLIP cheap to distribute.
 
-### Multimodal retrieval patterns
+```mermaid
+flowchart LR
+    A[Device 1: local images and text chunk] --> B[Compute local block loss]
+    B --> C[Pass text chunk to next device]
+    C --> D[Compute next block loss]
+    D --> E[Repeat around the ring]
+    E --> F[Sum block losses, no full B by B matrix]
+```
+
+| | CLIP softmax | SigLIP sigmoid |
+|---|---|---|
+| Per-pair loss depends on | Whole row and column | Only its own logit |
+| Cross-device communication | Full all-gather | Ring of chunks |
+| Memory per device | $O(bB)$ | $O(b^2)$ |
+| Small batches, below about 16k | Weaker | Better |
+| Large clean batches | Similar | Similar |
+
+**The debated part.** At very large batch and with clean data, the two losses perform similarly. SigLIP's advantage is mostly engineering efficiency and small-batch quality, not a fundamentally better representation.
+
+### 4. Multimodal retrieval patterns
+
+**The idea in one sentence.** Every multimodal search product is a bi-encoder with a query tower and an index tower, but what goes into each tower and how it is trained differs sharply by task.
+
+**Building intuition.** A shopper types "white linen shirt" and expects photos of shirts: text goes in, image embeddings come out. Another shopper photographs a lamp in a friend's living room and wants to buy that exact lamp: an image goes in, but the answer must be one specific product, not "something lamp-like". These look similar but need different training data and different preprocessing.
 
 | Task | Query side | Index side | Typical model |
 |---|---|---|---|
@@ -87,16 +161,32 @@ The debated part: at very large batch and with clean data, the two losses perfor
 | Video retrieval | Text tower | Frame or clip embeddings pooled per video, plus ASR transcript | CLIP over sampled frames plus text from speech |
 | Audio | Text or audio | Audio embeddings | CLAP-style contrastive audio-text, or audio fingerprinting for exact match |
 
-Production rules of thumb:
+The diagram below shows the visual-search flow for the lamp example.
+
+```mermaid
+flowchart LR
+    A[User photo of living room] --> B[Object detector]
+    B --> C[Boxes: sofa, lamp, rug]
+    C -->|user picks or most salient| D[Crop the lamp]
+    D --> E[Image encoder trained on same-product pairs]
+    E --> F[ANN search over product image embeddings]
+    F --> G[Exact or near-exact products]
+```
+
+**Production rules of thumb.**
 
 - **Image-to-product is not text-to-image.** Street photos versus studio shots is a domain gap; a generic CLIP embedding captures "red dress" well but not "this exact red dress". Train with same-product positives (multiple images of a listing, user photos in reviews) and hard negatives from the same category.
 - **Detect, then embed.** A user photo of a living room contains a sofa, a lamp and a rug. Run a detector, let the user pick or default to the most salient box, then embed the crop.
-- **Video is a pooling problem.** Mean-pooling frame embeddings is a strong baseline; attention pooling or a small temporal transformer helps for action-centric content. ASR transcripts and on-screen text (OCR) often carry more retrieval signal than pixels for talking-head and tutorial videos.
+- **Video is a pooling problem.** Mean-pooling frame embeddings is a strong baseline; attention pooling or a small temporal transformer helps for action-centric content. ASR (automatic speech recognition) transcripts and on-screen text (OCR) often carry more retrieval signal than pixels for talking-head and tutorial videos.
 - **Audio** splits into exact-match fingerprinting (spectral peak hashing, robust to noise, near-zero false positives) and semantic similarity (contrastive audio-text models, or embeddings from audio tagging models). Music recommendation uses both, plus collaborative signals that dominate for warm tracks.
 
-### Fusion strategies
+### 5. Fusion strategies and VLM bridges
 
-How two modalities interact decides both quality and serving cost.
+**The idea in one sentence.** How early two modalities are allowed to interact decides both what the model can understand and what it costs to serve.
+
+**Building intuition.** Think of a hiring panel. In *late fusion*, two interviewers write separate reports and someone compares them at the end: cheap, and reports can be written in advance, but nobody can ask "what exactly did you mean by that?". In *cross-attention fusion*, one interviewer reads the other's notes while interviewing. In *early fusion*, both sit in the same room from the first minute. More interaction means richer judgement and higher cost.
+
+The diagram below shows the three options.
 
 ```mermaid
 flowchart LR
@@ -114,76 +204,204 @@ flowchart LR
 - **Cross-attention fusion**: one modality's tokens attend to the other's (ALBEF, BLIP, Flamingo's gated cross-attention layers inserted into a frozen LM). Expressive; requires the pair at inference time, so it is a reranker or a generator, not a retriever.
 - **Early fusion**: tokens from both modalities in one sequence from the first layer (VisualBERT-style, or fully token-based models such as Chameleon that tokenise images into discrete codes). Most expressive, most expensive, hardest to train.
 
-Two bridging designs dominate VLMs built on frozen or pretrained LLMs:
+**Bridging a vision encoder to an LLM.** Two designs dominate VLMs built on frozen or pretrained LLMs.
 
 - **Q-Former (BLIP-2, Li et al., 2023).** A small transformer with 32 learned query vectors that cross-attend to frozen image-encoder patch features and output 32 tokens, which are projected into the LLM's embedding space. It is trained in two stages: representation learning with image-text contrastive, matching and captioning objectives, then generative alignment to a frozen LLM. Benefit: compresses hundreds of patch tokens into 32, so the LLM context cost is small and both big models stay frozen.
 - **Projection (LLaVA, Liu et al., 2023).** Take all patch tokens from a CLIP ViT (576 at 336 pixels), map them with a linear layer (LLaVA-1.5: a two-layer MLP) into the LLM embedding space, and feed them as a prefix. Stage 1 trains only the projector on captions; stage 2 fine-tunes projector and LLM on visual instruction data. Simple and strong, but each image costs 576 LLM tokens, which dominates prefill cost for multi-image inputs.
 
-The trade-off is compression versus fidelity: learned-query resamplers (Q-Former, Perceiver resampler) bound tokens per image; projection preserves spatial detail that helps OCR and fine attributes. Many current models use projection with token pooling or dynamic tiling as a middle ground.
+**Worked example.** A listing has 4 photos. With a Q-Former the LLM sees $4 \times 32 = 128$ image tokens. With LLaVA-style projection it sees $4 \times 576 = 2{,}304$ image tokens, 18 times more prefill before the model reads a single word of the prompt.
 
-### Vision-language models for item understanding
+The diagram below contrasts the two bridges.
 
-The highest-ROI use of VLMs in commerce is usually not end-user chat; it is turning images into structured data that the existing stack already knows how to use.
+```mermaid
+flowchart LR
+    subgraph QFormer
+        A1[Frozen ViT: hundreds of patch tokens] --> B1[32 learned queries cross-attend]
+        B1 --> C1[32 tokens into frozen LLM]
+    end
+    subgraph Projection
+        A2[CLIP ViT: 576 patch tokens] --> B2[Linear or 2-layer MLP]
+        B2 --> C2[576 tokens into LLM]
+    end
+```
+
+**Trade-offs.** The choice is compression versus fidelity: learned-query resamplers (Q-Former, Perceiver resampler) bound tokens per image; projection preserves spatial detail that helps OCR and fine attributes. Many current models use projection with token pooling or dynamic tiling as a middle ground.
+
+### 6. Vision-language models for item understanding
+
+**The idea in one sentence.** The highest-ROI use of VLMs in commerce is usually not end-user chat; it is turning images into structured data that the existing stack already knows how to use.
+
+**Building intuition.** A seller uploads a dress photo with the title "Summer dress". Search cannot filter it by sleeve length, the ranker has no "pattern" feature, and the colour facet is empty. A VLM that reads the photo and writes `{"colour": "navy", "pattern": "floral", "sleeve": "short"}` makes the item findable by every system that already uses those fields, without changing those systems.
 
 - **Attribute extraction.** Colour, pattern, sleeve length, material, style, room type. Framed as constrained generation ("return JSON with keys from this schema; values from this vocabulary") or as classification heads on top of a frozen encoder. Structured outputs feed filters, facets, query understanding and ranker features.
 - **Catalogue enrichment.** Filling missing titles and descriptions, normalising seller-provided attributes, detecting mismatches between image and text (the listing says "blue", the image is green), deduplicating near-identical listings.
 - **Content moderation.** Prohibited items, adult content, counterfeit indicators, misleading claims in ad creatives. A VLM is typically the second stage after cheap classifiers, with human review for the uncertain band.
 
-Production pattern: a cascade. A cheap embedding-plus-linear-probe classifier handles the bulk; items where it is uncertain, high-value or policy-sensitive go to a VLM; disagreements and policy-critical cases go to human review, whose labels feed back into training. Precision targets are set per attribute: a wrong "waterproof" attribute creates returns and legal exposure, a wrong "style: bohemian" mostly does not. Hallucination is the dominant failure: VLMs confidently fill attributes not visible in the image (fabric composition from a photo). Mitigations are schema constraints with an explicit "not determinable" value, grounding checks against seller text, and calibration measured on a labelled audit set, never on the model's own self-reported confidence.
+**Production pattern: a cascade.** The diagram below shows how work is routed.
 
-### Video understanding for recommendation
+```mermaid
+flowchart LR
+    A[All items] --> B[Embedding plus linear probe classifier]
+    B -->|confident| C[Accept label]
+    B -->|uncertain, high-value or policy-sensitive| D[VLM]
+    D -->|agrees and not policy-critical| C
+    D -->|disagreement or policy-critical| E[Human review]
+    E --> F[Labels feed back into training]
+    F --> B
+```
 
-Video is where multimodal compute bills explode. A 5-minute video at 30 fps has 9,000 frames; running a ViT-B/16 on all of them costs roughly 9,000 times one image. Frame sampling is therefore the first design decision:
+A cheap embedding-plus-linear-probe classifier handles the bulk; items where it is uncertain, high-value or policy-sensitive go to a VLM; disagreements and policy-critical cases go to human review, whose labels feed back into training. For example, if the probe is confident on 90% of 10M items, the VLM sees only 1M, and if it disagrees with the probe on 5% of those, humans review 50,000.
+
+**Precision targets are set per attribute.** A wrong "waterproof" attribute creates returns and legal exposure; a wrong "style: bohemian" mostly does not. So "waterproof" might need 99% precision and abstain often, while "style" can run at a lower bar.
+
+**The dominant failure: hallucination.** VLMs confidently fill attributes not visible in the image, such as fabric composition from a photo. Mitigations:
+
+- Schema constraints with an explicit "not determinable" value, so the model has a legal way to abstain.
+- Grounding checks against seller text.
+- Calibration measured on a labelled audit set, never on the model's own self-reported confidence.
+
+### 7. Video understanding for recommendation
+
+**The idea in one sentence.** Video is where multimodal compute bills explode, so the first design decision is which few frames to look at, and when.
+
+**Building intuition.** A 5-minute video at 30 fps has $5 \times 60 \times 30 = 9{,}000$ frames; running a ViT-B/16 on all of them costs roughly 9,000 times one image. Sampling 16 frames instead costs about 560 times less, and for "what is this video about?" those 16 frames usually tell you almost as much. Neighbouring frames are nearly identical, so most of the 9,000 are redundant.
+
+**Frame sampling options.**
 
 - **Uniform sparse sampling** of 8 to 32 frames per video (or one frame every few seconds) captures most of the semantic content for recommendation-grade understanding.
 - **Shot-boundary or keyframe sampling** uses cheap pixel-difference or codec I-frame signals to pick representative frames; better coverage for edited content at similar cost.
 - **Two-tier processing**: a cheap pass on every upload (thumbnail, a few frames, ASR transcript, title), and a dense pass only for videos that cross a popularity or policy-risk threshold.
 
-For short-form feeds, the first 1 to 3 seconds and the thumbnail drive skip behaviour disproportionately; weighting those frames is a cheap win. Audio and ASR often outperform frames for topical classification. And for warm videos with millions of impressions, collaborative signals dwarf content features; content embeddings earn their keep in the first hours after upload, which is exactly when the compute must be spent and latency matters.
+The diagram below shows two-tier processing.
 
-### Multimodal embeddings in rankers
+```mermaid
+flowchart TD
+    A[New upload] --> B[Cheap pass: thumbnail, few frames, ASR, title]
+    B --> C[Content embedding for cold start]
+    C --> D[Popular or policy-risky]
+    D -->|yes| E[Dense pass: many frames, temporal model]
+    D -->|no| F[Keep cheap features]
+    E --> G[Richer features and moderation]
+```
 
-Three integration options, in order of cost and benefit:
+**Where the signal really is.**
+
+- For short-form feeds, the first 1 to 3 seconds and the thumbnail drive skip behaviour disproportionately; weighting those frames is a cheap win.
+- Audio and ASR often outperform frames for topical classification.
+- For warm videos with millions of impressions, collaborative signals dwarf content features. Content embeddings earn their keep in the first hours after upload, which is exactly when the compute must be spent and latency matters.
+
+### 8. Multimodal embeddings in rankers
+
+**The idea in one sentence.** You can plug image or video embeddings into a ranker at three levels of coupling, and the cheapest level usually captures most of the value.
+
+**Building intuition.** A home-décor marketplace adds 50,000 new listings a day. None has clicks yet, so the ranker's item-id embeddings and click counters are empty for them. A pretrained image embedding tells the ranker "this looks like the mid-century lamps users loved last month", which is exactly the missing information. For a bestselling lamp with a million impressions, the id embedding has already memorised all that, and the image adds little.
+
+**Three integration options, in order of cost and benefit.**
 
 1. **Frozen embeddings as features.** Compute once per item with a pretrained encoder, store, feed into the ranker (often after PCA or a learned projection to 32 to 128 dimensions). Cheap, decoupled release cycles. Weakness: the embedding geometry was optimised for web captions, not for your users' preferences.
 2. **Frozen encoder with a trainable adapter.** A small MLP on the frozen embedding, trained end-to-end with the ranker. Most of the benefit, little extra cost; embeddings still precomputable.
 3. **Fine-tuned or end-to-end encoder.** Backpropagate the ranking loss into the vision tower. Best quality on paper; in practice expensive (image I/O in the training loop), it couples ranker and encoder release cycles, and every encoder update requires re-embedding the catalogue.
 
-Staleness has two meanings here. **Content staleness**: the seller changes the main image and the embedding is not recomputed. **Model staleness**: the ranker was trained on embeddings from encoder version $k$ but serving uses version $k+1$ for new items, so the feature distribution silently shifts. Treat the embedding as a versioned feature with a contract: one version per ranker model, backfill before switch, and monitor the fraction of items with missing or out-of-version embeddings.
+The diagram below shows where gradients flow in each option.
 
-Where multimodal features move ranking metrics: cold-start items with no behavioural history; visually driven categories (fashion, home décor, art, food); creative-level prediction in ads where the same advertiser runs many creatives; and long-tail queries in search. Where they do not: warm head items with dense id embeddings and counters, functional categories (phone chargers, batteries) where specs and price decide, and any surface where the item id already memorises everything the image says. Measure lift on cold and tail slices specifically; global AUC will hide it.
+```mermaid
+flowchart LR
+    A[Item image] --> B[Vision encoder]
+    B --> C[Stored embedding]
+    C --> D[Adapter MLP]
+    D --> E[Ranker]
+    E --> F[Ranking loss]
+    F -->|option 2: train adapter only| D
+    F -->|option 3: also train encoder| B
+```
 
-### The modality gap
+In option 1 the adapter is absent or fixed (for example PCA) and only the ranker trains.
 
-In trained CLIP-style models, image embeddings and text embeddings occupy two separate cones on the unit sphere; the mean image embedding and mean text embedding are far apart, and every image is closer to every other image than to its own caption in absolute terms (Liang et al., 2022). The gap arises from the narrow-cone effect of random initialisation in deep networks, preserved by the contrastive loss at low temperature: the loss is invariant to a shared offset between the two clouds as long as the relative ordering within each row is right.
+**Staleness has two meanings here.**
 
-Consequences that bite in production:
+- **Content staleness**: the seller changes the main image and the embedding is not recomputed.
+- **Model staleness**: the ranker was trained on embeddings from encoder version $k$ but serving uses version $k+1$ for new items, so the feature distribution silently shifts. Here $k$ is just the encoder release number. Two versions produce vectors in unrelated coordinate systems, so a ranker trained on one reads the other as noise.
+
+Treat the embedding as a versioned feature with a contract: one version per ranker model, backfill before switch, and monitor the fraction of items with missing or out-of-version embeddings.
+
+**Where multimodal features move ranking metrics.**
+
+| Helps | Does not help much |
+|---|---|
+| Cold-start items with no behavioural history | Warm head items with dense id embeddings and counters |
+| Visually driven categories: fashion, home décor, art, food | Functional categories such as phone chargers, batteries, where specs and price decide |
+| Creative-level prediction in ads, where the same advertiser runs many creatives | Any surface where the item id already memorises everything the image says |
+| Long-tail queries in search | |
+
+**Measure it on the right slice.** Measure lift on cold and tail slices specifically; global AUC will hide it. If cold items are 3% of impressions and the image feature lifts their AUC by 0.02, global AUC moves by well under 0.001, easily lost in noise.
+
+### 9. The modality gap
+
+**The idea in one sentence.** In CLIP-style models, all image embeddings sit in one region of the sphere and all text embeddings in another, so raw cosines across modalities are systematically lower than cosines within a modality.
+
+**Building intuition.** Imagine two crowds standing on opposite sides of a park: images on the left, captions on the right. Training only teaches each image to stand closer to its own caption than to other captions. It never asks the two crowds to mix. So every image is closer to every other image than to its own caption in absolute terms, even though, row by row, the ranking of captions is correct.
+
+**Worked example (illustrative numbers).** You query a mixed index with the text "red running shoes". A relevant shoe photo scores cosine 0.30. An irrelevant text document about tax law scores 0.45, simply because it lives in the text crowd. Raw cosine ranks the tax document first. After subtracting each modality's mean embedding and renormalising, the relevant photo might score 0.55 and the tax document 0.10, and the order becomes sensible.
+
+**Where it comes from.** The finding is from Liang et al. (2022): in trained CLIP-style models, image embeddings and text embeddings occupy two separate cones on the unit sphere, and the mean image embedding and mean text embedding are far apart. The gap arises from the narrow-cone effect of random initialisation in deep networks (a freshly initialised deep network already maps all inputs into a narrow cone, and each tower gets its own cone), preserved by the contrastive loss at low temperature: the loss is invariant to a shared offset between the two clouds as long as the relative ordering within each row is right.
+
+**Consequences that bite in production.**
 
 - **Mixed-modality indexes.** If you index images and text documents in the same ANN index and query with text, text documents win on raw cosine regardless of relevance. Either keep separate indexes and merge with calibrated scores, or remove the gap (centre each modality by subtracting its mean, then renormalise; or fine-tune with a gap penalty).
 - **Thresholds.** Absolute cosine thresholds ("0.3 means relevant") are model- and modality-specific and break across model versions.
 - **Fusion by addition.** Averaging an image and a text embedding into one item vector mostly averages two offsets; concatenation or learned projection is safer.
 
-### Multilingual multimodal
+**A common confusion.** The gap does not mean CLIP retrieval is broken. Within a single direction (text query against an image-only index) every candidate pays the same offset, so the ranking is unaffected. The gap only bites when scores from different modalities are compared with each other or against a fixed threshold.
 
-Most open image-text data is English-heavy. Options for non-English markets: a multilingual text tower aligned to a frozen English CLIP text tower by distillation on translated captions (teacher-student, as in Multilingual-CLIP); training on multilingual web pairs directly (SigLIP variants trained on multilingual WebLI data); or translating queries into English at serve time. Translation is the fastest baseline but loses culturally specific concepts and adds latency. Evaluate per language with locally built test sets; translated English benchmarks overstate quality because they lack local products, brands and visual conventions.
+### 10. Multilingual multimodal
 
-### Compute economics at catalogue scale
+**The idea in one sentence.** Most open image-text data is English-heavy, so serving other markets needs a deliberate strategy to make the text side understand other languages.
 
-A worked example worth memorising: embed 1B images with ViT-L/14 at 224 pixels (about 304M parameters, 257 tokens).
+**Building intuition.** A Japanese shopper searches for a local snack brand. An English-trained CLIP may never have seen that brand name, and translating the query to English may turn it into a generic phrase like "rice cracker", losing exactly the specificity the user wanted.
+
+**Three options.**
+
+| Option | How it works | Strengths | Weaknesses |
+|---|---|---|---|
+| Distil a multilingual text tower | Align a multilingual text tower to a frozen English CLIP text tower by distillation on translated captions (teacher-student, as in Multilingual-CLIP) | Reuses the existing image index | Inherits English data's blind spots |
+| Train on multilingual pairs | Train directly on multilingual web pairs (SigLIP variants trained on multilingual WebLI data) | Learns local concepts natively | Needs large multilingual data and a full retrain |
+| Translate at serve time | Translate queries into English, then use English CLIP | Fastest baseline | Loses culturally specific concepts and adds latency |
+
+**Evaluation.** Evaluate per language with locally built test sets; translated English benchmarks overstate quality because they lack local products, brands and visual conventions.
+
+### 11. Compute economics at catalogue scale
+
+**The idea in one sentence.** Embedding a billion images costs surprisingly little GPU time; the real bills are I/O, decoding, storage, version management, and anything involving a generative VLM.
+
+**Building intuition.** A worked example worth memorising: embed 1B images with ViT-L/14 at 224 pixels (about 304M parameters, 257 tokens: 256 patches plus the class token). A dense transformer forward pass costs about 2 FLOPs per parameter per token (one multiply and one add), so:
 
 $$
 \text{FLOPs per image} \approx 2 \times 3.04 \times 10^{8} \times 257 \approx 1.6 \times 10^{11}.
 $$
 
-Total: $1.6 \times 10^{20}$ FLOPs. At an effective 125 TFLOP/s per GPU (an A100-class chip at about 40% utilisation in bf16), that is about $1.3 \times 10^{6}$ GPU-seconds, roughly 360 GPU-hours, or about 800 images per second per GPU. At a few dollars per GPU-hour, model compute is in the low thousands of dollars. The surprise is that compute is not the expensive part:
+Here $3.04 \times 10^{8}$ is the parameter count and 257 the number of tokens per image.
+
+**Step by step.**
+
+1. Total: $10^{9}$ images $\times 1.6 \times 10^{11} = 1.6 \times 10^{20}$ FLOPs.
+2. Assume an effective 125 TFLOP/s per GPU (an A100-class chip at about 40% utilisation in bf16).
+3. GPU time: $1.6 \times 10^{20} / 1.25 \times 10^{14} \approx 1.3 \times 10^{6}$ GPU-seconds, roughly 360 GPU-hours.
+4. Throughput: $1.25 \times 10^{14} / 1.6 \times 10^{11} \approx 800$ images per second per GPU.
+5. At a few dollars per GPU-hour, model compute is in the low thousands of dollars.
+
+**The surprise is that compute is not the expensive part.**
 
 - **I/O.** 1B images at 200 KB average is 200 TB to read; cross-region egress or cold storage retrieval can cost more than the GPUs.
 - **Decode.** 800 images per second per GPU needs several CPU cores per GPU for JPEG decoding and resizing, or GPU decode.
 - **Storage.** 1B $\times$ 768 dims $\times$ 2 bytes (fp16) is 1.5 TB; 256 dims in int8 is 256 GB. Multiply by the number of model versions you keep alive during migration.
-- **Refresh.** If 2% of images change daily, 20M images per day is a steady 7 GPU-hours per day, trivial; the engineering cost is change detection and keeping versions consistent.
-- **VLM enrichment is different.** Generating 200 output tokens per item with a 7B VLM costs on the order of $2 \times 7 \times 10^{9} \times (576 + 200) \approx 10^{13}$ FLOPs per item, about 70 times the encoder cost, and decode is memory-bandwidth bound so effective utilisation is far lower. Running a VLM over 1B items is a serious budget line; cascade it.
+- **Refresh.** If 2% of images change daily, 20M images per day is a steady 7 GPU-hours per day ($2 \times 10^{7} / 800 \approx 25{,}000$ seconds), trivial; the engineering cost is change detection and keeping versions consistent.
+- **VLM enrichment is different.** Generating 200 output tokens per item with a 7B VLM costs on the order of $2 \times 7 \times 10^{9} \times (576 + 200) \approx 10^{13}$ FLOPs per item, about 70 times the encoder cost, and decode is memory-bandwidth bound so effective utilisation is far lower. Running a VLM over 1B items is a serious budget line; cascade it (Section 6).
 
-### Generative models: the four families
+### 12. Generative models: the four families, and VAEs
+
+**The idea in one sentence.** Image generators come in four families that differ in how they turn random noise into a picture: through a learned latent space (VAE), an adversarial game (GAN), many small denoising steps (diffusion), or one discrete token at a time (autoregressive).
+
+The diagram below shows the four families; Sections 12 to 16 take them in turn.
 
 ```mermaid
 flowchart LR
@@ -195,31 +413,69 @@ flowchart LR
 
 #### Variational autoencoders
 
-A latent-variable model $p_\theta(x) = \int p_\theta(x \mid z) p(z) \, dz$ with prior $p(z) = \mathcal{N}(0, I)$. The integral is intractable, so introduce an encoder $q_\phi(z \mid x)$ and write
+**Building intuition.** Suppose every product photo could be described by a short hidden code $z$: "shoe, side view, white background, red". A decoder draws the image from the code. To generate, you pick a random code and decode it. The hard part is training: for a given image you do not know its code, so you also learn an encoder that guesses one, and you penalise codes that stray too far from a simple standard distribution so random codes still decode to sensible images.
+
+Formally, a latent-variable model is
+
+$$
+p_\theta(x) = \int p_\theta(x \mid z) p(z) \, dz
+$$
+
+with prior $p(z) = \mathcal{N}(0, I)$. Here $x$ is an image, $z$ the hidden code, $p(z)$ the prior over codes (a standard Gaussian), $p_\theta(x \mid z)$ the decoder with parameters $\theta$, and $p_\theta(x)$ the probability the model assigns to the image.
+
+**Deriving the ELBO, step by step.** The integral is intractable, so introduce an encoder $q_\phi(z \mid x)$ with parameters $\phi$ that approximates the true posterior $p_\theta(z \mid x)$, and write
 
 $$
 \log p_\theta(x) = \mathbb{E}_{q_\phi(z \mid x)}\left[ \log \frac{p_\theta(x, z)}{q_\phi(z \mid x)} \right] + \mathrm{KL}\big(q_\phi(z \mid x) \,\|\, p_\theta(z \mid x)\big).
 $$
 
-Since KL is non-negative, the first term is a lower bound, the ELBO:
+Here KL is the Kullback-Leibler divergence, a non-negative measure of how different two distributions are. Since KL is non-negative, the first term is a lower bound on $\log p_\theta(x)$: the evidence lower bound, or ELBO. Splitting $p_\theta(x, z) = p_\theta(x \mid z) p(z)$ gives
 
 $$
 \mathrm{ELBO} = \mathbb{E}_{q_\phi(z \mid x)}[\log p_\theta(x \mid z)] - \mathrm{KL}\big(q_\phi(z \mid x) \,\|\, p(z)\big).
 $$
 
-Reconstruction minus a regulariser. With a diagonal Gaussian encoder $q = \mathcal{N}(\mu, \mathrm{diag}(\sigma^2))$ the KL is closed form, $\tfrac{1}{2} \sum_k (\mu_k^2 + \sigma_k^2 - \log \sigma_k^2 - 1)$, and the **reparameterisation trick** $z = \mu + \sigma \odot \epsilon$, $\epsilon \sim \mathcal{N}(0, I)$, gives low-variance gradients through the sampling step. VAEs produce blurry samples when the decoder is a Gaussian with fixed variance (the reconstruction term is an L2 loss that averages modes), but they are the workhorse **autoencoder inside latent diffusion**, where a KL-regularised (or VQ) autoencoder compresses images before diffusion. In recommendation, VAEs appear as Mult-VAE for collaborative filtering (Liang et al., 2018).
+Read it as reconstruction minus a regulariser: the first term rewards decoding the image well from codes the encoder proposes; the second keeps those codes close to the prior.
 
-#### GANs, briefly
+**The closed-form KL and the reparameterisation trick.** With a diagonal Gaussian encoder $q = \mathcal{N}(\mu, \mathrm{diag}(\sigma^2))$ the KL is closed form, $\tfrac{1}{2} \sum_k (\mu_k^2 + \sigma_k^2 - \log \sigma_k^2 - 1)$, where $\mu_k$ and $\sigma_k$ are the mean and standard deviation of latent dimension $k$. For one dimension with $\mu = 1$ and $\sigma = 0.5$: $\tfrac{1}{2}(1 + 0.25 - \log 0.25 - 1) = \tfrac{1}{2}(0.25 + 1.386) \approx 0.82$. With $\mu = 0$ and $\sigma = 1$ it is exactly 0.
 
-A generator $G$ maps noise to samples; a discriminator $D$ classifies real versus fake:
+Sampling $z$ blocks gradients, so the **reparameterisation trick** writes $z = \mu + \sigma \odot \epsilon$ with $\epsilon \sim \mathcal{N}(0, I)$, where $\odot$ is element-wise multiplication. The randomness now lives in $\epsilon$, and gradients flow through $\mu$ and $\sigma$ with low variance.
+
+```mermaid
+flowchart LR
+    A[Image x] --> B[Encoder: mu and sigma]
+    B --> C[z equals mu plus sigma times noise]
+    N[Standard Gaussian noise] --> C
+    C --> D[Decoder]
+    D --> E[Reconstruction term]
+    B --> F[KL to standard Gaussian]
+    E --> G[ELBO]
+    F --> G
+```
+
+**Strengths and weaknesses.** VAEs produce blurry samples when the decoder is a Gaussian with fixed variance, because the reconstruction term is then an L2 loss that averages modes: if a sleeve could be red or blue, the L2-optimal answer is purple. But they are the workhorse **autoencoder inside latent diffusion** (Section 15), where a KL-regularised (or VQ) autoencoder compresses images before diffusion. In recommendation, VAEs appear as Mult-VAE for collaborative filtering (Liang et al., 2018).
+
+### 13. GANs, briefly
+
+**The idea in one sentence.** A GAN trains a forger and a detective against each other until the forger's images are indistinguishable from real ones.
+
+**Building intuition.** The generator $G$ maps noise to samples; the discriminator $D$ classifies real versus fake. Each time the detective learns a new tell, the forger learns to hide it. The objective is
 
 $$
 \min_G \max_D \; \mathbb{E}_{x \sim p_{\text{data}}}[\log D(x)] + \mathbb{E}_{z}[\log(1 - D(G(z)))].
 $$
 
-For fixed $G$ the optimal discriminator is $D^*(x) = p_{\text{data}}(x) / (p_{\text{data}}(x) + p_g(x))$, and substituting gives $2 \, \mathrm{JSD}(p_{\text{data}} \| p_g) - \log 4$. GANs give sharp samples and single-step generation but suffer mode collapse and unstable training, and have no likelihood. StyleGAN-class models remain relevant for fast, narrow-domain generation; for general text-to-image, diffusion won on diversity, controllability and training stability.
+Here $p_{\text{data}}$ is the real-image distribution, $z$ is input noise, $D(x)$ is the discriminator's probability that $x$ is real, and $p_g$ (below) is the distribution of generated images.
 
-#### Diffusion models
+**What the game optimises.** For fixed $G$ the optimal discriminator is $D^*(x) = p_{\text{data}}(x) / (p_{\text{data}}(x) + p_g(x))$. For example, where real images have density 0.3 and generated ones 0.1, $D^* = 0.3 / 0.4 = 0.75$; where the two densities are equal, $D^* = 0.5$. Substituting $D^*$ gives $2 \, \mathrm{JSD}(p_{\text{data}} \| p_g) - \log 4$, where JSD is the Jensen-Shannon divergence. So the generator minimises JSD, and the minimum $-\log 4$ is reached when $p_g = p_{\text{data}}$.
+
+**Trade-offs.** GANs give sharp samples and single-step generation but suffer mode collapse (the generator covers only a few kinds of output) and unstable training, and have no likelihood. StyleGAN-class models remain relevant for fast, narrow-domain generation; for general text-to-image, diffusion won on diversity, controllability and training stability.
+
+### 14. Diffusion models: noising, denoising and the simple loss
+
+**The idea in one sentence.** Diffusion slowly destroys images with Gaussian noise using a fixed recipe, then trains a network to undo one small step at a time, so that generation becomes "start from pure noise and denoise repeatedly".
+
+**Building intuition.** Think of a photo dissolving into TV static over 1,000 frames. Any single frame-to-frame change is tiny, so undoing one step is an easy, local prediction: "which bit of this is noise?". Chain 1,000 easy predictions backwards and you get from static to a photo.
 
 **Forward process.** Fix a variance schedule $\beta_1, \dots, \beta_T$ (DDPM: linear from $10^{-4}$ to $0.02$, $T = 1000$) and add Gaussian noise:
 
@@ -227,70 +483,178 @@ $$
 q(x_t \mid x_{t-1}) = \mathcal{N}\big(\sqrt{1 - \beta_t} \, x_{t-1}, \, \beta_t I\big).
 $$
 
-With $\alpha_t = 1 - \beta_t$ and $\bar\alpha_t = \prod_{s \le t} \alpha_s$, the marginal is closed form:
+Here $x_0$ is the clean image, $x_t$ the image after $t$ noising steps, and $\beta_t$ the amount of noise variance added at step $t$. Shrinking by $\sqrt{1 - \beta_t}$ keeps the overall variance from growing.
+
+With $\alpha_t = 1 - \beta_t$ and $\bar\alpha_t = \prod_{s \le t} \alpha_s$, the marginal is closed form, so you can jump straight from $x_0$ to any $x_t$:
 
 $$
 q(x_t \mid x_0) = \mathcal{N}\big(\sqrt{\bar\alpha_t} \, x_0, \, (1 - \bar\alpha_t) I\big), \qquad x_t = \sqrt{\bar\alpha_t} \, x_0 + \sqrt{1 - \bar\alpha_t} \, \epsilon.
 $$
 
-As $\bar\alpha_T \to 0$, $x_T$ is pure noise.
+Here $\bar\alpha_t$ is the fraction of signal variance left after $t$ steps and $\epsilon \sim \mathcal{N}(0, I)$ is standard Gaussian noise. As $\bar\alpha_T \to 0$, $x_T$ is pure noise; with the DDPM schedule $\bar\alpha_{1000}$ is about $4 \times 10^{-5}$.
 
-**Reverse process.** Learn $p_\theta(x_{t-1} \mid x_t) = \mathcal{N}(\mu_\theta(x_t, t), \sigma_t^2 I)$. The variational bound decomposes into KL terms between Gaussians, each comparing $p_\theta$ with the tractable posterior $q(x_{t-1} \mid x_t, x_0)$, whose mean is
+**Worked example (one pixel).** Let $x_0 = 1.0$, pick a step where $\bar\alpha_t = 0.64$, and draw $\epsilon = 0.5$. Then $\sqrt{\bar\alpha_t} = 0.8$ and $\sqrt{1 - \bar\alpha_t} = 0.6$, so $x_t = 0.8 \times 1.0 + 0.6 \times 0.5 = 1.1$. If the network predicts $\hat\epsilon = 0.4$, its squared error is $(0.5 - 0.4)^2 = 0.01$, and its implied clean image is $(1.1 - 0.6 \times 0.4) / 0.8 = 1.075$, close to the true 1.0.
+
+**Reverse process.** Learn $p_\theta(x_{t-1} \mid x_t) = \mathcal{N}(\mu_\theta(x_t, t), \sigma_t^2 I)$, where $\mu_\theta$ is the network's predicted mean and $\sigma_t^2$ a fixed variance. The variational bound decomposes into KL terms between Gaussians, each comparing $p_\theta$ with the tractable posterior $q(x_{t-1} \mid x_t, x_0)$, whose mean is
 
 $$
 \tilde\mu_t(x_t, x_0) = \frac{1}{\sqrt{\alpha_t}} \left( x_t - \frac{\beta_t}{\sqrt{1 - \bar\alpha_t}} \epsilon \right).
 $$
 
-Parameterising $\mu_\theta$ the same way with a network $\epsilon_\theta(x_t, t)$ that predicts the noise, and dropping the per-step weights, gives the DDPM simple loss (Ho et al., 2020):
+The only unknown in this expression is the noise $\epsilon$. So parameterise $\mu_\theta$ the same way with a network $\epsilon_\theta(x_t, t)$ that predicts the noise. Each KL term becomes a weighted squared error between true and predicted noise; dropping the per-step weights gives the DDPM simple loss (Ho et al., 2020):
 
 $$
 \mathcal{L}_{\text{simple}} = \mathbb{E}_{x_0, t, \epsilon} \left[ \left\| \epsilon - \epsilon_\theta\big(\sqrt{\bar\alpha_t} x_0 + \sqrt{1 - \bar\alpha_t} \epsilon, \, t\big) \right\|^2 \right].
 $$
 
-**Why it is denoising score matching.** The score of the noising kernel is
+In words: pick a training image, a random step $t$ and random noise, make the noisy image in one shot, and train the network to recover the noise.
+
+The diagram below shows one training step and the sampling loop.
+
+```mermaid
+flowchart LR
+    subgraph Training
+        A[Clean image x0] --> B[Pick random t and noise]
+        B --> C[Make xt in one shot]
+        C --> D[Network predicts noise]
+        D --> E[Squared error to true noise]
+    end
+    subgraph Sampling
+        F[Pure noise xT] --> G[Predict noise at step t]
+        G --> H[Step to x t-1]
+        H -->|repeat until t is 0| G
+        H --> I[Generated image]
+    end
+```
+
+### 15. Diffusion models: scores, guidance and latent diffusion
+
+**The idea in one sentence.** Predicting the noise is the same as estimating which direction makes an image more probable (the score), and that view explains fast samplers, classifier-free guidance, and why production systems diffuse in a compressed latent space.
+
+**Why it is denoising score matching.** The **score** of a distribution is the gradient of its log-density, $\nabla_x \log p(x)$: an arrow pointing toward more likely images. The score of the noising kernel is
 
 $$
 \nabla_{x_t} \log q(x_t \mid x_0) = -\frac{x_t - \sqrt{\bar\alpha_t} x_0}{1 - \bar\alpha_t} = -\frac{\epsilon}{\sqrt{1 - \bar\alpha_t}}.
 $$
 
-Vincent (2011) showed that regressing a network onto $\nabla \log q(x_t \mid x_0)$ has the same minimiser as regressing onto the marginal score $\nabla \log q(x_t)$. So the noise predictor is a scaled score estimator, $s_\theta(x_t, t) = -\epsilon_\theta(x_t, t) / \sqrt{1 - \bar\alpha_t}$, and sampling is annealed Langevin-like dynamics along the learned score. Song et al. (2021) unify this as a reverse-time SDE and an equivalent probability-flow ODE, which is what fast deterministic samplers (DDIM, DPM-Solver) integrate in 20 to 50 steps instead of 1,000.
+The second equality uses $x_t - \sqrt{\bar\alpha_t} x_0 = \sqrt{1 - \bar\alpha_t} \, \epsilon$ from Section 14. In the one-pixel example ($\epsilon = 0.5$, $\sqrt{1 - \bar\alpha_t} = 0.6$) the score is $-0.5 / 0.6 \approx -0.83$: it points back toward the clean value, against the noise.
 
-**Classifier-free guidance.** Bayes gives $\nabla \log p(x \mid c) = \nabla \log p(x) + \nabla \log p(c \mid x)$. To sharpen conditioning, upweight the implicit classifier term: $\nabla \log p(x) + w' \nabla \log p(c \mid x)$, and substitute $\nabla \log p(c \mid x) = \nabla \log p(x \mid c) - \nabla \log p(x)$. In noise space, with one network trained on both conditional and unconditional inputs (drop the condition 10 to 20% of the time):
+Vincent (2011) showed that regressing a network onto $\nabla \log q(x_t \mid x_0)$ has the same minimiser as regressing onto the marginal score $\nabla \log q(x_t)$. So the noise predictor is a scaled score estimator, $s_\theta(x_t, t) = -\epsilon_\theta(x_t, t) / \sqrt{1 - \bar\alpha_t}$, and sampling is annealed Langevin-like dynamics along the learned score (repeatedly stepping uphill on log-density plus a little noise, at decreasing noise levels). Song et al. (2021) unify this as a reverse-time SDE (stochastic differential equation) and an equivalent probability-flow ODE (ordinary differential equation), which is what fast deterministic samplers (DDIM, DPM-Solver) integrate in 20 to 50 steps instead of 1,000.
+
+**Classifier-free guidance (CFG).** The goal is to make images follow the prompt more strongly. Step by step:
+
+1. Bayes gives $\nabla \log p(x \mid c) = \nabla \log p(x) + \nabla \log p(c \mid x)$, where $c$ is the condition (for example the text prompt).
+2. To sharpen conditioning, upweight the implicit classifier term: $\nabla \log p(x) + w' \nabla \log p(c \mid x)$, with $w'$ a guidance weight.
+3. Substitute $\nabla \log p(c \mid x) = \nabla \log p(x \mid c) - \nabla \log p(x)$, so no separate classifier is needed.
+4. In noise space, with one network trained on both conditional and unconditional inputs (drop the condition 10 to 20% of the time):
 
 $$
 \tilde\epsilon_\theta(x_t, c) = \epsilon_\theta(x_t, \varnothing) + w \big( \epsilon_\theta(x_t, c) - \epsilon_\theta(x_t, \varnothing) \big).
 $$
 
-$w = 1$ is plain conditional sampling; $w$ of 5 to 10 trades diversity for prompt adherence and saturation. It doubles inference cost (two forward passes per step) unless distilled.
+Here $\varnothing$ means "no condition" (empty prompt) and $w$ is the guidance scale. $w = 1$ is plain conditional sampling; $w$ of 5 to 10 trades diversity for prompt adherence and saturation. It doubles inference cost (two forward passes per step) unless distilled.
 
-**Latent diffusion** (Rombach et al., 2022). Run diffusion in the latent space of a pretrained autoencoder. With downsampling factor 8, a $512 \times 512 \times 3$ image becomes a $64 \times 64 \times 4$ latent, 48 times fewer elements, and the denoiser (a U-Net or, increasingly, a diffusion transformer) spends capacity on semantics instead of imperceptible high-frequency detail. Text conditioning enters via cross-attention from latent tokens to text-encoder outputs (CLIP or T5). This is the architecture behind Stable Diffusion and most production image generators.
+**Worked example.** For one pixel, the unconditional prediction is 0.2 and the conditional one is 0.5. With $w = 7.5$: $0.2 + 7.5 \times (0.5 - 0.2) = 2.45$. Guidance extrapolates far past the conditional prediction in the direction the prompt pushes, which is why high $w$ gives vivid, prompt-faithful but less varied and sometimes over-saturated images.
 
-#### Autoregressive image tokens
+**Latent diffusion** (Rombach et al., 2022). Run diffusion in the latent space of a pretrained autoencoder. With downsampling factor 8, a $512 \times 512 \times 3$ image (786,432 numbers) becomes a $64 \times 64 \times 4$ latent (16,384 numbers), 48 times fewer elements. The denoiser (a U-Net or, increasingly, a diffusion transformer) then spends capacity on semantics instead of imperceptible high-frequency detail. Text conditioning enters via cross-attention from latent tokens to text-encoder outputs (CLIP or T5). This is the architecture behind Stable Diffusion and most production image generators.
 
-Tokenise images with a VQ-VAE or VQGAN: an encoder maps a $256 \times 256$ image to a $16 \times 16$ grid, each cell snapped to the nearest of 8,192 to 16,384 codebook vectors. A transformer then models the 256-token sequence like text (DALL-E used a $32 \times 32$ grid; Parti scaled this to 20B parameters). Advantages: one architecture and one loss for text and images, natural fit for mixed-modal LLMs (Chameleon-style early fusion), and LLM serving infrastructure applies. Disadvantages: sequential decoding of hundreds to thousands of tokens is slow (masked parallel decoding as in MaskGIT helps), and the tokeniser's reconstruction quality bounds the output quality. Whether autoregressive or diffusion wins long term is genuinely debated; hybrids (autoregressive over coarse tokens, diffusion for detail; or continuous-token autoregression) are an active area.
+The diagram below shows the latent diffusion architecture.
 
-### Evaluating generative models
+```mermaid
+flowchart LR
+    P[Text prompt] --> T[Text encoder: CLIP or T5]
+    N[Random latent 64 by 64 by 4] --> U[Denoiser: U-Net or diffusion transformer]
+    T -->|cross-attention| U
+    U -->|20 to 50 sampler steps| L[Clean latent]
+    L --> D[Autoencoder decoder]
+    D --> I[Image 512 by 512]
+```
 
-- **FID** (Heusel et al., 2017): fit Gaussians to Inception-v3 pool features (2048-d) of real and generated sets and compute the Fréchet distance:
+### 16. Autoregressive image tokens
+
+**The idea in one sentence.** Turn an image into a short sequence of discrete codes, then generate those codes one at a time with the same kind of transformer that writes text.
+
+**Building intuition.** Picture a mosaic built from a box of 8,192 tile designs. An encoder looks at each region of the image and picks the closest tile; the image becomes a grid of tile numbers. A language model then "writes" a new mosaic tile by tile, and a decoder turns the tile numbers back into pixels.
+
+**How it works.** Tokenise images with a VQ-VAE or VQGAN (vector-quantised autoencoders): an encoder maps a $256 \times 256$ image to a $16 \times 16$ grid, each cell snapped to the nearest of 8,192 to 16,384 codebook vectors. A transformer then models the 256-token sequence like text. DALL-E used a $32 \times 32$ grid; Parti scaled this to 20B parameters.
+
+**Worked example.** With 8,192 codes each token carries $\log_2 8192 = 13$ bits, so a $16 \times 16$ grid holds $256 \times 13 = 3{,}328$ bits, about 416 bytes. The raw $256 \times 256 \times 3$ image is 196,608 bytes. The tokeniser compresses by roughly 470 times, which is why its reconstruction quality caps what the generator can produce. Decoding is also sequential: 256 tokens means 256 forward passes, and DALL-E's $32 \times 32$ grid means 1,024.
+
+| | Autoregressive tokens | Diffusion |
+|---|---|---|
+| Architecture | Same as text LLMs; one loss for text and images | Separate denoiser |
+| Fit with mixed-modal LLMs | Natural (Chameleon-style early fusion) | Needs a bridge |
+| Serving | LLM serving infrastructure applies | Its own sampler stack |
+| Speed | Sequential decoding of hundreds to thousands of tokens is slow; masked parallel decoding as in MaskGIT helps | 20 to 50 steps with fast samplers |
+| Quality ceiling | Bounded by the tokeniser's reconstruction quality | Bounded by the autoencoder in latent diffusion |
+
+**The open debate.** Whether autoregressive or diffusion wins long term is genuinely debated. Hybrids (autoregressive over coarse tokens, diffusion for detail; or continuous-token autoregression) are an active area.
+
+### 17. Evaluating generative models
+
+**The idea in one sentence.** No single number captures "good images", so you combine a distribution-level score (FID), a prompt-alignment score (CLIPScore), fidelity-versus-coverage diagnostics, and humans, and for ads, the final judge is an online experiment.
+
+**FID** (Heusel et al., 2017). Fit Gaussians to Inception-v3 pool features (2048-d) of real and generated sets and compute the Fréchet distance:
 
 $$
 \mathrm{FID} = \|\mu_r - \mu_g\|^2 + \mathrm{Tr}\big(\Sigma_r + \Sigma_g - 2 (\Sigma_r \Sigma_g)^{1/2}\big).
 $$
 
-Lower is better. Measures both fidelity and diversity, but is biased by sample size (always report with 50k samples, and compare only at equal $N$), depends on the Inception network's ImageNet-centric features, is sensitive to resizing and JPEG details, and says nothing about prompt adherence.
+Here $\mu_r, \Sigma_r$ are the mean and covariance of features of real images, $\mu_g, \Sigma_g$ the same for generated images, and $\mathrm{Tr}$ is the trace (sum of diagonal entries). The first term penalises a shifted average; the second penalises a wrong spread.
 
-- **CLIPScore** (Hessel et al., 2021): $2.5 \cdot \max(\cos(E_I, E_T), 0)$; reference-free image-text alignment. Inherits CLIP's blind spots (counting, spatial relations, negation, text rendering) and can be gamed by models trained with CLIP guidance.
-- **Precision and recall for generative models** separate fidelity from coverage, which FID conflates.
-- **Human evaluation**: side-by-side preference with fixed prompt sets covering hard cases, rated for alignment, quality and safety; the only thing that ultimately counts for creatives. For ads, the business evaluation is an online experiment on CTR, CVR and advertiser outcomes.
+**Worked example (one feature).** Real features have mean 0 and variance 1; generated have mean 1 and variance 4. Then FID $= (0 - 1)^2 + (1 + 4 - 2\sqrt{1 \times 4}) = 1 + 1 = 2$. A generator with the right mean but variance 1 would score 0.
 
-### Generative ads creatives
+Lower is better. FID measures both fidelity and diversity, but:
 
-Generation in ads ranges from low risk to high risk: background replacement and resizing of advertiser product photos; text variants of headlines; fully generated lifestyle scenes; and per-user personalised creatives. Governance requirements grow along that list:
+- it is biased by sample size (always report with 50k samples, and compare only at equal $N$);
+- it depends on the Inception network's ImageNet-centric features;
+- it is sensitive to resizing and JPEG details;
+- it says nothing about prompt adherence.
+
+**CLIPScore** (Hessel et al., 2021): $2.5 \cdot \max(\cos(E_I, E_T), 0)$, where $E_I$ and $E_T$ are the CLIP image and text embeddings. A cosine of 0.32 gives a CLIPScore of 0.8. It is reference-free image-text alignment. It inherits CLIP's blind spots (counting, spatial relations, negation, text rendering) and can be gamed by models trained with CLIP guidance.
+
+**Precision and recall for generative models** separate fidelity (are generated images realistic?) from coverage (does the generator cover the variety of real images?), which FID conflates.
+
+**Human evaluation**: side-by-side preference with fixed prompt sets covering hard cases, rated for alignment, quality and safety; the only thing that ultimately counts for creatives. For ads, the business evaluation is an online experiment on CTR, CVR and advertiser outcomes.
+
+### 18. Generative ads creatives
+
+**The idea in one sentence.** Generation in ads ranges from low risk to high risk, and the governance you need grows with how much of the creative the model invents.
+
+**Building intuition.** Swapping the plain white background behind a real photo of a sneaker for a city street is low risk: the product pixels are untouched. Generating a whole lifestyle scene with a model wearing the sneaker is high risk: the model can draw the wrong logo, the wrong colour, or a hand with six fingers, and the advertiser never approved any of it.
+
+The spectrum, from low to high risk: background replacement and resizing of advertiser product photos; text variants of headlines; fully generated lifestyle scenes; and per-user personalised creatives. Governance requirements grow along that list.
+
+**Governance requirements.**
 
 - **Brand safety**: the generated output must not put a brand next to unsafe content, distort the product (wrong logo, wrong colour, extra fingers on a model holding it), or make claims the advertiser did not approve. Product-preserving pipelines (segment the real product, generate only the background, composite) avoid most product distortion.
 - **IP and copyright**: training data provenance, avoiding output that reproduces trademarks, characters or a living artist's distinctive style; indemnity terms if using a vendor model; provenance metadata (content credentials) and disclosure labels where regulation requires them. Policy here is set with legal counsel and varies by jurisdiction; the engineer's job is to make enforcement possible: filters, logs, provenance and advertiser approval.
 - **Advertiser control**: approval workflows, opt-out, and attribution of performance to generated versus original creatives.
-- **Testing creatives**: creative-level A/B tests are confounded by auction dynamics and by the ranker learning creative-specific CTR. Run them as advertiser-level or campaign-level randomised splits, or with bandits over creative variants with a held-out uniform arm for unbiased measurement; see [Computational advertising](./15_computational_advertising.md) and [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md).
+
+The diagram below shows a product-preserving pipeline with the controls attached.
+
+```mermaid
+flowchart LR
+    A[Advertiser product photo] --> B[Segment the real product]
+    B --> C[Generate background only]
+    C --> D[Composite product onto background]
+    D --> E[Safety, trademark and claim filters]
+    E --> F[Advertiser approval]
+    F --> G[Serve with provenance metadata and logs]
+```
+
+**Testing creatives.** Creative-level A/B tests are confounded by auction dynamics and by the ranker learning creative-specific CTR: a generated creative that wins early gets more impressions, which changes its estimated CTR, which changes how often it wins. Run them as advertiser-level or campaign-level randomised splits, or with bandits over creative variants with a held-out uniform arm for unbiased measurement; see [Computational advertising](./15_computational_advertising.md) and [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md).
+
+### Key takeaways
+
+- ViTs turn an image into $N = HW/P^2$ tokens; doubling resolution quadruples tokens and more than quadruples cost, so detail-hungry VLMs tile instead. Preprocessing and decode are part of the model and often the bottleneck.
+- CLIP is a bi-encoder trained with symmetric InfoNCE over a $B \times B$ matrix; SigLIP's per-pair sigmoid loss (with bias initialised at $-10$) removes the global softmax, scales cheaply across devices and wins at small batches, but performs similarly at large clean batches.
+- Fusion is a cost-versus-expressiveness ladder: late fusion retrieves, cross-attention reranks or generates, early fusion unifies. Q-Former compresses each image to 32 tokens; LLaVA-style projection keeps 576 for fidelity.
+- The best commerce use of VLMs is structured attribute extraction inside a cascade with human review, per-attribute precision targets and an explicit "not determinable" value to contain hallucination.
+- Multimodal features pay off for cold-start, tail and visually driven items; treat embeddings as versioned features and measure lift on cold and tail slices, not global AUC.
+- The modality gap makes cross-modal raw cosines incomparable with within-modality ones; centre per modality or keep separate indexes, and never trust absolute thresholds across versions.
+- At catalogue scale encoder compute is cheap (about 360 GPU-hours for 1B images); I/O, decode, storage, versioning and VLM generation (about 70 times encoder FLOPs) dominate.
+- Diffusion trains a noise predictor that is a scaled score estimator; classifier-free guidance trades diversity for adherence at double cost, latent diffusion cuts elements 48 times, and evaluation needs FID, CLIPScore, humans and, for ads, governed online experiments.
 
 ## Question bank
 

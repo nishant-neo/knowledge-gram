@@ -29,88 +29,393 @@ Principal-level questions are about platforms and bets: should the company build
 
 ## Primer: what you must own
 
-### What a user representation is for
+This primer covers how recommendation and ads systems represent a user as numbers: what the representation is for, the main families of models that build it, how they are trained, served, kept fresh, kept private and evaluated. It starts with the purpose of a user representation and the menu of options, then walks through sequence models, multi-interest and lifelong models, pretrained embeddings, graphs, cold start, freshness and serving, and ends with generative recommenders, privacy and evaluation. Each section opens with the idea in one sentence, builds intuition with a small worked example, and only then introduces formulas, with every symbol defined. If a passage feels dense, read the plain-language explanation around it first.
 
-A user representation $u$ is a compressed sufficient statistic of the user's past for predicting their future behaviour. Three consumers with different needs:
+### 1. What a user representation is for
 
-1. **Retrieval** (two-tower): $u$ must live in the same space as item vectors so that $\langle u, v_i\rangle$ is computable by ANN over millions of items. One vector (or a few) per request.
-2. **Ranking**: $u$ can be candidate-dependent (target attention) and use rich cross features; latency budget is per candidate.
-3. **Downstream reuse**: a general-purpose embedding fed as a feature to many models (ads, notifications, safety). Must be stable, versioned and broadly informative.
+**The idea in one sentence.** A user representation is a compact summary of a user's past behaviour, built so that it predicts what they will do next, and its design depends on which model is going to consume it.
 
-Most confusion in interviews comes from not saying which consumer you are designing for.
+**Building intuition.** Imagine a video app with a billion users. Each user has watched, searched, liked and skipped thousands of things. No model can read all of that raw history for every request, so we compress it into a vector, written $u$. Formally, $u$ is a compressed *sufficient statistic* of the user's past for predicting their future behaviour: "sufficient" means that, ideally, once you know $u$ you do not need the raw history to make good predictions.
 
-### The menu of representations
+The same user might be represented three different ways, because three different consumers need different things:
 
-- **User ID embedding**: a learned row per user. Captures idiosyncrasy for heavy users; useless for new users; requires a huge table ($10^9$ users); goes stale between retrains; memorises rather than generalises. In two-tower retrieval it is often dropped or heavily regularised in favour of history-based features.
-- **Aggregated history**: pool embeddings of recently engaged items, e.g. mean of the last $L$ watched videos, plus counts and categorical histograms. YouTube's candidate generation DNN (Covington et al., 2016) is the canonical example: averaged watch and search embeddings, demographics, and an "example age" feature, trained with sampled softmax as extreme classification over videos. Cheap, robust, generalises to new users after a few actions. Loses order and relevance.
-- **Sequence models**: encode the ordered sequence of actions.
-- **Multi-interest**: several vectors per user.
-- **Graph-based**: propagate over the user-item bipartite graph.
-- **Pretrained general-purpose**: one embedding trained for broad future-action prediction, consumed by many models.
+1. **Retrieval** (two-tower models). The retrieval stage must find a few hundred good items out of millions in a few milliseconds. To do that, $u$ must live in the same vector space as the item vectors $v_i$, so that the score $\langle u, v_i\rangle$ (the dot product of user and item vectors) can be searched with approximate nearest neighbour (ANN) search over millions of items. You compute one vector, or a few, per request. [Chapter 7](./07_ann_search_and_vector_indexing.md) covers ANN indexes and [Chapter 6](./06_bi_encoders_and_contrastive_learning.md) covers two-tower training.
+2. **Ranking**. The ranker scores only a few hundred candidates, so $u$ can be *candidate-dependent*: the model can look at the user's history differently for each candidate (target attention, as in DIN) and use rich cross features between user and item. The latency budget is spent per candidate.
+3. **Downstream reuse**. A general-purpose embedding is computed once and fed as a feature to many models owned by other teams (ads, notifications, safety). It must be stable, versioned and broadly informative, because many consumers depend on it.
 
-### Sequence models
+A small example makes the difference concrete. Suppose retrieval has a budget of 10 ms for 50 million items. It cannot afford to re-read the user history once per item, so it computes one 128-dimensional $u$ and runs one ANN query. The ranker, scoring 500 candidates in 20 ms, can afford about 40 microseconds per candidate, enough for a small attention over the last 100 actions for each candidate. A notifications model that runs once a day can simply look up yesterday's general-purpose embedding from a key-value store.
 
-**GRU4Rec** (Hidasi et al., 2016) applied GRUs to session-based recommendation with session-parallel mini-batches and ranking losses (BPR, TOP1). A follow-up (Hidasi and Karatzoglou, 2018) introduced more negatives and BPR-max, which substantially improved it; many later papers compared against the weak original configuration.
+The diagram below shows the three consumers drawing on the same user history.
 
-**SASRec** (Kang and McAuley, 2018): a causal (left-to-right) Transformer over item embeddings plus learned positional embeddings. At position $t$, the output $h_t$ predicts item $s_{t+1}$ by scoring $\langle h_t, e_i\rangle$. Every position is a training example, so a sequence of length $L$ gives $L$ supervised predictions per forward pass. The original used binary cross-entropy with one sampled negative per position.
+```mermaid
+flowchart LR
+    H[User action history] --> R[Retrieval user vector: one per request]
+    H --> K[Ranking user features: per candidate]
+    H --> G[General-purpose embedding: daily batch]
+    R --> A1[ANN search over millions of items]
+    K --> A2[Ranker with target attention and cross features]
+    G --> A3[Ads, notifications, safety models]
+```
 
-**BERT4Rec** (Sun et al., 2019): a bidirectional Transformer trained with a Cloze objective (mask random items, predict them from both sides); at inference, append a mask token at the end. Reported large gains over SASRec. A systematic replicability study (Petrov and Macdonald, 2022) found the results inconsistent across implementations and that BERT4Rec needs much longer training to match its reported numbers, and later work (e.g. Klenitskiy and Vasilev, 2023) showed that SASRec trained with full softmax cross-entropy instead of one-negative BCE matches or beats BERT4Rec. The lesson, which I expect Staff candidates to know: the loss and negatives matter more than the attention direction.
+**A common confusion.** Most confusion in interviews comes from not saying which consumer you are designing for. "Should the user embedding use target attention?" has no answer until you say whether it feeds retrieval (no: one vector must serve all items), ranking (often yes), or a shared feature store (no: it must be candidate-independent and stable). State the consumer first, then design.
 
-**Transformers4Rec** (de Souza Pereira Moreira et al., 2021): a library and study bridging NLP Transformer architectures (XLNet, GPT-2, BERT-style) to session-based recommendation, with side-information fusion. Useful as an engineering reference.
+### 2. The menu of representations
 
-**Objective details that matter.** For catalogue size $N$ in the millions, full softmax is expensive. Options: sampled softmax with logQ correction (subtract $\log Q(i)$, the log sampling probability, from each logit, so the sampled loss is consistent with the full softmax), in-batch negatives (which are popularity-sampled, so the logQ correction is essential: Yi et al., 2019), mixed in-batch plus uniform negatives, and gSASRec-style calibrated BCE with many negatives. Removing popularity bias via logQ is not optional: without it, the model under-recommends popular items in retrieval relative to their true conditional probability, or over-recommends them depending on the setup.
+**The idea in one sentence.** There are six main ways to build a user representation, ranging from a learned row per user to a large pretrained model, and each trades memorisation, generalisation, freshness and cost differently.
 
-### Long-term versus short-term interests
+**Building intuition.** Think of describing a friend's taste in films. You could remember a private nickname that only means something to you (an ID embedding), list the last ten films they liked (aggregated history), retell the order in which they watched them (a sequence), say "they like two quite different things" (multi-interest), describe them by the friends they share taste with (graph), or hand over a polished profile that anyone can use (a pretrained general-purpose embedding).
 
-Short-term: the current session or last hour; dominant for "next item" in feeds and e-commerce browsing. Long-term: stable tastes over months; dominant for cold sessions, returning users, and for retrieval diversity. Standard architecture: a short-term encoder over the last 50 to 500 events (Transformer or target attention), a long-term component that is either a pooled summary, a periodically recomputed embedding, or a retrieval-based lifelong module, fused by gating or concatenation. Time matters explicitly: encode time gaps (bucketed log time deltas), time of day, and session boundaries; a Transformer with only positional indices cannot tell "two items one minute apart" from "two items a month apart".
+**The six options.**
 
-### Multi-interest representations
+- **User ID embedding**: a learned row per user in a big embedding table. It captures idiosyncrasy for heavy users, but it is useless for new users (their row is untrained), requires a huge table (about $10^9$ users), goes stale between retrains, and memorises rather than generalises. In two-tower retrieval it is often dropped or heavily regularised in favour of history-based features.
+- **Aggregated history**: pool the embeddings of recently engaged items, for example the mean of the last $L$ watched videos, plus counts and categorical histograms (such as "fraction of watches per category"). YouTube's candidate generation DNN (Covington et al., 2016) is the canonical example: averaged watch and search embeddings, demographics, and an "example age" feature (how old the training example is, so the model can learn freshness effects), trained with sampled softmax as extreme classification over videos (predict which video, out of millions, is watched next). It is cheap, robust, and generalises to new users after a few actions. It loses order and relevance: every past item counts equally, whether it was yesterday's binge or an accidental click last month.
+- **Sequence models**: encode the ordered sequence of actions (Sections 3 and 4).
+- **Multi-interest**: several vectors per user (Section 6).
+- **Graph-based**: propagate information over the user-item bipartite graph (Section 9).
+- **Pretrained general-purpose**: one embedding trained for broad future-action prediction, consumed by many models (Section 8).
 
-A single vector forces a user who likes cooking and football into the midpoint, retrieving neither well. Multi-interest models output $K$ vectors.
+**A worked example: ID table size versus pooling.** A table of $10^9$ users with 64-dimensional float32 rows takes $10^9 \times 64 \times 4$ bytes, which is 256 GB, before optimiser state. Each row is only updated when that user appears in training data, so a user who was active last week but not in today's training window keeps a stale row.
 
-- **MIND** (Li et al., 2019, Tmall): a behaviour-to-interest dynamic routing layer (capsule-style) clusters history items into $K'$ interest capsules, with $K'$ adapted to history length (roughly $\max(1,\min(K,\log_2|\text{history}|))$). Training uses label-aware attention: the target item attends over interest capsules with a sharpened softmax ($\text{softmax}(\text{pow}(V_u^\top e_i, p))$), so each training example updates mainly the relevant interest. At serving, each interest vector issues its own ANN query and results are merged.
-- **ComiRec** (Cen et al., 2020): dynamic routing (ComiRec-DR) or self-attentive multi-head extraction (ComiRec-SA), plus a controllable aggregation stage that trades off accuracy and diversity when merging results.
-- **PinnerSage** (Pal et al., 2020): clusters a user's engaged pins with Ward clustering, represents each cluster by a medoid, and samples clusters by importance for retrieval: a non-parametric multi-interest method that scales well.
+Compare mean pooling. Suppose item embeddings are 2-dimensional for illustration, and the user watched three videos with embeddings $(1, 0)$, $(1, 0)$ and $(0, 1)$. The pooled vector is the average:
 
-Serving cost scales with $K$ ANN queries; merge needs score normalisation across interests, and a dominance problem appears where one interest floods results unless quotas or the controllable aggregator are used.
+$$
+u = \frac{1}{L}\sum_{j=1}^{L} e_{s_j} = \frac{(1,0)+(1,0)+(0,1)}{3} = (0.67,\ 0.33)
+$$
 
-### Lifelong sequences
+Here $L$ is the number of recent items pooled, $s_j$ is the $j$-th item in the history, and $e_{s_j}$ is that item's embedding. A brand-new user with a single watch immediately gets a meaningful vector, which is why pooling generalises. But swap the order of the three watches and $u$ does not change: pooling cannot tell that the user's latest interest is the second dimension.
 
-Users accumulate tens of thousands of actions. As in the CTR chapter, two-stage retrieval over history (SIM, ETA, TWIN) is the ranking-side answer. For user embeddings, options are: (a) periodic offline encoding of very long histories (affordable once per day per user), (b) hierarchical summarisation (session-level embeddings, then a sequence over sessions), (c) clustering histories into interests (PinnerSage), (d) retrieval of relevant history per request. TWIN-style designs (Chang et al., 2023; TWIN-V2 by Si et al., 2024) show production lifelong modelling at sequence lengths in the $10^4$ to $10^5$ range by caching item-side projections and compressing long histories.
+| Representation | Strength | Weakness |
+| --- | --- | --- |
+| User ID embedding | Captures idiosyncrasy of heavy users | No cold start, huge table, stale, memorises |
+| Aggregated history | Cheap, robust, works after a few actions | Loses order and relevance |
+| Sequence model | Uses order and recency | More compute, longer sequences cost more |
+| Multi-interest | Covers several distinct tastes | K times serving cost, merging is tricky |
+| Graph-based | Borrows signal from neighbours for sparse users | Freshness and scale, batch propagation |
+| Pretrained general-purpose | One embedding reused by many teams | Must be stable and versioned, less task-specific |
 
-### Pretrained user embeddings: PinnerFormer
+### 3. Sequence models: GRU4Rec, SASRec, BERT4Rec and Transformers4Rec
+
+**The idea in one sentence.** Sequence models read a user's actions in order and predict the next one, and the history of this field shows that the training loss and the choice of negatives matter more than the architecture.
+
+**Building intuition.** Suppose a shopper views, in order: running shoes, running socks, a water bottle. A pooled average treats these as an unordered bag. A sequence model notices the order and the trajectory, and predicts something like a running belt next. Each step of the sequence is a small "given what came before, what comes next?" question, which is the same structure as language modelling with items in place of words.
+
+**GRU4Rec** (Hidasi et al., 2016) applied GRUs (gated recurrent units, a type of recurrent neural network) to session-based recommendation. It used *session-parallel mini-batches* (each batch row follows a different session, and when one session ends the next one takes its slot) and ranking losses: BPR (Bayesian personalised ranking, which pushes the positive's score above a sampled negative's) and TOP1. A follow-up (Hidasi and Karatzoglou, 2018) introduced more negatives and BPR-max, which substantially improved it. Many later papers compared against the weak original configuration, so their reported wins over GRU4Rec are overstated.
+
+**SASRec** (Kang and McAuley, 2018) is a causal (left-to-right) Transformer over item embeddings plus learned positional embeddings. "Causal" means position $t$ can only attend to positions up to $t$, never the future. At position $t$, the output $h_t$ predicts the next item $s_{t+1}$ by scoring every candidate item $i$ with $\langle h_t, e_i\rangle$, where $e_i$ is item $i$'s embedding. Every position is a training example, so a sequence of length $L$ gives $L$ supervised predictions per forward pass. The original used binary cross-entropy with one sampled negative per position.
+
+A worked example: the logged sequence is (shoes, socks, bottle, belt, cap). Feed the first $L = 4$ items as input and use the sequence shifted by one as targets. One forward pass gives four predictions: shoes predicts socks, (shoes, socks) predicts bottle, (shoes, socks, bottle) predicts belt, and (shoes, socks, bottle, belt) predicts cap. A model trained only on "predict the last item" would get one example from the same data; SASRec gets four.
+
+The diagram below shows how a causal sequence model turns one sequence into many training examples.
+
+```mermaid
+flowchart LR
+    S1[Item 1] --> T[Causal Transformer]
+    S2[Item 2] --> T
+    S3[Item 3] --> T
+    T --> H1[Output at 1 predicts item 2]
+    T --> H2[Output at 2 predicts item 3]
+    T --> H3[Output at 3 predicts item 4]
+    H1 --> L[Loss summed over all positions]
+    H2 --> L
+    H3 --> L
+```
+
+**BERT4Rec** (Sun et al., 2019) is a bidirectional Transformer trained with a Cloze objective: mask random items in the sequence and predict them from both sides, as BERT does with words. At inference, it appends a mask token at the end and predicts what fills it. It reported large gains over SASRec.
+
+**The replication story.** A systematic replicability study (Petrov and Macdonald, 2022) found BERT4Rec's results inconsistent across implementations, and found that BERT4Rec needs much longer training to match its reported numbers. Later work (for example Klenitskiy and Vasilev, 2023) showed that SASRec trained with full softmax cross-entropy, instead of one-negative BCE, matches or beats BERT4Rec. The lesson, which Staff candidates are expected to know: **the loss and negatives matter more than the attention direction.** BERT4Rec's Cloze objective effectively computed a softmax over the whole catalogue, while original SASRec saw one negative per position; the comparison was mostly a comparison of losses.
+
+**Transformers4Rec** (de Souza Pereira Moreira et al., 2021) is a library and study bridging NLP Transformer architectures (XLNet, GPT-2, BERT-style) to session-based recommendation, with side-information fusion (combining item IDs with features such as category and price). It is useful as an engineering reference.
+
+| Model | Architecture | Training signal | Key caveat |
+| --- | --- | --- | --- |
+| GRU4Rec | Recurrent GRU | BPR, TOP1; later BPR-max with more negatives | Original configuration is a weak baseline |
+| SASRec | Causal Transformer | Next item at every position, BCE with one negative | Much stronger with full softmax cross-entropy |
+| BERT4Rec | Bidirectional Transformer | Cloze: predict masked items | Gains inconsistent, needs long training |
+| Transformers4Rec | Library of NLP architectures | Several | Engineering reference, side-information fusion |
+
+### 4. Objective details that matter: sampled softmax, in-batch negatives and logQ correction
+
+**The idea in one sentence.** When the catalogue is too large for a full softmax, you train against a sample of negatives, and you must correct each logit by the log of how often that item is sampled, or the model's view of popularity is distorted.
+
+**Building intuition.** The ideal loss for next-item prediction is a full softmax over the whole catalogue of size $N$: raise the score of the true next item and lower the scores of all others. For $N$ in the millions, computing $N$ scores per position per training example is too expensive. So we approximate it by scoring the positive against a small set of sampled negatives.
+
+The catch is *which* negatives get sampled. With **in-batch negatives**, the negatives for one example are the positives of the other examples in the same batch. Positives are engagements, and engagements are dominated by popular items, so in-batch negatives are **popularity-sampled**: a hit song shows up as a negative far more often than a niche track. If nothing corrects for this, the model learns "popular items are usually wrong answers" and pushes them down.
+
+**The options.**
+
+- **Sampled softmax with logQ correction**: subtract $\log Q(i)$, the log sampling probability of item $i$, from each logit, so the sampled loss is consistent with the full softmax.
+- **In-batch negatives**: cheap because the item embeddings are already computed, but popularity-sampled, so the logQ correction is essential (Yi et al., 2019).
+- **Mixed in-batch plus uniform negatives**: uniform negatives add coverage of the long tail that in-batch sampling rarely touches.
+- **gSASRec-style calibrated BCE with many negatives**: keeps a binary cross-entropy loss but uses many negatives and a calibration adjustment so the scores do not become overconfident.
+
+**The formula.** For a positive item $p$ and a sampled set of negatives $S$, the corrected sampled softmax loss is:
+
+$$
+\mathcal{L} = -\log \frac{\exp\big(s(u,p) - \log Q(p)\big)}{\exp\big(s(u,p) - \log Q(p)\big) + \sum_{j \in S} \exp\big(s(u,j) - \log Q(j)\big)}
+$$
+
+Here $s(u, i) = \langle u, e_i\rangle$ is the model's score for user $u$ and item $i$, $Q(i)$ is the probability that item $i$ is drawn as a sample (for in-batch negatives, roughly its share of engagements), and $S$ is the set of sampled negatives. At serving time you use the raw score $s(u,i)$ without the correction.
+
+**A worked example.** Take two items whose true relevance to a user is equal: the ideal logit is 2 for both. Item A is popular with sampling probability $Q = 0.1$, so $\log Q = -2.30$. Item B is niche with $Q = 0.001$, so $\log Q = -6.91$.
+
+Without the correction, the scores the model learns end up absorbing the sampling bias: they behave like the true logit minus $\log Q$. Item A ends up near $2 + 2.30 = 4.30$ and item B near $2 + 6.91 = 8.91$. At serving time, the niche item outscores the equally relevant popular item by 4.6 logits, so the popular item is under-recommended. With the correction applied during training, the subtraction happens inside the loss, and the raw scores the model learns converge to 2 for both items, which is what serving needs.
+
+**Why it matters in practice.** Removing popularity bias via logQ is not optional. Without it, the model under-recommends popular items in retrieval relative to their true conditional probability, or over-recommends them, depending on the setup (for example, uniform negatives with no correction push the other way, because popular items are rarely sampled as negatives). The direction of the error depends on the sampler; the existence of the error does not.
+
+The diagram below shows where the correction sits in training.
+
+```mermaid
+flowchart LR
+    B[Batch of user and positive item pairs] --> S[Score every user against every item in batch]
+    S --> C[Subtract log sampling probability from each logit]
+    C --> L[Softmax cross-entropy over the batch]
+    L --> G[Gradient update]
+    S -->|serving uses raw scores| V[ANN retrieval]
+```
+
+### 5. Long-term versus short-term interests
+
+**The idea in one sentence.** Users have stable tastes that change over months and momentary intents that change within a session, and strong systems encode both separately and then fuse them, with time encoded explicitly.
+
+**Building intuition.** A user has watched jazz videos for two years. Tonight they search for "how to fix a leaking tap" and watch three plumbing videos. For the next item in this session, plumbing is the right answer (short-term intent). Tomorrow morning, when they open the app with no session context, jazz is the right answer (long-term taste). A model that only sees the last hour forgets the jazz; a model that only sees two years of averages drowns out the plumbing.
+
+**The two horizons.**
+
+- **Short-term**: the current session or last hour. It is dominant for "next item" in feeds and e-commerce browsing.
+- **Long-term**: stable tastes over months. It is dominant for cold sessions (the user has just opened the app), returning users, and retrieval diversity.
+
+**The standard architecture.** A short-term encoder runs over the last 50 to 500 events (a Transformer or target attention). A long-term component is one of: a pooled summary, a periodically recomputed embedding, or a retrieval-based lifelong module (Section 7). The two are fused by gating (a learned weight decides how much each contributes, often depending on context such as session length) or by concatenation.
+
+The diagram below shows this two-branch design.
+
+```mermaid
+flowchart LR
+    R[Last 50 to 500 events] --> SE[Short-term encoder: Transformer or target attention]
+    LH[Months of history] --> LE[Long-term component: pooled, daily embedding, or lifelong retrieval]
+    T[Time gaps, time of day, session boundaries] --> SE
+    SE --> F[Fusion by gating or concatenation]
+    LE --> F
+    F --> U[User representation]
+```
+
+**Time matters explicitly.** Encode time gaps (bucketed log time deltas), time of day, and session boundaries. A Transformer with only positional indices cannot tell "two items one minute apart" from "two items a month apart": both are just positions 7 and 8.
+
+**A worked example of log time buckets.** Use bucket $b = \lfloor \log_2 \Delta t \rfloor$, where $\Delta t$ is the gap in seconds between consecutive events and $\lfloor\cdot\rfloor$ rounds down. A gap of 60 seconds gives $\log_2 60 = 5.9$, so bucket 5. A gap of one day (86,400 seconds) gives $\log_2 86400 = 16.4$, so bucket 16. A gap of 30 days (2,592,000 seconds) gives $\log_2 2592000 = 21.3$, so bucket 21. Each bucket gets a learned embedding added to the item embedding. The log scale matters: the difference between 1 minute and 2 minutes is behaviourally large, while the difference between 30 and 31 days is not, and log buckets give fine resolution where it matters and coarse resolution elsewhere.
+
+### 6. Multi-interest representations: MIND, ComiRec and PinnerSage
+
+**The idea in one sentence.** One vector cannot point at two unrelated tastes at once, so multi-interest models give each user several vectors, one per interest, and retrieve for each.
+
+**Building intuition.** A single vector forces a user who likes cooking and football into the midpoint, retrieving neither well. Put cooking items near direction $(1, 0)$ and football items near $(0, 1)$. The average of the two interests is $(0.5, 0.5)$, which after normalising is $(0.707, 0.707)$. Its cosine similarity with a pure cooking item is 0.707, and the nearest items to it in ANN search are things halfway between, such as a "cooking for match day" video, which may not interest the user at all. With two vectors, $(1, 0)$ and $(0, 1)$, each interest has cosine 1 with its own items. Multi-interest models therefore output $K$ vectors.
+
+**MIND** (Li et al., 2019, Tmall). A behaviour-to-interest *dynamic routing* layer (capsule-style: an iterative soft clustering in which each history item "votes" for the interest capsules it agrees with) clusters history items into $K'$ interest capsules. The number of interests adapts to history length:
+
+$$
+K' = \max\big(1, \min(K, \log_2 \lvert \text{history} \rvert)\big)
+$$
+
+(roughly; implementations round it to an integer). Here $K$ is the maximum number of interests and $\lvert \text{history} \rvert$ is the number of items in the user's history. With $K = 4$, a user with 3 history items gets $\log_2 3 = 1.6$, so about 1 to 2 interests; a user with 100 items gets $\min(4, 6.6) = 4$ interests. Light users are not artificially split into interests they do not have.
+
+Training uses **label-aware attention**: the target item attends over the interest capsules with a sharpened softmax,
+
+$$
+\text{weights} = \text{softmax}\big(\text{pow}(V_u^\top e_i,\ p)\big)
+$$
+
+Here $V_u$ is the matrix whose columns are the user's interest vectors, $e_i$ is the target item's embedding, $V_u^\top e_i$ is the vector of similarities between the target and each interest, and $\text{pow}(\cdot, p)$ raises each similarity to the power $p$. Larger $p$ makes the attention harder, so each training example updates mainly the relevant interest. For example, with similarities 3 and 1: with $p = 1$ the softmax weights are $e^3/(e^3+e^1) = 20.1/22.8 = 0.88$ and 0.12; with $p = 2$ the inputs become 9 and 1, and the weights are 0.9997 and 0.0003. The football interest is now almost untouched by a cooking example.
+
+At serving, each interest vector issues its own ANN query and the results are merged.
+
+**ComiRec** (Cen et al., 2020) extracts interests either with dynamic routing (ComiRec-DR) or with self-attentive multi-head extraction (ComiRec-SA, where each attention head pools the history into one interest). It adds a **controllable aggregation** stage that trades off accuracy and diversity when merging results from the different interests.
+
+**PinnerSage** (Pal et al., 2020) clusters a user's engaged pins with Ward clustering (a hierarchical clustering that merges groups to minimise the growth in within-cluster variance), represents each cluster by a **medoid** (the actual pin closest to the cluster centre, rather than an average), and samples clusters by importance for retrieval. It is a non-parametric multi-interest method that scales well: there is no learned interest extractor, only clustering on top of existing pin embeddings.
+
+The diagram below shows multi-interest serving.
+
+```mermaid
+flowchart LR
+    H[User history] --> X[Interest extractor: routing, multi-head attention or clustering]
+    X --> I1[Interest 1 vector]
+    X --> I2[Interest 2 vector]
+    X --> I3[Interest K vector]
+    I1 --> Q1[ANN query]
+    I2 --> Q2[ANN query]
+    I3 --> Q3[ANN query]
+    Q1 --> M[Merge: score normalisation plus quotas]
+    Q2 --> M
+    Q3 --> M
+    M --> C[Candidates for ranking]
+```
+
+**Trade-offs.** Serving cost scales with $K$, because each interest issues its own ANN query. The merge needs score normalisation across interests, since raw scores from different interest vectors are not directly comparable. And a **dominance problem** appears: one interest (often the most active or the one with the largest vector norm) floods the results, unless per-interest quotas or the controllable aggregator are used.
+
+| Method | How interests are found | Notable feature |
+| --- | --- | --- |
+| MIND | Dynamic routing into capsules, count adapted to history length | Label-aware attention in training |
+| ComiRec-DR / ComiRec-SA | Dynamic routing or multi-head self-attention | Controllable accuracy-diversity aggregation |
+| PinnerSage | Ward clustering of engaged pins, medoid per cluster | Non-parametric, scales well, importance sampling of clusters |
+
+### 7. Lifelong sequences
+
+**The idea in one sentence.** Heavy users accumulate tens of thousands of actions, far too many to attend over on every request, so lifelong modelling either compresses the history offline or retrieves the relevant slice of it per request.
+
+**Building intuition.** A user who has used an app daily for five years may have 50,000 logged actions. Full self-attention cost grows with the square of sequence length. Going from 500 events to 10,000 events multiplies the number of attention pairs from $500^2 = 250{,}000$ to $10^4 \times 10^4 = 10^8$, a factor of 400. Yet most of those old actions are irrelevant to any given prediction: if the candidate is a hiking boot, the user's hiking purchases from three years ago matter and their thousands of news clicks do not.
+
+**The ranking-side answer.** As in the CTR chapter ([Chapter 11](./11_ctr_prediction.md)), two-stage retrieval over history (SIM, ETA, TWIN) is the ranking-side answer: first a cheap search selects the history items most related to the candidate, then precise target attention runs over only those.
+
+**Options for user embeddings.**
+
+- **(a) Periodic offline encoding** of very long histories. This is affordable once per day per user, because the cost is paid in batch, not on the request path.
+- **(b) Hierarchical summarisation**: compute session-level embeddings, then run a sequence model over sessions. 10,000 events in 400 sessions becomes a 400-step sequence.
+- **(c) Clustering histories into interests**, as PinnerSage does (Section 6).
+- **(d) Retrieval of relevant history per request**: fetch only the past actions similar to the current context or candidate.
+
+**Production evidence.** TWIN-style designs (Chang et al., 2023; TWIN-V2 by Si et al., 2024) show production lifelong modelling at sequence lengths in the $10^4$ to $10^5$ range. They achieve this by caching item-side projections (the per-item parts of the attention computation are precomputed, so the request only has to combine them) and by compressing long histories (TWIN-V2 clusters older behaviours and attends over the cluster representatives).
+
+The diagram below summarises the four strategies for user embeddings.
+
+```mermaid
+flowchart TD
+    H[Lifelong history: ten thousand plus events] --> A[Periodic offline encoding, daily]
+    H --> B[Hierarchical: sessions then sequence over sessions]
+    H --> C[Cluster into interests]
+    H --> D[Retrieve relevant history per request]
+    A --> U[User representation]
+    B --> U
+    C --> U
+    D --> U
+```
+
+### 8. Pretrained user embeddings: PinnerFormer
+
+**The idea in one sentence.** PinnerFormer trains one user embedding, refreshed daily, to predict everything the user will engage with over the next few weeks rather than their very next click, which makes a daily batch embedding nearly as good as a real-time one.
+
+**Building intuition.** Suppose you compute a user's embedding at midnight and use it all day. If it was trained to predict the very next action, it is optimised for the user's state at midnight, and by noon that target is long gone. If instead it was trained to predict the set of things the user will engage with over the next two weeks, then being twelve hours old barely matters: the target it was built for is still mostly in the future.
 
 PinnerFormer (Pancha et al., 2022) is the reference design for a general-purpose user embedding computed in daily batch:
 
-- Input: a long sequence of user actions (pins engaged, action type, surface, timestamp), each action represented with pre-existing item embeddings plus metadata.
-- Encoder: a Transformer over the sequence producing a single user embedding.
-- **Dense all-action loss**: rather than predicting only the next action, sample several positions in the sequence; from the embedding at each, predict a random sample of *all* positive actions the user takes in a future window (e.g. 14 to 28 days). The embedding is explicitly trained to be good for a horizon, not the next minute.
-- Negatives: in-batch plus random, with logQ correction, sampled softmax.
-- Serving: daily batch inference for all users, written to a KV store; consumers fetch. The paper's key observation is that training with a long-horizon objective substantially closes the gap between a daily-batch embedding and a real-time one, because the embedding is no longer trying to predict the next click.
+- **Input**: a long sequence of user actions (pins engaged, action type, surface, timestamp), each action represented with pre-existing item embeddings plus metadata.
+- **Encoder**: a Transformer over the sequence producing a single user embedding.
+- **Dense all-action loss**: rather than predicting only the next action, sample several positions in the sequence; from the embedding at each, predict a random sample of *all* positive actions the user takes in a future window (for example 14 to 28 days). The embedding is explicitly trained to be good for a horizon, not the next minute.
+- **Negatives**: in-batch plus random, with logQ correction, sampled softmax (Section 4).
+- **Serving**: daily batch inference for all users, written to a key-value (KV) store; consumers fetch it. The paper's key observation is that training with a long-horizon objective substantially closes the gap between a daily-batch embedding and a real-time one, because the embedding is no longer trying to predict the next click.
 
-The principle generalises: **match the training horizon to the refresh period**. If you refresh daily, train to predict the next day or week, not the next action.
+**A worked example of the dense all-action loss.** A user's sequence has 200 actions. Training samples, say, 4 positions from it. At position 120, the future window of 14 days contains 30 positive engagements. The loss draws a random sample of those (say 10) and asks the embedding at position 120 to score each of them above the negatives. A next-action model would get one target from position 120; this loss gets 10 targets that together describe the user's next two weeks, and does so at 4 positions, so 40 positive targets per sequence.
 
-### Graph-based user representations
+The diagram below shows the training and serving loop.
 
-**PinSage** (Ying et al., 2018): GraphSAGE-style convolution on a billions-of-nodes pin-board graph, with neighbourhoods defined by random-walk visit counts (importance pooling), producer-consumer minibatch construction on CPU and GPU, and curriculum hard negatives. Produces item embeddings; users are represented by aggregating their items or by running the same machinery on user nodes.
+```mermaid
+flowchart LR
+    A[Action sequence with item embeddings and metadata] --> T[Transformer encoder]
+    T --> E[User embedding at sampled positions]
+    E --> L[Predict sample of all positives in next 14 to 28 days]
+    L --> T
+    T --> B[Daily batch inference for all users]
+    B --> K[KV store]
+    K --> C[Consumer models fetch embedding]
+```
 
-**LightGCN** (He et al., 2020): strips GCNs down to neighbourhood averaging on the user-item bipartite graph, no feature transforms or non-linearities:
+**The general principle.** **Match the training horizon to the refresh period.** If you refresh daily, train to predict the next day or week, not the next action. A short-horizon objective paired with a slow refresh wastes the model's capacity on a target it will never be served for.
+
+### 9. Graph-based user representations: PinSage and LightGCN
+
+**The idea in one sentence.** Graph methods represent users and items by repeatedly averaging the embeddings of their neighbours in the interaction graph, so sparse users and items borrow signal from the people and things they are connected to.
+
+**Building intuition.** Draw a bipartite graph with users on one side and items on the other, and an edge whenever a user engaged with an item. A user who has interacted with only two items has very little signal of their own. But those two items have been engaged by many other users, and those users have engaged with many other items. Averaging over neighbours, then neighbours of neighbours, lets the sparse user inherit a sensible position in embedding space. [Chapter 25](./25_graph_learning_and_knowledge_graphs.md) covers graph learning in more depth.
+
+**PinSage** (Ying et al., 2018) runs GraphSAGE-style convolution (each node's new embedding is computed from an aggregate of a sample of its neighbours) on a billions-of-nodes pin-board graph. Its key engineering choices:
+
+- **Neighbourhoods defined by random-walk visit counts** (importance pooling): instead of all direct neighbours, a node's neighbourhood is the set of nodes most often visited by short random walks from it, and the aggregation weights neighbours by visit count.
+- **Producer-consumer minibatch construction on CPU and GPU**: CPUs sample neighbourhoods and assemble subgraphs while GPUs run the model, so neither waits.
+- **Curriculum hard negatives**: training starts with easy random negatives and adds progressively harder ones.
+
+PinSage produces item embeddings. Users are represented by aggregating their items or by running the same machinery on user nodes.
+
+**LightGCN** (He et al., 2020) strips graph convolutional networks (GCNs) down to neighbourhood averaging on the user-item bipartite graph, with no feature transforms and no non-linearities:
 
 $$
-e_u^{(k+1)}=\sum_{i\in\mathcal{N}_u}\frac{1}{\sqrt{|\mathcal{N}_u|}\sqrt{|\mathcal{N}_i|}}e_i^{(k)},\qquad e_i^{(k+1)}=\sum_{u\in\mathcal{N}_i}\frac{1}{\sqrt{|\mathcal{N}_i|}\sqrt{|\mathcal{N}_u|}}e_u^{(k)},
+e_u^{(k+1)}=\sum_{i\in\mathcal{N}_u}\frac{1}{\sqrt{|\mathcal{N}_u|}\sqrt{|\mathcal{N}_i|}}e_i^{(k)},\qquad e_i^{(k+1)}=\sum_{u\in\mathcal{N}_i}\frac{1}{\sqrt{|\mathcal{N}_i|}\sqrt{|\mathcal{N}_u|}}e_u^{(k)}
 $$
 
-final $e_u=\sum_{k=0}^{K}\alpha_ke_u^{(k)}$ with $\alpha_k=1/(K+1)$; trained with BPR. In matrix form, $E^{(k+1)}=\tilde AE^{(k)}$ with $\tilde A=D^{-1/2}AD^{-1/2}$, so it is a low-pass smoothing of ID embeddings. Strong on academic benchmarks; in production, graph methods earn their keep mainly for items and for sparse users (borrowing from neighbours), and they face freshness and scale challenges (full-graph propagation is batch).
+Here $e_u^{(k)}$ and $e_i^{(k)}$ are the embeddings of user $u$ and item $i$ after $k$ layers of propagation, $e^{(0)}$ are the learned ID embeddings (the only trainable parameters), $\mathcal{N}_u$ is the set of items user $u$ interacted with, $\mathcal{N}_i$ is the set of users who interacted with item $i$, and $|\mathcal{N}|$ is the size of that set (the node's degree). The factor $1/(\sqrt{|\mathcal{N}_u|}\sqrt{|\mathcal{N}_i|})$ is a symmetric normalisation that stops high-degree nodes from dominating.
 
-### Cold-start users
+The final embedding combines all layers:
 
-Zero or few actions. Tools: context features (device, locale, time, acquisition channel, referring content), onboarding signals (selected topics), population priors (popular in region), fast in-session adaptation (session sequence encoder that works from the first action), meta-learning or explicit "few-shot" training (train the model on truncated histories so it learns to use short ones), and exploration. A practical rule: train on examples with history lengths sampled to mimic the serving distribution, including zero, or the model will learn to rely on features new users do not have.
+$$
+e_u=\sum_{k=0}^{K}\alpha_k e_u^{(k)}, \qquad \alpha_k = \frac{1}{K+1}
+$$
 
-### Freshness and real-time features
+Here $K$ is the number of propagation layers and $\alpha_k$ is the weight on layer $k$ (a plain average). The model is trained with BPR.
 
-User interests shift within minutes (a search, a binge). Hierarchy of freshness: (1) request-time features (current query, session events from the client), (2) near-real-time streaming features (last-N events via a stream processor, seconds of lag), (3) daily batch embeddings. Common production design: batch long-term embedding plus a request-time short-term encoder plus streaming counters.
+**A worked example.** User $u$ has interacted with two items, so $|\mathcal{N}_u| = 2$. Item $i_1$ has 2 users and item $i_2$ has 4 users. Their layer-0 embeddings are $e_{i_1}^{(0)} = (1, 0)$ and $e_{i_2}^{(0)} = (0, 1)$. The weights are $1/(\sqrt{2}\sqrt{2}) = 0.5$ for $i_1$ and $1/(\sqrt{2}\sqrt{4}) = 0.354$ for $i_2$. So:
 
-### Serving: precomputed versus online user towers
+$$
+e_u^{(1)} = 0.5\,(1, 0) + 0.354\,(0, 1) = (0.5,\ 0.354)
+$$
+
+The more popular item $i_2$ contributes less, because its signal is shared among more users. If the user's own ID embedding is $e_u^{(0)} = (0.2, 0.2)$ and $K = 1$, the final embedding is $\tfrac{1}{2}\big((0.2, 0.2) + (0.5, 0.354)\big) = (0.35,\ 0.277)$.
+
+**The matrix view.** In matrix form, $E^{(k+1)}=\tilde AE^{(k)}$ with $\tilde A=D^{-1/2}AD^{-1/2}$. Here $E^{(k)}$ stacks all user and item embeddings at layer $k$ as rows, $A$ is the adjacency matrix of the bipartite graph, and $D$ is the diagonal matrix of node degrees. Repeated multiplication by $\tilde A$ is a **low-pass smoothing** of ID embeddings: connected nodes are pulled towards each other, smoothing away node-specific noise.
+
+**Why it matters in practice.** LightGCN is strong on academic benchmarks. In production, graph methods earn their keep mainly for items and for sparse users (borrowing from neighbours). They face freshness and scale challenges, because full-graph propagation is a batch job: a user who interacted five minutes ago is not reflected until the next run.
+
+### 10. Cold-start users
+
+**The idea in one sentence.** New users have zero or few actions, so the model must lean on context, onboarding and population priors, adapt from the very first action, and be trained on data that looks like what new users actually provide.
+
+**Building intuition.** A user installs the app and opens it for the first time on a phone in Brazil at 9 pm, having arrived from an ad for football highlights. There is no history at all, yet there is real signal: locale, device, time, and the content that brought them in. After they tap one video, a session encoder already has one action to work with.
+
+**The toolkit.**
+
+- **Context features**: device, locale, time, acquisition channel, referring content.
+- **Onboarding signals**: topics the user selected during sign-up.
+- **Population priors**: what is popular in the user's region.
+- **Fast in-session adaptation**: a session sequence encoder that works from the first action.
+- **Meta-learning or explicit "few-shot" training**: train the model on truncated histories so it learns to use short ones.
+- **Exploration**: deliberately show some diverse items to learn the user's taste quickly.
+
+**A practical rule.** Train on examples with history lengths sampled to mimic the serving distribution, including zero, or the model will learn to rely on features new users do not have.
+
+**A worked example.** Suppose 15% of serving requests come from users with fewer than 3 actions, but in the training logs (dominated by heavy users, who generate most events) only 2% of examples have fewer than 3 actions. The model sees short histories so rarely that it learns to put most of its weight on history features, and it behaves poorly for exactly the 15% of traffic that is new. The fix: for some training examples, truncate the history to a random shorter length (including zero) so that roughly 15% of training examples have fewer than 3 actions. The model then learns to fall back on context and priors when history is missing.
+
+### 11. Freshness and real-time features
+
+**The idea in one sentence.** User interests shift within minutes, so production systems combine features at three levels of freshness: request-time, near-real-time streaming, and daily batch.
+
+**Building intuition.** A user searches for "tents" and starts browsing camping gear. A daily embedding computed last night knows nothing about this. If the next recommendation ignores the search, it looks oblivious. User interests shift within minutes (a search, a binge), so some signal must reach the model within seconds.
+
+**The hierarchy of freshness.**
+
+1. **Request-time features**: the current query and session events sent from the client with the request. Zero lag.
+2. **Near-real-time streaming features**: the last-N events computed by a stream processor, with seconds of lag.
+3. **Daily batch embeddings**: hours to a day of lag, but rich and cheap per request.
+
+**A common production design.** A batch long-term embedding, plus a request-time short-term encoder, plus streaming counters (for example, "clicks per category in the last hour").
+
+The diagram below shows how the three freshness levels combine at request time.
+
+```mermaid
+flowchart LR
+    C[Client: current query and session events] --> RT[Request-time short-term encoder]
+    E[Event stream] --> SP[Stream processor: last-N events and counters, seconds of lag]
+    D[Daily batch job] --> KV[KV store: long-term embedding]
+    RT --> M[Model at request time]
+    SP --> M
+    KV --> M
+    M --> O[Retrieval or ranking]
+```
+
+| Level | Lag | Example signal |
+| --- | --- | --- |
+| Request-time | None | Current query, events in this session |
+| Near-real-time streaming | Seconds | Last-N events, counters per category |
+| Daily batch | Hours to a day | Long-term embedding such as PinnerFormer |
+
+### 12. Serving: precomputed versus online user towers
+
+**The idea in one sentence.** You can compute the user representation ahead of time and look it up, recompute it when events arrive, or compute it on every request, and the choice is a trade between freshness and cost.
+
+**Building intuition.** Precomputing is like printing tomorrow's newspaper tonight: cheap per reader, but stale by the afternoon. Request-time computation is like a live broadcast: always current, but you pay for it every time someone tunes in.
 
 | Option | Freshness | Cost | Typical use |
 |---|---|---|---|
@@ -119,31 +424,163 @@ User interests shift within minutes (a search, a binge). Hierarchy of freshness:
 | Request-time tower | Real time | Per request, on serving path | Two-tower retrieval user tower |
 | Hybrid | Mixed | Medium | Most large systems |
 
-Request-time user towers are natural for retrieval because the cost is one forward per request, not per candidate. A Transformer over 500 events with $d=256$, 4 layers costs roughly $4\times(12\cdot500\cdot256^2 + 2\cdot500^2\cdot256)\approx 2.1\times10^9$ multiply-adds (about 4 GFLOPs; the $12d^2$ term covers the QKV and output projections plus a 4x feed-forward): a few milliseconds on a GPU, too slow on CPU at high QPS. So: either GPU serving, shorter sequences, or precompute with incremental updates (cache the KV states of the history; append new events). KV-caching is where generative recommender serving is heading.
+**Why request-time towers suit retrieval.** Request-time user towers are natural for retrieval because the cost is one forward pass per request, not one per candidate. The item side is precomputed and indexed, so only the user side runs live.
 
-### Scaling sequence length
+**A worked cost estimate.** Take a Transformer over $L = 500$ events with width $d = 256$ and 4 layers. Per layer, the cost in multiply-adds is about $12 L d^2 + 2 L^2 d$:
 
-Self-attention is $O(L^2d)$ per layer in compute and $O(L^2)$ in attention memory without flash-style kernels. Levers: truncation (most recent $L$), sampling by importance, hierarchical compression (sessions), linear or kernelised attention, retrieval of relevant history per target, and stateful caches. Storage: $10^9$ users $\times\,10^4$ events $\times$ 16 bytes is 160 TB, a real system to own.
+$$
+4 \times \left(12 \cdot 500 \cdot 256^2 + 2 \cdot 500^2 \cdot 256\right) \approx 2.1 \times 10^9 \text{ multiply-adds}
+$$
 
-### Generative recommenders and HSTU
+Here the $12 L d^2$ term covers the QKV and output projections ($4d^2$ per token) plus a 4x feed-forward block ($8d^2$ per token), and the $2L^2 d$ term covers computing the attention scores and the weighted sum of values. Step by step: $12 \cdot 500 \cdot 65{,}536 = 393{,}216{,}000$; $2 \cdot 250{,}000 \cdot 256 = 128{,}000{,}000$; their sum is $521{,}216{,}000$; times 4 layers gives about $2.08 \times 10^9$ multiply-adds, which is about 4 GFLOPs (one multiply-add is two floating-point operations).
 
-HSTU (Zhai et al., 2024) reframes ranking and retrieval as sequential transduction over a unified stream of user actions and item impressions ("generative recommenders"). Architecture changes: pointwise aggregated attention (SiLU-activated, not softmax-normalised, which preserves intensity in the spirit of DIN), relative attention bias with time, fewer separate feed-forward blocks, and training efficiency through stochastic sequence length and sparse kernels. Inference amortises candidate scoring by appending candidates to the user sequence and scoring many at once with cached computation (M-FALCON). The paper reports power-law scaling of quality with training compute over roughly three orders of magnitude, models up to about 1.5 trillion parameters, and online gains in production. In this paradigm the user model and the ranker merge: the "user embedding" is the model's state over the action stream.
+That is a few milliseconds on a GPU, but too slow on CPU at high QPS (queries per second). So the options are: GPU serving, shorter sequences, or precompute with incremental updates (cache the KV states of the history, meaning the attention keys and values already computed for past events, and append new events instead of recomputing everything). KV-caching is where generative recommender serving is heading (Section 14).
 
-The debate: generative recommenders demand GPU serving, a new feature paradigm (many hand-crafted features are dropped in favour of raw sequences), and a large migration. Evidence outside a few companies is still limited. My view: the direction is right for sequence-rich products; the bet must be staged.
+The diagram below is a decision guide for where to compute the user tower.
 
-### Privacy, consent and federated considerations
+```mermaid
+flowchart TD
+    Q[Which consumer and freshness need?] --> A[Needs session-level freshness?]
+    A -->|no| B[Daily batch to KV store]
+    A -->|yes| C[Cheap enough per request on CPU?]
+    C -->|yes| D[Request-time tower on CPU]
+    C -->|no| E[GPU serving, shorter sequences, or KV-cached incremental updates]
+    B --> H[Hybrid: combine batch embedding with live short-term features]
+    D --> H
+    E --> H
+```
 
-User embeddings are personal data: they can leak sensitive attributes (probes recover age, location, sometimes health or political interests), they can be linked across products, and they must respect deletion: if a user deletes history, embeddings derived from it should be recomputed within the retention SLA, and models trained on it may need retraining or unlearning according to policy. Practical toolkit: data minimisation (only what the objective needs), retention windows on training data and stored embeddings, consent-aware feature pipelines (features gated per user's consent state), sensitive-attribute audits by probing, aggregation thresholds, differential privacy for training on sensitive signals (DP-SGD costs accuracy at the tail), and on-device or federated learning (McMahan et al., 2017) where the product allows. Federated recommendation is hard because item embedding tables are huge and per-user updates are sparse; hybrid designs keep item models on the server and personalise a small user component on device.
+### 13. Scaling sequence length
 
-### Evaluating user embeddings
+**The idea in one sentence.** Self-attention cost grows with the square of sequence length, so long user histories need levers that cut compute, memory and storage.
 
-- **Downstream tasks**: plug the embedding into consumer models (retrieval recall, ranking NE) and measure deltas; the only evaluation that ultimately matters.
-- **Intrinsic future-action prediction**: recall@k of future engagements within a horizon, on a strict temporal split (train before $T$, evaluate actions after $T$), with users disjoint or not depending on the claim.
-- **Probes**: linear probes for interpretable attributes (topics, lifecycle stage) to understand content; also privacy audits.
-- **Stability**: day-over-day cosine drift and nearest-neighbour overlap; consumers hate embeddings that rotate every retrain.
-- **Coverage and fairness**: quality by activity level, region, new versus tenured.
+**Building intuition.** Doubling the history from 1,000 to 2,000 events doubles the projection cost but quadruples the attention cost. At some length, attention dominates everything else.
 
-Leakage traps: random splits over interactions (future items predict past), item popularity computed on the full dataset, sampled-metric evaluation (ranking the target among 100 random negatives) which can reorder models relative to full-catalogue ranking (Krichene and Rendle, 2020).
+**The costs.** Self-attention is $O(L^2 d)$ per layer in compute and $O(L^2)$ in attention memory without flash-style kernels (fused kernels that compute attention in tiles without materialising the full $L \times L$ matrix). Here $L$ is the sequence length and $d$ the model width.
+
+**Levers.**
+
+- **Truncation**: keep the most recent $L$ events.
+- **Sampling by importance**: keep events that carry more signal (purchases over impressions, for example).
+- **Hierarchical compression**: summarise sessions, then model the sequence of sessions.
+- **Linear or kernelised attention**: approximations whose cost grows linearly in $L$.
+- **Retrieval of relevant history per target**: as in SIM, ETA and TWIN (Section 7).
+- **Stateful caches**: keep computed states and only process new events.
+
+**Storage is a system too.** $10^9$ users $\times\,10^4$ events $\times$ 16 bytes is $1.6 \times 10^{14}$ bytes, or 160 TB, a real system to own. At 16 bytes per event you can store roughly an item ID, an action type, a surface and a timestamp; adding richer metadata multiplies this.
+
+### 14. Generative recommenders and HSTU
+
+**The idea in one sentence.** HSTU treats recommendation like language modelling over a single stream of user actions and impressions, so the user model and the ranker become one large sequence model that scales with compute.
+
+**Building intuition.** A classic stack has a user embedding model, hundreds of hand-crafted features, and a separate ranker that consumes them. A generative recommender instead feeds the raw stream "saw item A, clicked, saw item B, skipped, saw item C, watched to the end, ..." into one big sequence model, and asks it to predict the next action, just as a language model predicts the next word. There is no separate user embedding: the user is the model's state after reading the stream.
+
+**The design.** HSTU (Zhai et al., 2024) reframes ranking and retrieval as **sequential transduction** (mapping one sequence to another) over a unified stream of user actions and item impressions, an approach called "generative recommenders". Its architecture changes relative to a standard Transformer:
+
+- **Pointwise aggregated attention**: attention weights are SiLU-activated, not softmax-normalised. Softmax forces weights to sum to 1, which hides *how much* relevant history there is; pointwise weights preserve intensity (ten relevant past actions count more than one), in the spirit of DIN.
+- **Relative attention bias with time**: attention depends on how far apart two events are in position and in time.
+- **Fewer separate feed-forward blocks**.
+- **Training efficiency** through stochastic sequence length (randomly shortening long sequences during training) and sparse kernels.
+
+**Amortised inference (M-FALCON).** Inference amortises candidate scoring by appending candidates to the user sequence and scoring many at once with cached computation. For example, to rank 1,000 candidates for a user with a long history, the naive approach runs the model 1,000 times over the history. M-FALCON processes the history once, caches it, and then scores the candidates in a few large batches appended to the cached sequence (with attention masked so candidates do not see each other), so the expensive history part is paid once rather than 1,000 times.
+
+**Reported results.** The paper reports power-law scaling of quality with training compute over roughly three orders of magnitude, models up to about 1.5 trillion parameters, and online gains in production. In this paradigm the user model and the ranker merge: the "user embedding" is the model's state over the action stream.
+
+The diagram below contrasts the classic stack with a generative recommender.
+
+```mermaid
+flowchart LR
+    subgraph Classic
+        H1[History] --> U1[User embedding model]
+        F1[Hand-crafted features] --> R1[Ranker]
+        U1 --> R1
+    end
+    subgraph Generative
+        S2[Unified stream of actions and impressions] --> G2[HSTU sequence model]
+        C2[Candidates appended to the stream] --> G2
+        G2 --> P2[Scores for many candidates at once]
+    end
+```
+
+**The debate.** Generative recommenders demand GPU serving, a new feature paradigm (many hand-crafted features are dropped in favour of raw sequences), and a large migration. Evidence outside a few companies is still limited. The author's view: the direction is right for sequence-rich products; the bet must be staged (for example, first as a feature or retrieval source alongside the existing ranker, then expanded as wins are proven).
+
+### 15. Privacy, consent and federated considerations
+
+**The idea in one sentence.** A user embedding is personal data derived from behaviour, so it can leak sensitive attributes, must respect consent and deletion, and may need privacy-preserving training.
+
+**Building intuition.** An embedding looks like an anonymous list of 128 numbers, but a simple linear classifier (a "probe") trained on it can often recover a user's age bracket or city. If the embedding is shared with ten downstream teams, each of them effectively has access to those inferred attributes.
+
+**The risks.** User embeddings can leak sensitive attributes (probes recover age, location, sometimes health or political interests), they can be linked across products, and they must respect deletion. If a user deletes history, embeddings derived from it should be recomputed within the retention SLA (service-level agreement), and models trained on it may need retraining or unlearning according to policy.
+
+**Practical toolkit.**
+
+- **Data minimisation**: use only what the objective needs.
+- **Retention windows** on training data and on stored embeddings.
+- **Consent-aware feature pipelines**: features gated per user's consent state.
+- **Sensitive-attribute audits by probing**: train probes for sensitive attributes and check how much they recover.
+- **Aggregation thresholds**: only expose statistics computed over enough users.
+- **Differential privacy for training on sensitive signals**: DP-SGD (clipping per-example gradients and adding noise) costs accuracy, especially at the tail, where users and items have few examples.
+- **On-device or federated learning** (McMahan et al., 2017) where the product allows: the model is trained on users' devices and only updates are sent to the server.
+
+**Why federated recommendation is hard.** Item embedding tables are huge and per-user updates are sparse: a phone cannot hold a billion-row table, and each user only touches a handful of rows. Hybrid designs keep item models on the server and personalise a small user component on device.
+
+The diagram below traces a deletion request through the system.
+
+```mermaid
+flowchart LR
+    D[User deletes history] --> P[Remove events from training data and feature store]
+    P --> R[Recompute derived embeddings within retention SLA]
+    R --> K[Overwrite KV store and notify consumers]
+    P --> M[Retrain or unlearn models per policy]
+```
+
+### 16. Evaluating user embeddings
+
+**The idea in one sentence.** The only evaluation that ultimately matters is the improvement an embedding gives to the models that consume it, but intrinsic metrics, probes, stability and coverage checks tell you why, and leakage traps can make all of them lie.
+
+**Building intuition.** A new user embedding version shows 10% better recall on next-week engagements. Is it better? Only if the ads ranker, the retrieval system and the notifications model also improve when they swap it in, if it does not rotate so much that every consumer must retrain, and if the gain is not concentrated in heavy users while new users get worse.
+
+**Five lenses.**
+
+- **Downstream tasks**: plug the embedding into consumer models (retrieval recall, ranking NE, normalised entropy) and measure deltas. This is the only evaluation that ultimately matters.
+- **Intrinsic future-action prediction**: recall@k of future engagements within a horizon, on a strict temporal split (train before time $T$, evaluate on actions after $T$), with users disjoint or not depending on the claim (disjoint users test generalisation to unseen users; shared users test prediction of the future for known users).
+- **Probes**: linear probes for interpretable attributes (topics, lifecycle stage) to understand what the embedding contains; also used for privacy audits (Section 15).
+- **Stability**: day-over-day cosine drift and nearest-neighbour overlap. Consumers hate embeddings that rotate every retrain, because their models were trained on the old coordinates.
+- **Coverage and fairness**: quality by activity level, region, and new versus tenured users.
+
+**A worked example of stability.** For each user, compute the cosine between yesterday's and today's embedding, and the overlap between their 100 nearest-neighbour items on both days. If the median cosine is 0.95 and neighbour overlap is 80%, consumers can keep using their models. If a retrain gives median cosine 0.1 but neighbour overlap still 80%, the space has rotated while preserving its structure: the embedding is just as good intrinsically, but every downstream model now sees garbage inputs until it is retrained. This is why versioning matters.
+
+The diagram below shows the evaluation flow, from offline checks to the decision.
+
+```mermaid
+flowchart LR
+    N[New embedding version] --> I[Intrinsic: recall at k on temporal split]
+    N --> P[Probes and privacy audits]
+    N --> S[Stability: cosine drift and neighbour overlap]
+    N --> C[Coverage by activity, region, tenure]
+    I --> D[Downstream deltas in consumer models]
+    P --> D
+    S --> D
+    C --> D
+    D --> V[Ship as new version or reject]
+```
+
+**Leakage traps.**
+
+- **Random splits over interactions**: future items predict past ones, because the model trains on events that happened after the test events.
+- **Item popularity computed on the full dataset**: features or samplers that use popularity counts including the test period leak the future.
+- **Sampled-metric evaluation**: ranking the target among 100 random negatives instead of the full catalogue can reorder models relative to full-catalogue ranking (Krichene and Rendle, 2020). With 100 random negatives, most negatives are easy long-tail items, so a model that is good at beating obscure items but poor at the head can look better than one that is genuinely better at full-catalogue ranking. Report full-catalogue metrics, or at least confirm that sampled metrics agree with them. [Chapter 21](./21_evaluation_metrics_and_the_online_offline_gap.md) covers metrics and the online-offline gap.
+
+### Key takeaways
+
+- Always state the consumer first: retrieval needs candidate-independent vectors in the item space, ranking can use candidate-dependent attention, and shared embeddings must be stable and versioned.
+- The loss and negatives matter more than the architecture: SASRec with full softmax cross-entropy matches or beats BERT4Rec, and the original GRU4Rec was a weak baseline.
+- With sampled or in-batch negatives, the logQ correction is not optional; without it, popularity is systematically mis-scored.
+- Model short-term intent and long-term taste separately and fuse them, and encode time gaps explicitly, because positions alone cannot tell a minute from a month.
+- Multi-interest models (MIND, ComiRec, PinnerSage) fix the "midpoint" problem at the cost of K ANN queries, score normalisation and dominance control.
+- Match the training horizon to the refresh period, as PinnerFormer does with its dense all-action loss over a 14 to 28 day window.
+- Combine freshness levels: daily batch embeddings, streaming features and a request-time short-term encoder; long sequences need truncation, compression, retrieval or KV caching, and generative recommenders such as HSTU push this furthest.
+- Evaluate by downstream deltas on strict temporal splits, check stability and coverage, avoid sampled metrics, and treat embeddings as personal data subject to consent and deletion.
 
 ## Question bank
 

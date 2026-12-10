@@ -29,24 +29,54 @@ Where senior candidates plateau: they treat labels as truth, quote "garbage in, 
 
 ## Primer: what you must own
 
-### The case for data over models, with evidence
+This primer covers the data side of machine learning: where labels come from, how wrong they are, how to fix or tolerate that, how to label more cheaply with humans, rules and LLMs, and how to curate, value, mix, sample, govern and protect the data that models learn from. It is organised roughly in the order a dataset is built: first the argument for caring about data at all, then label sources and label noise, then the ways of producing labels, then curation and selection, and finally the governance and privacy rules that wrap everything. Each section opens with the idea in one sentence, builds intuition with a small worked example, and only then gives the formulas, with every symbol defined.
 
-"Data beats models" is a slogan; the defensible version is narrower. Four bodies of evidence support it.
+### 1. The case for data over models, with evidence
 
-1. **Scaling curves.** Banko and Brill (2001) showed that for confusable-word disambiguation, the worst learner with a billion words beat the best learner with a million. Sun et al. (2017) found vision performance grows roughly logarithmically in dataset size up to 300M images. LLM scaling laws (Kaplan et al., 2020; Hoffmann et al., 2022) make data a first-class axis: for a fixed compute budget, the compute-optimal model trains on roughly 20 tokens per parameter, so many earlier models were data-starved, not capacity-starved.
+**The idea in one sentence.** "Data beats models" is a slogan; the defensible version is that the *marginal* value of better or more data is often higher than the marginal value of modelling work, and you should measure which is true for your system rather than assume it.
+
+**Building intuition.** Imagine two teams with the same budget. One tunes architectures for a month; the other fixes the 5% of labels that are wrong and adds a missing slice of data. Which wins depends on where the system sits on its learning curve. If the model is starved of data, the data team wins easily. If the model already has billions of examples, the extra data barely registers, and the modelling team wins. The Staff-level skill is to tell these situations apart with evidence.
+
+Four bodies of evidence support taking data seriously.
+
+1. **Scaling curves.** Banko and Brill (2001) showed that for confusable-word disambiguation (choosing between words like "their" and "there"), the worst learner with a billion words beat the best learner with a million. Sun et al. (2017) found vision performance grows roughly logarithmically in dataset size up to 300M images. LLM scaling laws (Kaplan et al., 2020; Hoffmann et al., 2022) make data a first-class axis: for a fixed compute budget, the compute-optimal model trains on roughly 20 tokens per parameter, so many earlier models were data-starved, not capacity-starved. For example, a 10B-parameter model is compute-optimal at about 200B training tokens.
 2. **Quality beats quantity at the margin.** Deduplicating web corpora improves LLM perplexity and reduces memorisation (Lee et al., 2022). Small, carefully curated instruction sets rival much larger noisy ones for alignment (Zhou et al., 2023, LIMA). Heavily filtered "textbook quality" code data lets small models punch above their size (Gunasekar et al., 2023). These results are real but contested at the edges; the honest summary is that quality filtering shifts the scaling curve, it does not repeal it.
 3. **Label errors bound measurement.** Northcutt et al. (2021) estimated an average of about 3% label errors across ten popular benchmark test sets, enough to reorder model rankings. If the eval set is noisy, the "model improvement" you are chasing may be below the noise floor of the ruler.
 4. **Production post-mortems.** Sambasivan et al. (2021) documented "data cascades": compounding, delayed failures from undervalued data work, present in the large majority of the high-stakes projects studied.
 
-Where the slogan fails: in a well-instrumented CTR system with billions of examples, the marginal example is nearly worthless, and architecture (feature interactions, sequence modelling) and objective design dominate. The Staff-level answer is "measure the marginal value of data versus the marginal value of modelling work for this system", usually with a learning curve: train on 1/8, 1/4, 1/2 and all of the data and fit
+**Where the slogan fails.** In a well-instrumented CTR (click-through rate) system with billions of examples, the marginal example is nearly worthless, and architecture (feature interactions, sequence modelling) and objective design dominate.
+
+**Measuring it: the learning curve.** The Staff-level answer is "measure the marginal value of data versus the marginal value of modelling work for this system". The usual tool is a learning curve: train on 1/8, 1/4, 1/2 and all of the data, record the error at each size, and fit
 
 $$
 \text{err}(n) \approx a + b\, n^{-\alpha}.
 $$
 
-If $b n^{-\alpha}$ is still large relative to $a$ at current $n$, more data of the same kind helps; if the curve is flat, you need *different* data (new label sources, new slices, cleaner labels) or a better model. The irreducible term $a$ contains label noise: no amount of data removes it.
+Here $n$ is the number of training examples, $a$ is the irreducible error (the floor the curve approaches as data grows without limit), $b$ is a scale constant, and $\alpha > 0$ is how fast extra data helps.
 
-### Label sources and their biases
+**A worked example.** Suppose the fit gives $a = 0.06$, $\alpha = 0.5$, and at today's $n = 1$ million examples the data-dependent term $b\, n^{-\alpha}$ equals 0.04, so error is 0.10. Doubling the data multiplies that term by $2^{-0.5} \approx 0.71$, giving $0.04 \times 0.71 \approx 0.028$ and a total error of about 0.088. That is a 12% relative improvement, probably worth collecting. If instead the term were 0.004, doubling would save only about 0.001: the curve is flat and more of the same data is pointless.
+
+The decision rule: if $b n^{-\alpha}$ is still large relative to $a$ at current $n$, more data of the same kind helps; if the curve is flat, you need *different* data (new label sources, new slices, cleaner labels) or a better model. The irreducible term $a$ contains label noise: no amount of data removes it.
+
+The diagram below turns the learning-curve reading into a decision.
+
+```mermaid
+flowchart TD
+    A[Train on 1/8, 1/4, 1/2, all data] --> B[Fit error curve]
+    B --> C{Data term still large vs floor}
+    C -->|yes| D[Collect more data of the same kind]
+    C -->|no| E{Floor dominated by label noise}
+    E -->|yes| F[Clean labels or add better label source]
+    E -->|no| G[New slices, new signals or better model]
+```
+
+**Why it matters in practice.** In an interview, "data beats models" with no qualification sounds junior. "Here is how I would measure whether data or modelling is the bottleneck, and here is what I would do in each case" sounds senior.
+
+### 2. Label sources and their biases
+
+**The idea in one sentence.** Every label source measures something slightly different from what you actually want, and each one distorts it in a characteristic, predictable way.
+
+**Building intuition.** A "label" is never ground truth handed down from above. A click says "this user, shown this item in this slot, tapped it". A star rating says "this user, who chose to rate, picked four stars on their personal scale". A human judgment says "this contractor, reading our guideline, thought it relevant". Knowing each source's distortion is how you decide which to trust for which job.
 
 | Source | Strengths | Characteristic biases |
 |---|---|---|
@@ -56,11 +86,38 @@ If $b n^{-\alpha}$ is still large relative to $a$ at current $n$, more data of t
 | LLM judgments | Cheap, fast, consistent, scalable to any slice | Systematic and correlated errors, verbosity and position bias, knowledge cut-off, self-preference, prompt sensitivity |
 | Synthetic data (generated queries, items, dialogues) | Unlimited coverage of rare intents | Distribution mismatch, low diversity, inherits generator errors, collapse under recursion |
 
-Implicit feedback measures *what users did given what we showed*, which is a function of the previous model. Clicks conflate relevance with exposure: under the examination hypothesis, $P(\text{click} \mid q, d, k) = P(\text{examined} \mid k)\, P(\text{relevant} \mid q, d)$, so a model trained on raw clicks learns position as relevance (see [Learning to rank](./10_learning_to_rank.md)). Absence of a click is not a negative; absence of exposure is not even an observation. Explicit labels fix exposure but not representativeness: the people who rate are not the people who scroll.
+**Implicit feedback depends on the previous model.** Implicit feedback measures *what users did given what we showed*, which is a function of the previous model. Clicks conflate relevance with exposure. Under the **examination hypothesis** (a user clicks only if they both look at a result and find it relevant):
 
-Human judgments are the only source that can label items the system never showed, which makes them indispensable for measuring recall and for cold start. But a human judge is a proxy for the user, rated against a guideline that is itself a proxy for the product's notion of quality. Every hop loses information; the guideline is a product decision masquerading as an instruction sheet.
+$$
+P(\text{click} \mid q, d, k) = P(\text{examined} \mid k)\, P(\text{relevant} \mid q, d).
+$$
 
-### Label noise: models and theory
+Here $q$ is the query, $d$ the document, and $k$ the position it was shown in. The first factor depends only on position; the second only on the query-document pair.
+
+**A worked example.** Suppose position 1 is examined 90% of the time and position 5 only 30%. Document A, at position 1, is relevant with probability 0.5; document B, at position 5, with probability 0.8. Expected click rates are $0.9 \times 0.5 = 0.45$ for A and $0.3 \times 0.8 = 0.24$ for B. The less relevant document gets almost twice the clicks. A model trained on raw clicks learns position as relevance, and then keeps ranking A first, which generates more clicks for A: a feedback loop (see [Learning to rank](./10_learning_to_rank.md)).
+
+The loop is shown below.
+
+```mermaid
+flowchart LR
+    A[Current model ranks items] --> B[Users see top positions more]
+    B --> C[Top items collect more clicks]
+    C --> D[Clicks logged as labels]
+    D --> E[Next model trained on clicks]
+    E --> A
+```
+
+Two consequences follow. Absence of a click is not a negative; absence of exposure is not even an observation. Explicit labels fix exposure but not representativeness: the people who rate are not the people who scroll.
+
+**Human judgments fill the gaps, at a cost.** Human judgments are the only source that can label items the system never showed, which makes them indispensable for measuring recall and for cold start. But a human judge is a proxy for the user, rated against a guideline that is itself a proxy for the product's notion of quality. Every hop loses information; the guideline is a product decision masquerading as an instruction sheet.
+
+**A common confusion.** Teams often treat "more labels from the same source" as a fix for that source's bias. It is not. Ten times more clicks still carry position bias; ten times more LLM labels still carry the LLM's systematic errors. Bias is fixed by modelling it or by adding a source with a different bias.
+
+### 3. Label noise: models and their effects
+
+**The idea in one sentence.** Label noise can be described as a "noisy channel" that randomly rewrites true labels, and knowing the shape of that channel tells you what noise does to training and to evaluation.
+
+**Building intuition.** Picture each true label passing through a faulty postal service before it reaches your dataset. Most letters arrive intact; some are delivered to the wrong address. If the wrong deliveries are random, the damage is mild and predictable. If one particular address always gets confused with its neighbour, the damage is systematic, and a model can learn the confusion as if it were the truth.
 
 Let $y$ be the clean label and $\tilde{y}$ the observed label over $K$ classes. The **noise transition matrix** is
 
@@ -68,9 +125,11 @@ $$
 T_{ij} = P(\tilde{y} = j \mid y = i),
 $$
 
-assumed class-conditional (independent of $x$ given $y$). Rows sum to one.
+assumed class-conditional (independent of the input $x$ given $y$). Here row $i$ describes what happens to items whose true class is $i$, so rows sum to one. For a binary task with $T = \begin{pmatrix} 0.9 & 0.1 \\ 0.2 & 0.8 \end{pmatrix}$, 10% of true negatives are labelled positive and 20% of true positives are labelled negative.
 
-- **Symmetric (uniform) noise** with rate $\eta$: $T = (1-\eta) I + \frac{\eta}{K-1}(\mathbf{1}\mathbf{1}^\top - I)$. Labels flip to any other class equally.
+There are three families of noise:
+
+- **Symmetric (uniform) noise** with rate $\eta$: $T = (1-\eta) I + \frac{\eta}{K-1}(\mathbf{1}\mathbf{1}^\top - I)$. Here $I$ is the identity matrix and $\mathbf{1}\mathbf{1}^\top$ is the all-ones matrix. Labels flip to any other class equally.
 - **Asymmetric (class-dependent) noise**: flips concentrate on confusable pairs ("partially relevant" read as "relevant", "cat" as "lynx"). This is the realistic case.
 - **Instance-dependent noise**: $P(\tilde{y} \mid y, x)$ depends on $x$; hard examples are mislabelled more. Most theory does not cover it; most real noise is like it.
 
@@ -80,7 +139,9 @@ $$
 P(\tilde{y} = j \mid x) = \sum_i P(y = i \mid x)\, T_{ij}, \qquad \tilde{p}(x) = T^\top p(x).
 $$
 
-For binary symmetric noise with rate $\eta < 0.5$, $\tilde{p} = (1-2\eta) p + \eta$, a monotone map: the ranking of examples is preserved, so AUC-optimal scorers are unaffected in the population limit, but calibration is destroyed (probabilities are squashed toward 0.5). That is why ranking systems tolerate symmetric noise better than bidding systems, which need calibrated probabilities.
+Here $p(x)$ is the vector of clean class probabilities for input $x$, and $\tilde{p}(x)$ is the vector of noisy ones. In words: to get a noisy label $j$, the item must have some true class $i$ and then be flipped from $i$ to $j$.
+
+For binary symmetric noise with rate $\eta < 0.5$, this becomes $\tilde{p} = (1-2\eta) p + \eta$, a monotone (order-preserving) map. With $\eta = 0.1$, a clean probability of 0.9 becomes $0.8 \times 0.9 + 0.1 = 0.82$ and a clean 0.2 becomes 0.26. The order of examples is preserved, so AUC-optimal scorers are unaffected in the population limit, but calibration is destroyed (probabilities are squashed toward 0.5). That is why ranking systems tolerate symmetric noise better than bidding systems, which need calibrated probabilities to compute bids.
 
 **Effect on evaluation.** For binary labels with symmetric test-label noise $\eta$, a classifier with true accuracy $a$ (errors independent of the noise) has observed accuracy
 
@@ -88,44 +149,120 @@ $$
 a_{\text{obs}} = a(1-\eta) + (1-a)\eta.
 $$
 
-With $\eta = 0.1$, a perfect model scores 0.90 and a 0.95 model scores 0.86. Gains near the top are compressed by the factor $1 - 2\eta$; a real 1 point gain shows up as 0.8 points. Worse, if a model learns the *same* systematic errors as the annotators (asymmetric noise), it can score above a better model.
+The first term counts correct predictions on items whose label survived; the second counts wrong predictions that happen to match a flipped label. With $\eta = 0.1$, a perfect model scores 0.90 and a 0.95 model scores $0.95 \times 0.9 + 0.05 \times 0.1 = 0.86$. Gains near the top are compressed by the factor $1 - 2\eta$; a real 1 point gain shows up as 0.8 points. Worse, if a model learns the *same* systematic errors as the annotators (asymmetric noise), it can score above a better model.
+
+The diagram below summarises the two effects.
+
+```mermaid
+flowchart LR
+    A[True labels] --> B[Noisy channel T]
+    B --> C[Noisy training labels]
+    B --> D[Noisy test labels]
+    C --> E[Ranking order kept, calibration squashed]
+    D --> F[Measured gains compressed or reversed]
+```
+
+### 4. Training through label noise: corrections, robust losses and cleaning
+
+**The idea in one sentence.** You can survive noisy labels by correcting the loss with the noise matrix, by using losses that ignore confidently wrong labels, or by finding and removing the likely-wrong examples.
+
+**Building intuition.** Standard cross-entropy trusts every label completely. If a label is wrong and the model is confidently right, cross-entropy screams the loudest about exactly that example and drags the model toward the mistake. Each technique below reduces that pull in a different way.
 
 **Loss correction (Patrini et al., 2017).** Two estimators given known or estimated $T$:
 
-- *Forward correction*: push the model's clean prediction through the noise channel and compute the loss against the noisy label, $\ell_{\to}(\hat{p}, \tilde{y}) = \ell(T^\top \hat{p}, \tilde{y})$. The minimiser of noisy risk then recovers the clean posterior when $T$ is invertible.
+- *Forward correction*: push the model's clean prediction through the noise channel and compute the loss against the noisy label, $\ell_{\to}(\hat{p}, \tilde{y}) = \ell(T^\top \hat{p}, \tilde{y})$. Here $\hat{p}$ is the model's predicted clean distribution. The minimiser of noisy risk then recovers the clean posterior when $T$ is invertible. Example: with $T = \begin{pmatrix} 0.9 & 0.1 \\ 0.2 & 0.8 \end{pmatrix}$ and $\hat{p} = (0.7, 0.3)$, the predicted noisy distribution is $(0.7 \times 0.9 + 0.3 \times 0.2,\; 0.7 \times 0.1 + 0.3 \times 0.8) = (0.69, 0.31)$, and the loss is computed on that.
 - *Backward correction*: let $\boldsymbol{\ell}(\hat{p}) \in \mathbb{R}^K$ be the vector of losses for each possible label. Define $\boldsymbol{\ell}_{\leftarrow} = T^{-1} \boldsymbol{\ell}$. It is unbiased:
 
 $$
 \mathbb{E}_{\tilde{y} \mid y}\big[\ell_{\leftarrow}(\hat{p}, \tilde{y})\big] = \sum_j T_{yj} (T^{-1}\boldsymbol{\ell})_j = (T T^{-1} \boldsymbol{\ell})_y = \ell(\hat{p}, y).
 $$
 
-Backward correction can produce negative per-example losses and high variance when $T$ is ill-conditioned; forward correction is better behaved in practice. Both need $T$, which is estimated from anchor points (examples with near-certain class membership), from a small clean set, or by confident learning.
+Step by step: the noisy label is $j$ with probability $T_{yj}$; averaging the corrected losses with those weights is the same as multiplying by $T$; and $T T^{-1}$ cancels, leaving the clean loss.
 
-**Robust losses.** A loss is *symmetric* if $\sum_{k=1}^{K} \ell(f(x), k) = C$ for all $x$. Ghosh et al. (2017) showed that under symmetric noise with $\eta < (K-1)/K$, the minimiser of the noisy risk with a symmetric loss equals the clean-risk minimiser. MAE on probabilities, $\ell = \lVert e_y - \hat{p} \rVert_1 = 2(1 - \hat{p}_y)$, is symmetric; cross-entropy is not, because $-\log \hat{p}_y$ is unbounded and a confidently wrong label generates huge gradients. MAE, however, underfits: its gradient weights each example by $\hat{p}_y$, starving hard clean examples. Compromises: **generalised cross-entropy** $\ell_q = (1 - \hat{p}_y^q)/q$ (Zhang and Sabuncu, 2018), interpolating CE ($q \to 0$) and MAE ($q = 1$); **symmetric cross-entropy** (Wang et al., 2019) adding a reverse-CE term; label smoothing as a weak regulariser; bootstrapping targets with model predictions.
+Backward correction can produce negative per-example losses and high variance when $T$ is ill-conditioned; forward correction is better behaved in practice. With the $T$ above, $T^{-1} \approx \begin{pmatrix} 1.143 & -0.143 \\ -0.286 & 1.286 \end{pmatrix}$. For a confident prediction $\hat{p} = (0.95, 0.05)$, cross-entropy losses are $(0.051, 2.996)$, and the corrected loss for label 0 is $1.143 \times 0.051 - 0.143 \times 2.996 \approx -0.37$: a negative loss. Both corrections need $T$, which is estimated from anchor points (examples with near-certain class membership), from a small clean set, or by confident learning.
 
-**Sample selection.** Deep networks fit clean, consistent patterns before memorising noise (Arpit et al., 2017). Exploit it: early in training, small-loss examples are probably clean. **Co-teaching** (Han et al., 2018) trains two networks; each selects its $R(t)$ fraction of smallest-loss examples in a mini-batch and passes them to its *peer* for the update. Cross-update prevents a single network from confirming its own selection errors. $R(t)$ starts at 1 and decays to $1 - \hat{\eta}$ over the first epochs. Risk: hard but clean examples (rare classes, tail queries) look like noise and get discarded, so sample selection quietly shrinks your tail coverage.
+**Robust losses.** A loss is *symmetric* if $\sum_{k=1}^{K} \ell(f(x), k) = C$ for all $x$, where $C$ is a constant: the losses against all possible labels always add up to the same total. Ghosh et al. (2017) showed that under symmetric noise with $\eta < (K-1)/K$, the minimiser of the noisy risk with a symmetric loss equals the clean-risk minimiser. MAE on probabilities, $\ell = \lVert e_y - \hat{p} \rVert_1 = 2(1 - \hat{p}_y)$, is symmetric (summing over $k$ gives $2(K-1)$); here $e_y$ is the one-hot vector for label $y$. Cross-entropy is not, because $-\log \hat{p}_y$ is unbounded and a confidently wrong label generates huge gradients.
 
-**Confident learning (Northcutt et al., 2021).** Estimate the joint distribution $Q_{\tilde{y}, y^*}$ of noisy and true labels from out-of-sample predicted probabilities $\hat{p}(x)$ (cross-validated). Per-class threshold $t_j$ = mean $\hat{p}_j$ over examples labelled $j$. An example labelled $i$ is counted in the *confident joint* cell $C_{i,j}$ if $\hat{p}_j(x) \ge t_j$ (taking the argmax among classes that pass). Calibrate rows so they sum to the observed label counts, normalise to get $\hat{Q}$, then prune the $n \hat{Q}_{i,j}$ (off-diagonal) examples with the lowest self-confidence $\hat{p}_{\tilde{y}}(x)$. Per-class thresholds make the method robust to class imbalance and to models that are overconfident on frequent classes. The open-source `cleanlab` implements it. It finds candidates for review; it does not find truth. Always route flagged examples to humans before deleting large volumes, and never clean the test set with the model you are about to evaluate.
+MAE, however, underfits: its gradient weights each example by $\hat{p}_y$, starving hard clean examples. Compromises: **generalised cross-entropy** $\ell_q = (1 - \hat{p}_y^q)/q$ (Zhang and Sabuncu, 2018), interpolating CE ($q \to 0$) and MAE ($q = 1$); **symmetric cross-entropy** (Wang et al., 2019) adding a reverse-CE term; label smoothing as a weak regulariser; bootstrapping targets with model predictions.
 
-### Annotation programme design
+The table shows the per-example gradient weight relative to cross-entropy (GCE weights by $\hat{p}_y^q$), for $q = 0.7$.
 
-A labelling programme is a production system with inputs (items to label, guidelines), workers (humans or models), quality control and outputs (labels with provenance). Its components:
+| Model's probability on the given label | CE weight | GCE weight, q = 0.7 | MAE weight |
+|---|---|---|---|
+| 0.01 (likely a wrong label) | 1 | 0.04 | 0.01 |
+| 0.5 (hard example) | 1 | 0.62 | 0.5 |
+| 0.9 (easy example) | 1 | 0.93 | 0.9 |
+
+GCE nearly ignores the suspicious example but still learns from the hard one.
+
+**Sample selection.** Deep networks fit clean, consistent patterns before memorising noise (Arpit et al., 2017). Exploit it: early in training, small-loss examples are probably clean. **Co-teaching** (Han et al., 2018) trains two networks; each selects its $R(t)$ fraction of smallest-loss examples in a mini-batch and passes them to its *peer* for the update. Here $R(t)$ is the keep rate at training step $t$; it starts at 1 and decays to $1 - \hat{\eta}$ over the first epochs, where $\hat{\eta}$ is the estimated noise rate. Cross-update prevents a single network from confirming its own selection errors.
+
+```mermaid
+flowchart LR
+    A[Mini-batch] --> B[Network A ranks by loss]
+    A --> C[Network B ranks by loss]
+    B -->|small-loss subset| D[Update network B]
+    C -->|small-loss subset| E[Update network A]
+```
+
+Risk: hard but clean examples (rare classes, tail queries) look like noise and get discarded, so sample selection quietly shrinks your tail coverage.
+
+**Confident learning (Northcutt et al., 2021).** Estimate the joint distribution $Q_{\tilde{y}, y^*}$ of noisy and true labels from out-of-sample predicted probabilities $\hat{p}(x)$ (cross-validated, so no model scores its own training data). The steps:
+
+1. Per-class threshold $t_j$ = mean $\hat{p}_j$ over examples labelled $j$.
+2. An example labelled $i$ is counted in the *confident joint* cell $C_{i,j}$ if $\hat{p}_j(x) \ge t_j$ (taking the argmax among classes that pass).
+3. Calibrate rows so they sum to the observed label counts, normalise to get $\hat{Q}$.
+4. Prune the $n \hat{Q}_{i,j}$ (off-diagonal) examples with the lowest self-confidence $\hat{p}_{\tilde{y}}(x)$.
+
+Example: if items labelled "dog" average $\hat{p}_{\text{dog}} = 0.7$, then $t_{\text{dog}} = 0.7$. An item labelled "cat" with $\hat{p}_{\text{dog}} = 0.75$ passes the dog threshold and lands in cell $C_{\text{cat},\text{dog}}$: a candidate mislabel. Per-class thresholds make the method robust to class imbalance and to models that are overconfident on frequent classes. The open-source `cleanlab` implements it.
+
+**A common confusion.** Confident learning finds candidates for review; it does not find truth. Always route flagged examples to humans before deleting large volumes, and never clean the test set with the model you are about to evaluate.
+
+### 5. Annotation programme design
+
+**The idea in one sentence.** A labelling programme is a production system with inputs (items to label, guidelines), workers (humans or models), quality control and outputs (labels with provenance), and it should be engineered like one.
+
+**Building intuition.** Think of a factory line. Raw items come in, workers process them under written instructions, inspectors pull samples to check quality, and every output carries a batch number. The flow is shown below.
+
+```mermaid
+flowchart LR
+    A[Items to label] --> B[Annotators with versioned guideline]
+    G[Blind gold items] --> B
+    B --> C{Annotators agree}
+    C -->|yes| D[Final label with provenance]
+    C -->|no| E[Expert adjudication]
+    E --> D
+    E --> F[Calibration sessions and guideline updates]
+    F --> B
+```
+
+Its components:
 
 - **Guidelines.** A decision procedure, not an essay: definitions, a rating scale with anchored examples at every level, explicit tie-breakers, and an "unsure / cannot judge" option so ambiguity is recorded rather than guessed. Version them; every label carries the guideline version.
 - **Gold set.** Items with expert-adjudicated labels, injected blind at 5 to 10% of the stream to measure each annotator continuously. Gold must cover hard and boundary cases, not just easy ones, or it measures attention rather than judgement. Rotate it; annotators memorise gold.
 - **Redundancy and adjudication.** Label each item $r$ times (typically 3 for boundary-heavy tasks, 1 plus spot checks for easy ones); disagreements go to an expert adjudicator. Adjudication outcomes feed back into guidelines.
 - **Calibration sessions.** Weekly review of disagreements with annotators; this, not the guideline document, is what actually aligns a pool.
-- **Throughput and cost.** Cost per label $= \frac{\text{hourly rate}}{\text{items per hour}} \times r \times (1 + \text{gold overhead}) + \text{adjudication}$. At USD 20 per hour, 60 query-document judgments per hour, $r = 3$ and 10% gold, a label costs about USD 1.10 before adjudication. The cost per *useful* label is higher: divide by the fraction of items that change a training or evaluation decision.
+- **Throughput and cost.** Cost per label is
 
-**Inter-annotator agreement.** Raw agreement $p_o$ is inflated by chance. **Cohen's kappa** for two raters:
+$$
+\text{cost} = \frac{\text{hourly rate}}{\text{items per hour}} \times r \times (1 + \text{gold overhead}) + \text{adjudication}.
+$$
+
+At USD 20 per hour and 60 query-document judgments per hour, one judgment costs USD 0.33; with $r = 3$ that is USD 1.00, and 10% gold brings it to about USD 1.10 before adjudication. The cost per *useful* label is higher: divide by the fraction of items that change a training or evaluation decision. If only a quarter of labels change anything, each useful label costs about USD 4.40.
+
+**Inter-annotator agreement.** Raw agreement $p_o$ (the fraction of items on which two raters agree) is inflated by chance. **Cohen's kappa** for two raters corrects for it:
 
 $$
 \kappa = \frac{p_o - p_e}{1 - p_e}, \qquad p_e = \sum_k p^{(1)}_k p^{(2)}_k,
 $$
 
-where $p^{(a)}_k$ is rater $a$'s marginal rate for class $k$. Fleiss' kappa generalises to many raters with a fixed number per item; **Krippendorff's alpha** handles missing ratings and ordinal or interval scales, and is the right default for graded relevance. Rules of thumb (0.6 "substantial", 0.8 "almost perfect") are folklore; what matters is the ceiling agreement imposes on offline metrics. If two expert judges agree with each other at 80% on a binary task, a model "agreeing" with one judge at 85% is not obviously better than humans; it may have learned that judge's idiosyncrasies.
+where $p^{(a)}_k$ is rater $a$'s marginal rate for class $k$, so $p_e$ is the agreement expected if both raters guessed independently at their own base rates.
 
-**Annotator quality modelling: Dawid-Skene (1979).** Each annotator $a$ has a confusion matrix $\pi^{(a)}_{kl} = P(\text{annotator } a \text{ says } l \mid \text{true } k)$; items have latent true class $z_i$ with prior $\rho_k$. With $n_{ial}$ the number of times $a$ gave label $l$ to item $i$, EM alternates:
+Worked example: two raters label 100 items as relevant or not and agree on 80, so $p_o = 0.80$. Rater 1 says "relevant" 70% of the time and rater 2 says it 72% of the time. Then $p_e = 0.70 \times 0.72 + 0.30 \times 0.28 = 0.588$, and $\kappa = (0.80 - 0.588)/(1 - 0.588) \approx 0.51$. The 80% raw agreement is only about halfway between chance and perfect.
+
+Fleiss' kappa generalises to many raters with a fixed number per item; **Krippendorff's alpha** handles missing ratings and ordinal or interval scales, and is the right default for graded relevance. Rules of thumb (0.6 "substantial", 0.8 "almost perfect") are folklore; what matters is the ceiling agreement imposes on offline metrics. If two expert judges agree with each other at 80% on a binary task, a model "agreeing" with one judge at 85% is not obviously better than humans; it may have learned that judge's idiosyncrasies.
+
+**Annotator quality modelling: Dawid-Skene (1979).** Majority vote treats every annotator as equally reliable. Dawid-Skene instead learns how reliable each one is. Each annotator $a$ has a confusion matrix $\pi^{(a)}_{kl} = P(\text{annotator } a \text{ says } l \mid \text{true } k)$; items have latent (unobserved) true class $z_i$ with prior $\rho_k$. With $n_{ial}$ the number of times $a$ gave label $l$ to item $i$, and $N$ the number of items, EM (expectation-maximisation) alternates:
 
 $$
 \text{E-step:}\quad P(z_i = k \mid \cdot) \propto \rho_k \prod_a \prod_l \big(\pi^{(a)}_{kl}\big)^{n_{ial}},
@@ -135,34 +272,87 @@ $$
 \text{M-step:}\quad \pi^{(a)}_{kl} = \frac{\sum_i P(z_i = k)\, n_{ial}}{\sum_i P(z_i = k) \sum_{l'} n_{ial'}}, \qquad \rho_k = \frac{1}{N}\sum_i P(z_i = k).
 $$
 
+The E-step guesses each item's true class given current annotator reliabilities; the M-step re-estimates reliabilities given those guesses.
+
+Worked E-step: annotator A is careful (correct 90% of the time either way). Annotators B and C are biased: they say "relevant" 90% of the time for relevant items but also 70% of the time for irrelevant ones. On one item, A says "not relevant" and B and C say "relevant". Majority vote says relevant. With prior 0.5, Dawid-Skene computes $0.5 \times 0.1 \times 0.9 \times 0.9 = 0.0405$ for relevant and $0.5 \times 0.9 \times 0.7 \times 0.7 = 0.2205$ for not relevant, a posterior of about 0.85 for *not relevant*.
+
 Unlike majority vote, it down-weights unreliable annotators, can exploit systematically biased ones (an annotator who always says "relevant" for "partially relevant" is informative once you know it), and produces soft labels. Initialise from majority vote; anchor with gold items (clamp their posteriors) to avoid label-switching and degenerate solutions. Extensions model item difficulty (GLAD, Whitehill et al., 2009).
 
-### Weak supervision
+### 6. Weak supervision
 
-Data programming (Ratner et al., 2016) and Snorkel (Ratner et al., 2017) replace hand labels with **labelling functions** (LFs): heuristics, regexes, knowledge-base lookups, existing models, LLM prompts. Each LF $\lambda_j(x) \in \{-1, 0, +1\}$ votes or abstains. The **label model** estimates each LF's accuracy and correlations *without ground truth*, using agreement and disagreement patterns, and outputs probabilistic labels $P(y \mid \lambda(x))$. An **end model** (any discriminative model) is then trained on those soft labels with a noise-aware loss and generalises beyond LF coverage because it learns from features, not from the rules.
+**The idea in one sentence.** Instead of hand-labelling examples, write many cheap, noisy labelling rules, learn how accurate each rule is from how they agree and disagree, and train a model on the combined soft labels.
 
-Why accuracies are identifiable: for binary $y \in \{-1, +1\}$, balanced classes, full coverage and LFs conditionally independent given $y$, write $a_j = \mathbb{E}[\lambda_j y] = 2\,\text{acc}_j - 1$. Then $\mathbb{E}[\lambda_i \lambda_j] = \mathbb{E}[\lambda_i y]\,\mathbb{E}[\lambda_j y] = a_i a_j$ because $y^2 = 1$. With three LFs,
+**Building intuition.** Suppose you need a spam classifier and have no labels. You can quickly write rules: "contains a payment link", "sender not in contacts", "an old spam model says spam". Each rule is wrong sometimes and silent often. If three rules usually agree, and one of them disagrees with the other two a lot, you can infer it is the least accurate, without ever seeing a true label.
+
+Data programming (Ratner et al., 2016) and Snorkel (Ratner et al., 2017) formalise this. **Labelling functions** (LFs) are heuristics, regexes, knowledge-base lookups, existing models or LLM prompts. Each LF $\lambda_j(x) \in \{-1, 0, +1\}$ votes negative, abstains (0) or votes positive. The **label model** estimates each LF's accuracy and correlations *without ground truth*, using agreement and disagreement patterns, and outputs probabilistic labels $P(y \mid \lambda(x))$. An **end model** (any discriminative model) is then trained on those soft labels with a noise-aware loss and generalises beyond LF coverage because it learns from features, not from the rules.
+
+```mermaid
+flowchart LR
+    A[Unlabelled data] --> B[Labelling functions vote or abstain]
+    B --> C[Label model learns LF accuracies]
+    C --> D[Probabilistic labels]
+    D --> E[End model trained on features]
+    E --> F[Generalises beyond rule coverage]
+```
+
+**Why accuracies are identifiable.** Take binary $y \in \{-1, +1\}$, balanced classes, full coverage (no abstains) and LFs conditionally independent given $y$. Write $a_j = \mathbb{E}[\lambda_j y] = 2\,\text{acc}_j - 1$, where $\text{acc}_j$ is LF $j$'s accuracy; $a_j$ is 1 for a perfect LF and 0 for a coin flip. Then $\mathbb{E}[\lambda_i \lambda_j] = \mathbb{E}[\lambda_i y]\,\mathbb{E}[\lambda_j y] = a_i a_j$ because $y^2 = 1$. The left side is observable from data. With three LFs,
 
 $$
 |a_1| = \sqrt{\frac{\mathbb{E}[\lambda_1\lambda_2]\,\mathbb{E}[\lambda_1\lambda_3]}{\mathbb{E}[\lambda_2\lambda_3]}},
 $$
 
-a closed form (the triplet method of Fu et al., 2020) with the sign fixed by assuming LFs are better than random. Correlated LFs (two regexes copied from each other) violate the assumption and get double-counted; modelling dependencies or deduplicating LFs matters more than adding them.
+because the numerator is $a_1^2 a_2 a_3$ and the denominator is $a_2 a_3$. This is a closed form (the triplet method of Fu et al., 2020) with the sign fixed by assuming LFs are better than random.
 
-### Active learning
+Worked example: true accuracies 0.9, 0.8 and 0.7 give $a = 0.8, 0.6, 0.4$. The observed agreement products are $0.48$, $0.32$ and $0.24$. Then $|a_1| = \sqrt{0.48 \times 0.32 / 0.24} = \sqrt{0.64} = 0.8$, so $\text{acc}_1 = 0.9$, recovered without a single label.
 
-Choose which unlabelled items to label to maximise model improvement per label.
+**A common pitfall.** Correlated LFs (two regexes copied from each other) violate the independence assumption and get double-counted; modelling dependencies or deduplicating LFs matters more than adding them.
 
-- **Uncertainty sampling**: least confidence, margin ($\hat{p}_{(1)} - \hat{p}_{(2)}$), or entropy. Cheap; prone to selecting outliers and redundant near-duplicates.
-- **Bayesian disagreement (BALD)**: maximise mutual information between label and parameters, $I(y; \theta \mid x, \mathcal{D}) = H[y \mid x, \mathcal{D}] - \mathbb{E}_{\theta}\, H[y \mid x, \theta]$, approximated with MC dropout or ensembles. Separates epistemic from aleatoric uncertainty, so it avoids items that are inherently ambiguous (which pure entropy loves).
+### 7. Active learning
+
+**The idea in one sentence.** Choose which unlabelled items to label so that each label buys the largest model improvement.
+
+**Building intuition.** If a model is already 99% sure about an item, labelling it teaches little. Labels are most useful where the model is unsure, where it has seen nothing similar, or where a label would change the weights the most. Each strategy below formalises one of these.
+
+- **Uncertainty sampling**: least confidence, margin ($\hat{p}_{(1)} - \hat{p}_{(2)}$, the gap between the top two predicted probabilities), or entropy. Cheap; prone to selecting outliers and redundant near-duplicates.
+- **Bayesian disagreement (BALD)**: maximise mutual information between label and parameters,
+
+$$
+I(y; \theta \mid x, \mathcal{D}) = H[y \mid x, \mathcal{D}] - \mathbb{E}_{\theta}\, H[y \mid x, \theta],
+$$
+
+where $\theta$ are model parameters, $\mathcal{D}$ the labelled data and $H$ entropy. The first term is total uncertainty of the averaged prediction; the second is the average uncertainty of individual plausible models. It is approximated with MC dropout or ensembles. It separates epistemic uncertainty (the model does not know) from aleatoric uncertainty (the item is inherently ambiguous), so it avoids items that are inherently ambiguous, which pure entropy loves.
+
+Worked example with a two-model ensemble. Item X: both models predict 0.5, so total entropy is 1 bit and each model's entropy is 1 bit; BALD is 0. Item Y: one model predicts 0.95, the other 0.05; the average is 0.5 (1 bit), but each model is confident (0.29 bits each), so BALD is $1 - 0.29 = 0.71$. Entropy ties X and Y; BALD correctly prefers Y, where a label resolves real disagreement.
+
 - **Diversity / core-set** (Sener and Savarese, 2018): choose a batch minimising the maximum distance from any unlabelled point to its nearest labelled point (greedy $k$-centre in embedding space).
 - **Expected model change**: expected gradient length $\mathbb{E}_{y \sim \hat{p}} \lVert \nabla_\theta \ell(x, y) \rVert$. BADGE (Ash et al., 2020) combines it with diversity by running $k$-means++ on gradient embeddings.
 
-Pitfalls, which interviews should probe hard: the labelled set is no longer i.i.d., so evaluation must use a separate random sample and any statistics (prevalence, calibration) need importance weights; the selection is tied to the model that selected, so labels may be less useful for the next architecture; uncertainty estimates are least reliable exactly under distribution shift, where you most need them; batch selection without diversity wastes budget on near-duplicates; and random sampling is a strong baseline that many published gains fail to beat at realistic budgets. In ranking, there is a cheaper, stronger form of active learning: label where models *disagree* (the current production ranker versus the candidate) since those are the items that decide the A/B outcome.
+The loop looks like this.
 
-### LLM-assisted labelling
+```mermaid
+flowchart LR
+    A[Train model on labelled set] --> B[Score unlabelled pool]
+    B --> C[Select diverse informative batch]
+    C --> D[Humans label batch]
+    D --> A
+    R[Separate random sample] --> E[Unbiased evaluation]
+```
 
-An LLM judge is an annotator with near-zero marginal cost and correlated errors. A sound pipeline:
+**Pitfalls, which interviews should probe hard.**
+
+- The labelled set is no longer i.i.d., so evaluation must use a separate random sample and any statistics (prevalence, calibration) need importance weights.
+- The selection is tied to the model that selected, so labels may be less useful for the next architecture.
+- Uncertainty estimates are least reliable exactly under distribution shift, where you most need them.
+- Batch selection without diversity wastes budget on near-duplicates.
+- Random sampling is a strong baseline that many published gains fail to beat at realistic budgets.
+
+**A cheaper, stronger form for ranking.** Label where models *disagree* (the current production ranker versus the candidate), since those are the items that decide the A/B outcome.
+
+### 8. LLM-assisted labelling
+
+**The idea in one sentence.** An LLM judge is an annotator with near-zero marginal cost and correlated errors, so use it for volume and spend human effort on calibrating, auditing and covering the cases it gets wrong.
+
+**Building intuition.** A human pool makes independent, idiosyncratic mistakes that partly cancel out. An LLM makes the *same* mistake every time it sees the same pattern, so its errors do not average away with volume. A sound pipeline:
 
 ```mermaid
 flowchart LR
@@ -177,72 +367,149 @@ flowchart LR
     G --> C
 ```
 
-Key elements. **Rubric parity**: give the LLM the same guideline humans use, with anchored examples. **Calibration against humans**: on a stratified human-labelled set, measure agreement (kappa or alpha) LLM-versus-human relative to human-versus-human, per slice; the LLM is "human-level" on a slice only if its agreement with the adjudicated label is within the human-human band. **Bias controls**: randomise position in pairwise judgments and average both orders; length-normalise; never let a model family judge its own outputs without a cross-family check. **Selective routing**: use the LLM's verbalised or log-probability confidence, recalibrated with isotonic regression on gold, to send low-confidence items to humans. **Distillation**: train a small cross-encoder or classifier on millions of LLM labels for serving, keeping a human-labelled test set that the LLM never touched so you measure the student against truth, not against its teacher.
+Key elements:
 
-Cost math, illustrative: a judgment prompt of 1,500 input and 50 output tokens on a mid-tier model priced around USD 0.5 per million input and USD 2 per million output tokens costs about USD 0.00085; ten million labels cost under USD 10,000, versus roughly USD 10 million at USD 1 per human label. The economically interesting question is never "LLM or human" but where the marginal human dollar buys the most: gold, adjudication, hard slices and auditing the judge.
+- **Rubric parity**: give the LLM the same guideline humans use, with anchored examples.
+- **Calibration against humans**: on a stratified human-labelled set, measure agreement (kappa or alpha) LLM-versus-human relative to human-versus-human, per slice. The LLM is "human-level" on a slice only if its agreement with the adjudicated label is within the human-human band. For example, if humans agree with each other at kappa 0.70 on tail queries and the LLM reaches 0.68, it is human-level there; if it reaches 0.50, it is not, even if its overall kappa looks fine.
+- **Bias controls**: randomise position in pairwise judgments and average both orders; length-normalise; never let a model family judge its own outputs without a cross-family check.
+- **Selective routing**: use the LLM's verbalised or log-probability confidence, recalibrated with isotonic regression on gold, to send low-confidence items to humans.
+- **Distillation**: train a small cross-encoder or classifier on millions of LLM labels for serving, keeping a human-labelled test set that the LLM never touched so you measure the student against truth, not against its teacher.
 
-### Synthetic data for retrieval
+**Cost math, illustrative.** A judgment prompt of 1,500 input and 50 output tokens on a mid-tier model priced around USD 0.5 per million input and USD 2 per million output tokens costs $1{,}500 \times 0.5/10^6 + 50 \times 2/10^6 = 0.00075 + 0.0001$, about USD 0.00085. Ten million labels cost under USD 10,000 (about USD 8,500), versus roughly USD 10 million at USD 1 per human label.
 
-InPars (Bonifacio et al., 2022) and Promptagator (Dai et al., 2022) generate queries from documents with an LLM using a few in-domain examples, then filter: InPars keeps the generated pairs with the highest generation log-probability or reranker score; Promptagator applies **round-trip consistency**, keeping a pair only if a retriever trained on the synthetic data retrieves the source document for its query in the top $k$. The result is a domain-specific bi-encoder trained without human queries, which closed much of the gap to supervised models on BEIR-style tasks. Risks: generated queries are fluent, well-specified and lexically close to the document, unlike real queries (short, misspelled, ambiguous); "positives" are only as good as the generator; and the document-to-query direction never produces queries for which *no* good document exists.
+**Why it matters in practice.** The economically interesting question is never "LLM or human" but where the marginal human dollar buys the most: gold, adjudication, hard slices and auditing the judge.
 
-**Model collapse** (Shumailov et al., 2024): training generation after generation on model outputs loses the tails of the distribution first, then variance, converging to a narrow mode. Mitigations: always mix in real data (accumulating real data rather than replacing it largely avoids collapse in reported experiments), track provenance so synthetic data can be identified and down-weighted, filter with a verifier independent of the generator, and measure diversity (distinct n-grams, embedding coverage) not just quality.
+### 9. Synthetic data for retrieval
 
-### Curation and deduplication
+**The idea in one sentence.** When you lack real queries for a domain, an LLM can write plausible queries for your documents, and careful filtering turns those into training data for a retriever.
 
-Exact dedup (hash of normalised content) is table stakes. Near-duplicates (templated product listings, boilerplate pages, re-posted content, query reformulations) need approximate methods.
+**Building intuition.** You have a million internal support documents and no query logs. Show an LLM a few real (query, document) examples, then ask it to write a query that each document answers. You now have a million training pairs. Many will be poor, so you keep only the ones that pass a quality check.
 
-**MinHash.** Represent a document as a set $S$ of shingles (word $n$-grams). For a random permutation $h$, $P[\min h(S_1) = \min h(S_2)] = J(S_1, S_2) = \frac{|S_1 \cap S_2|}{|S_1 \cup S_2|}$. With $m$ hash functions, the fraction of matching minima is an unbiased estimate of Jaccard with variance $J(1-J)/m$.
+InPars (Bonifacio et al., 2022) and Promptagator (Dai et al., 2022) generate queries from documents with an LLM using a few in-domain examples, then filter:
 
-**LSH banding.** Split the $m = b \cdot r$ signatures into $b$ bands of $r$ rows; two documents are candidates if any band matches exactly. Then
+- InPars keeps the generated pairs with the highest generation log-probability or reranker score.
+- Promptagator applies **round-trip consistency**, keeping a pair only if a retriever trained on the synthetic data retrieves the source document for its query in the top $k$.
+
+```mermaid
+flowchart LR
+    A[Documents] --> B[LLM writes query per document]
+    B --> C[Retriever trained on synthetic pairs]
+    C --> D{Source document in top k}
+    D -->|yes| E[Keep pair]
+    D -->|no| F[Drop pair]
+    E --> G[Train domain bi-encoder]
+```
+
+The result is a domain-specific bi-encoder trained without human queries, which closed much of the gap to supervised models on BEIR-style tasks (see [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md)).
+
+**Risks.** Generated queries are fluent, well-specified and lexically close to the document, unlike real queries (short, misspelled, ambiguous). "Positives" are only as good as the generator. And the document-to-query direction never produces queries for which *no* good document exists, so the retriever never learns what a hopeless query looks like.
+
+**Model collapse** (Shumailov et al., 2024). Training generation after generation on model outputs loses the tails of the distribution first, then variance, converging to a narrow mode. Intuitively, each generation slightly under-samples rare cases, and the next generation learns from that thinner sample. Mitigations:
+
+- Always mix in real data; accumulating real data rather than replacing it largely avoids collapse in reported experiments.
+- Track provenance so synthetic data can be identified and down-weighted.
+- Filter with a verifier independent of the generator.
+- Measure diversity (distinct n-grams, embedding coverage), not just quality.
+
+### 10. Curation and deduplication
+
+**The idea in one sentence.** Remove exact and near-duplicate items cheaply at scale, because duplicates distort what the model learns and, worst of all, leak test data into training.
+
+**Building intuition.** Exact dedup (hash of normalised content) is table stakes. But near-duplicates (templated product listings, boilerplate pages, re-posted content, query reformulations) differ by a few words and get different hashes. Comparing every pair of a billion documents is impossible, about $5 \times 10^{17}$ pairs, so we need approximate methods.
+
+**MinHash.** Represent a document as a set $S$ of shingles (word $n$-grams). Similarity between two sets is the **Jaccard** index, the size of the overlap divided by the size of the union. For a random permutation $h$ of all possible shingles,
+
+$$
+P[\min h(S_1) = \min h(S_2)] = J(S_1, S_2) = \frac{|S_1 \cap S_2|}{|S_1 \cup S_2|}.
+$$
+
+Why: the first shingle of the union under the random order is equally likely to be any element of the union, and the two minima match exactly when that element is in the intersection. For $S_1 = \{a, b, c, d\}$ and $S_2 = \{b, c, d, e\}$, $J = 3/5 = 0.6$. With $m$ hash functions, the fraction of matching minima is an unbiased estimate of Jaccard with variance $J(1-J)/m$; for $J = 0.5$ and $m = 128$ the standard deviation is about 0.044.
+
+**LSH banding.** Locality-sensitive hashing avoids comparing all signatures. Split the $m = b \cdot r$ signatures into $b$ bands of $r$ rows; two documents are candidates if any band matches exactly. Then
 
 $$
 P(\text{candidate} \mid J) = 1 - (1 - J^r)^b,
 $$
 
-an S-curve with threshold near $(1/b)^{1/r}$. With $b = 20, r = 10$: threshold about 0.74; $J = 0.9$ gives 0.9998, $J = 0.8$ gives 0.90, $J = 0.5$ gives 0.019. Candidates are then verified with exact Jaccard. This makes dedup of billions of documents an embarrassingly parallel bucket join rather than an $O(N^2)$ comparison.
+since a band matches with probability $J^r$, all $b$ bands miss with probability $(1 - J^r)^b$. This is an S-curve with threshold near $(1/b)^{1/r}$. With $b = 20, r = 10$: threshold about 0.74.
+
+| Jaccard J | Probability of becoming a candidate |
+|---|---|
+| 0.9 | 0.9998 |
+| 0.8 | 0.90 |
+| 0.5 | 0.019 |
+
+Candidates are then verified with exact Jaccard. This makes dedup of billions of documents an embarrassingly parallel bucket join rather than an $O(N^2)$ comparison.
 
 **Semantic dedup.** Paraphrases and translated copies have low shingle overlap. Embed with a sentence encoder, cluster (e.g. $k$-means), and within each cluster remove items above a cosine threshold, keeping a representative (SemDeDup, Abbas et al., 2023). Thresholds need eyeballing per domain: in product search, two listings for the same SKU from different sellers are near-duplicates for pretraining but *distinct* items for ranking.
 
-Why dedup matters beyond compute: duplicates over-weight some patterns, increase memorisation and privacy leakage, and, most dangerously, leak between train and test. A test query whose near-duplicate is in training measures memorisation. Dedup *across* splits before dedup within them.
+```mermaid
+flowchart LR
+    A[Raw corpus] --> B[Dedup across train and test splits]
+    B --> C[Exact hash dedup]
+    C --> D[MinHash LSH near-dup]
+    D --> E[Embedding cluster semantic dedup]
+    E --> F[Curated corpus]
+```
 
-### Data valuation and influence
+**Why dedup matters beyond compute.** Duplicates over-weight some patterns, increase memorisation and privacy leakage, and, most dangerously, leak between train and test. A test query whose near-duplicate is in training measures memorisation. Dedup *across* splits before dedup within them.
 
-Which training examples help or hurt?
+### 11. Data valuation and influence
+
+**The idea in one sentence.** Data valuation asks how much each training example, or each data source, helped or hurt the model, so you can buy, keep, fix or drop data on evidence.
+
+**Building intuition.** The gold-standard answer is simple: remove the example, retrain, and see what changes. Every method below is a cheaper approximation of that experiment, trading faithfulness for cost.
 
 - **Leave-one-out and ablation by retraining.** Ground truth, expensive. Practical at the granularity of *sources* or *slices*: retrain without source $S$ and measure; with $G$ groups, that is $G$ retrains.
-- **Influence functions** (Koh and Liang, 2017). Up-weighting $z$ by $\epsilon$ moves the optimum by $\frac{d\hat\theta}{d\epsilon} = -H^{-1}\nabla_\theta \ell(z, \hat\theta)$, so the effect on test loss is
+- **Influence functions** (Koh and Liang, 2017). Up-weighting a training example $z$ by $\epsilon$ moves the optimum by $\frac{d\hat\theta}{d\epsilon} = -H^{-1}\nabla_\theta \ell(z, \hat\theta)$, so the effect on test loss is
 
 $$
 \mathcal{I}(z, z_{\text{test}}) = -\nabla_\theta \ell(z_{\text{test}}, \hat\theta)^\top H^{-1} \nabla_\theta \ell(z, \hat\theta).
 $$
 
-Removing $z$ corresponds to $\epsilon = -1/n$. Exact for strictly convex losses; for deep networks the Hessian is indefinite, the model is not at an optimum and estimates are fragile (Basu et al., 2021), though approximations such as EK-FAC scale to LLMs well enough to be useful for ranking candidates.
+Here $\hat\theta$ are the trained parameters, $H$ is the Hessian (matrix of second derivatives) of the training loss at $\hat\theta$, and $\nabla_\theta \ell$ are loss gradients. Read it as: "how aligned is the test example's gradient with the direction training on $z$ pushes the parameters". Removing $z$ corresponds to $\epsilon = -1/n$. Exact for strictly convex losses; for deep networks the Hessian is indefinite, the model is not at an optimum and estimates are fragile (Basu et al., 2021), though approximations such as EK-FAC scale to LLMs well enough to be useful for ranking candidates.
 
-- **TracIn** (Pruthi et al., 2020): sum over checkpoints of $\eta_t \nabla\ell(z_{\text{test}}, \theta_t)^\top \nabla\ell(z, \theta_t)$, a first-order trace of how much each training step on $z$ reduced test loss. No Hessian, cheap with random projections of gradients.
+- **TracIn** (Pruthi et al., 2020): sum over checkpoints of $\eta_t \nabla\ell(z_{\text{test}}, \theta_t)^\top \nabla\ell(z, \theta_t)$, where $\eta_t$ is the learning rate and $\theta_t$ the parameters at checkpoint $t$. This is a first-order trace of how much each training step on $z$ reduced test loss. No Hessian, cheap with random projections of gradients.
 - **Data Shapley** (Ghorbani and Zou, 2019): the Shapley value of example $i$ for a utility $V$ (validation accuracy),
 
 $$
 \phi_i = \frac{1}{n} \sum_{S \subseteq D \setminus \{i\}} \binom{n-1}{|S|}^{-1} \big[V(S \cup \{i\}) - V(S)\big],
 $$
 
-the average marginal contribution over all orders of arrival. Unique under fairness axioms (efficiency, symmetry, null player, additivity), exponentially expensive; estimated by truncated Monte Carlo over permutations, or in closed form for $k$-NN utilities (Jia et al., 2019). Useful intuition: an example is valuable if it helps when data is scarce *and* when data is abundant.
+the average marginal contribution over all orders of arrival. Here $D$ is the full training set of $n$ examples and $S$ ranges over subsets not containing $i$.
+
+Worked example with two near-duplicate examples: $V(\emptyset) = 0.5$, $V(\{1\}) = V(\{2\}) = 0.7$, $V(\{1, 2\}) = 0.75$. Then $\phi_1 = \tfrac{1}{2}[(0.7 - 0.5) + (0.75 - 0.7)] = 0.125$, and likewise $\phi_2 = 0.125$. They sum to $0.25 = V(D) - V(\emptyset)$ (efficiency). Leave-one-out would give each only 0.05, undervaluing both because each masks the other.
+
+Shapley values are unique under fairness axioms (efficiency, symmetry, null player, additivity) and exponentially expensive; they are estimated by truncated Monte Carlo over permutations, or in closed form for $k$-NN utilities (Jia et al., 2019). Useful intuition: an example is valuable if it helps when data is scarce *and* when data is abundant.
 
 - **Datamodels** (Ilyas et al., 2022): train many models on random subsets and regress outputs on inclusion indicators. Expensive, most faithful.
 
-In production, valuation is used to rank sources for purchase or pruning, find mislabelled or harmful examples (strongly negative influence), and explain regressions. Treat scores as hypotheses to confirm with ablation retrains.
+| Method | Cost | Faithfulness | Typical use |
+|---|---|---|---|
+| Ablation retrain by source | G retrains | Ground truth | Source purchase and pruning |
+| Influence functions | Hessian approximation | Fragile for deep nets | Rank candidate examples |
+| TracIn | Gradients at checkpoints | First-order | Find harmful or mislabelled examples |
+| Data Shapley | Many subset retrains | Principled | Fair value attribution |
+| Datamodels | Very many retrains | Most faithful | Research, deep audits |
 
-### Training data selection and mixing
+**Why it matters in practice.** In production, valuation is used to rank sources for purchase or pruning, find mislabelled or harmful examples (strongly negative influence), and explain regressions. Treat scores as hypotheses to confirm with ablation retrains.
 
-When the data is not one distribution but many (sources, languages, surfaces, tasks), the mixture weights are hyperparameters with large effects.
+### 12. Training data selection and mixing
 
-- **Temperature sampling**: sample source $i$ with probability $p_i \propto n_i^{1/T}$; $T = 1$ is proportional, $T \to \infty$ uniform. Multilingual models up-sample low-resource languages this way (mT5 used an exponent of 0.3, i.e. $T \approx 3.3$).
-- **Learned mixtures**: DoReMi (Xie et al., 2023) trains a small proxy with group distributionally robust optimisation to find domain weights that minimise worst-case excess loss, then trains the large model with them. Online methods adapt weights during training based on per-domain loss reduction.
-- **Repetition budgets**: under data constraints, repeating data up to about 4 epochs is nearly as good as new data for LLM pretraining, with rapidly diminishing value afterwards (Muennighoff et al., 2023). Up-sampling a small high-quality source 20 times is memorisation, not emphasis.
+**The idea in one sentence.** When the data is not one distribution but many (sources, languages, surfaces, tasks), the mixture weights are hyperparameters with large effects.
+
+**Building intuition.** Suppose you have three languages with 900M, 90M and 10M tokens. Sampling in proportion gives the smallest language 1% of training, and the model barely learns it. Sampling uniformly gives it a third, and you repeat its 10M tokens many times over. The right answer is in between.
+
+- **Temperature sampling**: sample source $i$ with probability $p_i \propto n_i^{1/T}$, where $n_i$ is the source size and $T$ the temperature; $T = 1$ is proportional, $T \to \infty$ uniform. Multilingual models up-sample low-resource languages this way (mT5 used an exponent of 0.3, i.e. $T \approx 3.3$). In the example above, exponent 0.3 gives weights of about 0.57, 0.28 and 0.15 instead of 0.90, 0.09 and 0.01.
+- **Learned mixtures**: DoReMi (Xie et al., 2023) trains a small proxy with group distributionally robust optimisation (optimising for the worst-off domain) to find domain weights that minimise worst-case excess loss, then trains the large model with them. Online methods adapt weights during training based on per-domain loss reduction.
+- **Repetition budgets**: under data constraints, repeating data up to about 4 epochs is nearly as good as new data for LLM pretraining, with rapidly diminishing value afterwards (Muennighoff et al., 2023). Up-sampling a small high-quality source 20 times is memorisation, not emphasis. Check the example: if the model trains on 1B tokens in total, a 0.15 weight draws 150M tokens from the 10M-token source, about 15 epochs, well past the budget.
 - **Quality filtering**: classifier-based (train a classifier for "looks like reference data"), perplexity-based (score with a model trained on clean data), heuristic (length, symbol ratios, language ID). Each filter encodes a definition of quality and silently removes dialects, domains or demographics that do not match the reference.
 
-For recommendation and ads, "mixing" means surfaces (home feed, search, notifications), traffic types (organic, exploration, paid), and time. A shared model trained proportionally on traffic will be dominated by the biggest surface; up-weighting the small surface is a product decision, not just an ML one.
+**Recommendation and ads.** Here "mixing" means surfaces (home feed, search, notifications), traffic types (organic, exploration, paid), and time. A shared model trained proportionally on traffic will be dominated by the biggest surface; up-weighting the small surface is a product decision, not just an ML one.
 
-### Sampling strategies for training sets
+### 13. Sampling strategies for training sets
+
+**The idea in one sentence.** How you sample and weight examples changes what the model learns, so every sampling choice must be either corrected for or made deliberately.
 
 **Negative downsampling for CTR.** With CTR around 1%, keeping all negatives wastes compute. Keep negatives with rate $w$ (e.g. 0.1); the model then predicts $p'$ on a reweighted distribution. Odds scale by $1/w$, so recalibrate:
 
@@ -250,35 +517,87 @@ $$
 p = \frac{p'}{p' + (1 - p')/w}.
 $$
 
+Here $p'$ is the model's prediction trained on downsampled data and $p$ the corrected probability on the real distribution. Worked example: a true CTR of 1% has odds $0.0101$; downsampling negatives by $w = 0.1$ multiplies odds by 10, so the model predicts $p' \approx 0.0917$. Correcting gives $0.0917 / (0.0917 + 0.9083/0.1) = 0.0917/9.175 \approx 0.010$, back to 1%.
+
 Alternatively weight kept negatives by $1/w$ in the loss. He et al. (2014) reported negligible loss from aggressive downsampling with this correction. See [CTR prediction](./11_ctr_prediction.md).
 
 **Stratification.** For evaluation and human labelling, sample stratified by slice (query frequency band, locale, category, new versus returning users), then reweight to the population for headline metrics. Head queries dominate random samples; the tail is where models differ.
 
 **Negatives for retrieval.** In-batch, uniform corpus, and mined hard negatives, with false-negative control; see [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md).
 
-**Recency weighting.** Weight an example of age $\Delta t$ by $w = \exp(-\Delta t \ln 2 / h)$ for half-life $h$. Shorter half-lives track drift but reduce effective sample size,
+**Recency weighting.** Weight an example of age $\Delta t$ by $w = \exp(-\Delta t \ln 2 / h)$ for half-life $h$; an example $h$ days old gets weight 0.5, one $2h$ days old gets 0.25. Shorter half-lives track drift but reduce effective sample size,
 
 $$
 n_{\text{eff}} = \frac{(\sum_i w_i)^2}{\sum_i w_i^2},
 $$
 
-so tune $h$ by backtesting on future windows. The alternative is a sliding window plus incremental training, which gives a hard cut-off and a simpler pipeline.
+where $w_i$ is example $i$'s weight. For four examples weighted 1, 0.5, 0.25 and 0.125, $n_{\text{eff}} = 1.875^2 / 1.328 \approx 2.6$: four examples carry the statistical information of fewer than three. Tune $h$ by backtesting on future windows. The alternative is a sliding window plus incremental training, which gives a hard cut-off and a simpler pipeline.
 
 **Per-user caps.** Heavy users and bots generate disproportionate events; cap examples per user per day so the model does not learn a few hundred power users.
 
-### Data contracts, validation, versioning and lineage
+| Technique | What it changes | Correction needed |
+|---|---|---|
+| Negative downsampling | Class balance | Recalibrate odds or reweight by 1/w |
+| Stratified sampling | Slice coverage | Reweight to population for headline metrics |
+| Recency weighting | Emphasis on fresh data | Watch effective sample size |
+| Per-user caps | Influence of heavy users and bots | Usually none, a deliberate choice |
 
-A **data contract** is an agreement between producer and consumer: schema (names, types, nullability), semantics (what "click" means, which events are deduplicated, time zone), SLAs (freshness, completeness), owners and a change process. Most data incidents are semantic changes with no schema change: a client starts firing an impression on load instead of on view, and CTR halves with no error anywhere.
+### 14. Data contracts, validation, versioning and lineage
+
+**The idea in one sentence.** Treat datasets like APIs: agree what they mean, check them automatically before use, snapshot them immutably, and record where every byte came from.
+
+**Data contracts.** A **data contract** is an agreement between producer and consumer: schema (names, types, nullability), semantics (what "click" means, which events are deduplicated, time zone), SLAs (freshness, completeness), owners and a change process. Most data incidents are semantic changes with no schema change: a client starts firing an impression on load instead of on view, and CTR halves with no error anywhere. Every column still has the right type; only the meaning changed.
 
 **Validation checks**, run before training and before promotion: schema conformance; null and default rates per feature; categorical vocabulary changes; distribution drift versus a reference window (population stability index, KL, or quantile shift); label rate and label delay; join-key match rates; row counts by partition and by slice; train-serving skew on a logged sample. Tie checks to actions: block the training run, alert, or annotate. See [Production ML systems](./22_production_ml_systems.md).
 
-**Versioning and lineage.** Every training set is an immutable, addressable snapshot (dataset id, partition range, filters, sampling seeds, code version, label-source versions, guideline versions). Lineage is the graph from raw logs through features and labels to dataset to model to deployment, so that you can answer within minutes: which models consumed events from the broken client release, and what must be retrained? Point-in-time correctness (features as of the event time, never later) prevents leakage; label windows (conversions within 7 days of the click) must close before an example is final.
+**Versioning and lineage.** Every training set is an immutable, addressable snapshot (dataset id, partition range, filters, sampling seeds, code version, label-source versions, guideline versions). Lineage is the graph from raw logs through features and labels to dataset to model to deployment, so that you can answer within minutes: which models consumed events from the broken client release, and what must be retrained?
 
-### Privacy-preserving data use
+```mermaid
+flowchart LR
+    A[Raw logs] --> B[Features]
+    A --> C[Labels]
+    G[Guideline version] --> C
+    B --> D[Dataset snapshot]
+    C --> D
+    D --> E[Model]
+    E --> F[Deployment]
+```
 
-Principles that survive across jurisdictions: **consent and purpose limitation** (use data only for purposes users agreed to; personalisation consent is not ad-targeting consent), **minimisation** (collect and retain only what the model needs; aggregate or hash where raw is unnecessary), **retention limits** (raw logs expire; derived datasets inherit the shortest retention of their inputs), and **deletion** (honouring erasure requests in raw data, derived data and, where required, models).
+Two correctness rules complete the picture. Point-in-time correctness (features as of the event time, never later) prevents leakage. Label windows (conversions within 7 days of the click) must close before an example is final; otherwise recent examples look falsely negative.
 
-In labelling, minimisation means stripping or masking PII before items reach annotators or external LLM APIs, contractual and technical controls on vendors, and access logging. For models, deletion can be handled by retraining on a schedule from retention-compliant data, by sharded training that limits retraining scope (SISA, Bourtoule et al., 2021), or by approximate unlearning, whose guarantees are weaker and debated. Differential privacy (DP-SGD) bounds what a model can reveal about any individual at a utility cost that is acceptable for large aggregate models and painful for sparse ID embeddings. Legal requirements vary; the engineering requirement is constant: lineage good enough to know where a user's data went.
+### 15. Privacy-preserving data use
+
+**The idea in one sentence.** Use personal data only for agreed purposes, keep as little as possible for as short as possible, and be able to find and delete it everywhere it went.
+
+**Principles that survive across jurisdictions.**
+
+- **Consent and purpose limitation**: use data only for purposes users agreed to; personalisation consent is not ad-targeting consent.
+- **Minimisation**: collect and retain only what the model needs; aggregate or hash where raw is unnecessary.
+- **Retention limits**: raw logs expire; derived datasets inherit the shortest retention of their inputs. A feature table built from 30-day logs and 1-year logs must expire at 30 days.
+- **Deletion**: honouring erasure requests in raw data, derived data and, where required, models.
+
+**In labelling**, minimisation means stripping or masking PII (personally identifiable information) before items reach annotators or external LLM APIs, contractual and technical controls on vendors, and access logging.
+
+**In models**, deletion can be handled in three ways, compared below.
+
+| Approach | How it works | Trade-off |
+|---|---|---|
+| Scheduled retraining | Retrain from retention-compliant data | Simple, but deletion waits for the next cycle |
+| Sharded training, SISA (Bourtoule et al., 2021) | Train on shards, retrain only the affected shard | Limits retraining scope, some accuracy cost |
+| Approximate unlearning | Edit weights to remove influence | Guarantees weaker and debated |
+
+Differential privacy (DP-SGD, which clips per-example gradients and adds noise) bounds what a model can reveal about any individual at a utility cost that is acceptable for large aggregate models and painful for sparse ID embeddings, where each embedding row is learned from few users. Legal requirements vary; the engineering requirement is constant: lineage good enough to know where a user's data went.
+
+### Key takeaways
+
+- Measure whether data or modelling is the bottleneck with a learning curve $a + b n^{-\alpha}$; label noise sits in the floor $a$ and no amount of same-kind data removes it.
+- Every label source has a characteristic bias; clicks measure exposure times relevance, and more of the same source never fixes its bias.
+- Symmetric noise preserves ranking but destroys calibration; test-label noise compresses measured gains by $1 - 2\eta$ and asymmetric noise can reverse them.
+- Forward correction, robust losses such as GCE, co-teaching and confident learning all help, but each risks discarding hard clean tail examples; flagged labels go to humans, not the bin.
+- Run annotation as a production system: versioned guidelines, blind gold, redundancy, adjudication, kappa or alpha as the ceiling on offline metrics, and Dawid-Skene instead of majority vote.
+- Weak supervision, active learning, LLM judges and synthetic queries all cut labelling cost; each needs a human-labelled, randomly sampled test set it never touched.
+- Dedup across splits first, value data with retrain-confirmed hypotheses, and treat mixture weights, downsampling and recency weighting as hyperparameters that need correction or deliberate product choices.
+- Data contracts, validation, immutable snapshots and lineage, plus privacy rules on purpose, retention and deletion, are what make all of the above trustworthy in production.
 
 ## Question bank
 

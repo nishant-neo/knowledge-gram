@@ -29,9 +29,15 @@ The plateau we see most often is candidates who treat latency as a single number
 
 ## Primer: what you must own
 
+This primer covers how trained models are actually served: where the milliseconds go in a ranking request, how batching and queueing trade latency for throughput, when CPUs or GPUs win, and how quantisation, pruning, distillation and modern LLM serving tricks cut cost. It moves from the shape of a single request, through hardware reasoning (the roofline model), to compression techniques, then to LLM-specific serving, and finally to fleet-level concerns: tail latency, graceful degradation, cost per 1K queries and what "GPU utilisation" really means. Each section starts with the idea in one sentence, builds intuition with a small worked example, and only then introduces formulas, with every symbol defined where it appears. Most interview questions in this chapter reduce to a back-of-the-envelope calculation from one of these sections, so the worked numbers are worth redoing by hand.
+
 ### 1. Latency anatomy of a ranking service
 
-A typical recommendation or search ranking request looks like this:
+**The idea in one sentence.** A ranking request is a pipeline of network calls, feature lookups and model calls, and the end-to-end latency is decided by its slowest path, which is usually not the model.
+
+**Building intuition.** Think of a restaurant order. The chef (the model) cooks quickly, but the order also waits for ingredients from several suppliers (the feature store and retrieval shards), for a waiter to carry plates (serialisation and network), and for a manager to check the bill (business rules). If one supplier is late, the whole order is late, no matter how fast the chef is.
+
+A typical recommendation or search ranking request looks like this. The diagram shows the stages from the frontend call to the final blended response.
 
 ```mermaid
 flowchart LR
@@ -46,70 +52,238 @@ flowchart LR
   H --> A
 ```
 
-A realistic p99 budget for a 150 ms ranking stage might break down as: retrieval fan-out 30-40 ms, feature fetch 25-40 ms (often the largest and the most variable, because it fans out to a feature store for hundreds of candidates), model inference 15-30 ms, serialisation and network 10-20 ms, business logic 5 ms, and the remainder queueing. Three observations do most of the work in interviews:
+A **fan-out** is a call that is sent to many backends at once (for example many retrieval shards), with the results merged afterwards. **p99** is the 99th-percentile latency: 99% of requests finish faster than this value.
+
+A realistic p99 budget for a 150 ms ranking stage might break down as follows.
+
+| Stage | Typical p99 share | Notes |
+| --- | --- | --- |
+| Retrieval fan-out | 30-40 ms | Many shards, tail-sensitive |
+| Feature fetch | 25-40 ms | Often the largest and most variable: fans out to a feature store for hundreds of candidates |
+| Model inference | 15-30 ms | Usually not the long pole |
+| Serialisation and network | 10-20 ms | CPU time on both sides |
+| Business logic | 5 ms | Rules, blending, filtering |
+| Queueing | the remainder | Waiting for threads or accelerators |
+
+**A small worked example.** Take mid-range values: retrieval 35 ms, feature fetch 35 ms, model 25 ms, serialisation 15 ms and business logic 5 ms. If these run one after another, they add to $35 + 35 + 25 + 15 + 5 = 115$ ms, leaving 35 ms of the 150 ms budget for queueing. Now suppose a team makes the model 30% faster. That saves $0.3 \times 25 = 7.5$ ms on the median. But if the p99 is driven by a feature-fetch shard that occasionally takes 80 ms, the request p99 barely moves, because the slow request was slow for a reason that the model change did not touch.
+
+**Three observations that do most of the work in interviews.**
 
 1. **The model is rarely the long pole at p99.** Feature fetch and fan-out tail latencies usually are. Optimising the model by 30% may not move end-to-end p99 at all.
-2. **Serialisation is not free.** Moving 500 candidates by 300 features as protobuf can cost several milliseconds of CPU on each side. Columnar or zero-copy formats and keeping features co-located with the model reduce this.
-3. **Latencies along a critical path add; latencies in parallel take the max.** Fan-outs therefore convert per-shard tails into request-level medians (Section 9).
+2. **Serialisation is not free.** Moving 500 candidates by 300 features as protobuf means encoding and decoding 150,000 values, which can cost several milliseconds of CPU on each side. Columnar or zero-copy formats (formats the receiver can read without copying or parsing each field) and keeping features co-located with the model reduce this.
+3. **Latencies along a critical path add; latencies in parallel take the max.** If two independent calls take 35 ms and 30 ms and run in parallel, the pair costs 35 ms, not 65 ms. The flip side is that a fan-out to many shards waits for the slowest one, so fan-outs convert per-shard tails into request-level medians (Section 10).
 
-User-side computation (user tower, sequence encoder) should run once per request and be broadcast to all candidates; item-side computation that does not depend on the user should be precomputed and cached. Candidates who restructure the computation graph this way often save more than any compression technique.
+**Restructure the computation before compressing it.** Some work depends only on the user, and some only on the item. User-side computation (the user tower, a sequence encoder over the user's history) should run once per request and be broadcast to all candidates, rather than recomputed 500 times. Item-side computation that does not depend on the user should be precomputed offline and cached. The diagram below contrasts the naive and restructured graphs.
+
+```mermaid
+flowchart TD
+  subgraph Naive
+    N1[For each of 500 candidates] --> N2[Run user tower]
+    N1 --> N3[Run item tower]
+    N2 --> N4[Score pair]
+    N3 --> N4
+  end
+  subgraph Restructured
+    R1[Run user tower once] --> R4[Broadcast to all candidates]
+    R2[Item tower precomputed offline] --> R3[Read from cache]
+    R4 --> R5[Score 500 pairs in one batch]
+    R3 --> R5
+  end
+```
+
+Candidates who restructure the computation graph this way often save more than any compression technique.
+
+**Why it matters in practice.** Before proposing quantisation or a new GPU type, ask where the p99 actually goes. A latency breakdown by stage, at the tail and not just the mean, is the first artefact a Staff engineer should ask for.
 
 ### 2. Throughput, latency and batching
 
-**Little's law**: in steady state, mean concurrency $L$ equals arrival rate $\lambda$ times mean time in system $W$:
+**The idea in one sentence.** Batching amortises fixed per-call overhead to raise throughput, queueing theory tells you what that costs in latency, and together they explain why serving fleets deliberately run half-empty.
+
+**Building intuition: Little's law.** A coffee shop that serves 2 customers per minute, where each customer spends 5 minutes inside, has on average 10 customers inside at any moment. The same accounting holds for servers. **Little's law** says that in steady state, mean concurrency $L$ equals arrival rate $\lambda$ times mean time in system $W$:
 
 $$
 L = \lambda W
 $$
 
-At 2,000 QPS and 50 ms per request, 100 requests are in flight on average; this sizes thread pools, connection pools and GPU queue depth.
+Here $L$ is the average number of requests in flight, $\lambda$ is the arrival rate in requests per second, and $W$ is the average time each request spends in the system, in seconds.
 
-**Why batching helps.** Accelerators have a fixed overhead per launch (kernel launch, weight reads) and near-linear marginal cost per item until compute saturates. If a batch of size $b$ takes $S(b) \approx a + c\,b$, throughput is $b/(a + c\,b)$, which approaches $1/c$ as $b$ grows. For small models on GPU, $a$ dominates at $b=1$, so batching can increase throughput 10-50x.
+At 2,000 QPS and 50 ms per request, $L = 2{,}000 \times 0.05 = 100$ requests are in flight on average. This number sizes thread pools, connection pools and GPU queue depth: a pool of 50 threads would force half the requests to wait.
 
-**Dynamic batching** collects requests until either a maximum batch size $B_{\max}$ or a maximum wait $T_{\max}$ is reached. With Poisson arrivals at rate $\lambda$, the expected batch formed under the timeout is about $\min(B_{\max}, 1 + \lambda T_{\max})$, and every request pays up to $T_{\max}$ extra queueing plus the batch service time. Rules of thumb:
+**Why batching helps.** Accelerators have a fixed overhead per launch (kernel launch, reading the weights from memory) and a near-linear marginal cost per item until compute saturates. Model the service time of a batch of size $b$ as:
+
+$$
+S(b) \approx a + c\,b
+$$
+
+Here $a$ is the fixed overhead per batch and $c$ is the extra time per item. Throughput is then $b/(a + c\,b)$ items per second, which approaches $1/c$ as $b$ grows.
+
+**A worked example.** Suppose $a = 4$ ms and $c = 0.1$ ms.
+
+| Batch size $b$ | Service time $S(b)$ | Throughput |
+| --- | --- | --- |
+| 1 | 4.1 ms | about 244 items/s |
+| 32 | 7.2 ms | about 4,444 items/s |
+| 256 | 29.6 ms | about 8,649 items/s |
+| very large | dominated by $c\,b$ | approaches 10,000 items/s |
+
+Going from batch 1 to batch 256 raises throughput about 35x, while the time for each batch rises about 7x. For small models on GPU, $a$ dominates at $b = 1$, so batching can increase throughput 10-50x.
+
+**Dynamic batching.** Requests arrive one at a time, so the server must decide how long to wait to form a batch. **Dynamic batching** collects requests until either a maximum batch size $B_{\max}$ or a maximum wait $T_{\max}$ is reached, whichever comes first. The diagram shows the decision loop.
+
+```mermaid
+flowchart LR
+  A[Request arrives] --> B[Add to open batch]
+  B --> C[Batch size reached max]
+  C -->|yes| E[Launch batch on accelerator]
+  C -->|no| D[Oldest request waited max time]
+  D -->|yes| E
+  D -->|no| F[Wait for next request]
+  F --> A
+  E --> G[Return results to each caller]
+```
+
+With Poisson arrivals (independent random arrivals at a steady average rate $\lambda$), the expected batch formed under the timeout is about:
+
+$$
+\mathbb{E}[\text{batch}] \approx \min\left(B_{\max},\; 1 + \lambda T_{\max}\right)
+$$
+
+Here the 1 is the request that opened the batch, and $\lambda T_{\max}$ is how many more arrive during the wait. Every request pays up to $T_{\max}$ extra queueing plus the batch service time. For example, at $\lambda = 2{,}000$ requests/s and $T_{\max} = 3$ ms, the expected batch is $1 + 2{,}000 \times 0.003 = 7$, well under a $B_{\max}$ of 32, so the timeout, not the size cap, decides when batches launch.
+
+Rules of thumb:
 
 - Set $T_{\max}$ to a small fraction of the latency budget (for example 2-5 ms for a 30 ms model budget).
-- Choose $B_{\max}$ near the knee of the throughput curve, where doubling batch no longer increases throughput much but does increase service time.
+- Choose $B_{\max}$ near the knee of the throughput curve, where doubling the batch no longer increases throughput much but does increase service time. In the table above, going from 32 to 256 only doubles throughput but quadruples service time.
 - Ranking requests are already batches (hundreds of candidates). Cross-request batching matters most for small per-request work, such as query encoders.
 
-**Utilisation and queueing.** In an M/M/1 approximation the mean time in system is $W = \frac{1}{\mu - \lambda} = \frac{1/\mu}{1-\rho}$ with utilisation $\rho = \lambda/\mu$. Waiting time blows up as $\rho \to 1$; tail latency blows up earlier. This is why latency-sensitive serving fleets run at 40-60% average utilisation, and why "the GPUs are only 50% utilised" is not automatically waste.
+**Utilisation and queueing.** **Utilisation** is the fraction of time the server is busy. In an M/M/1 approximation (one server, random arrivals, random service times), the mean time in system is:
+
+$$
+W = \frac{1}{\mu - \lambda} = \frac{1/\mu}{1-\rho}, \qquad \rho = \lambda/\mu
+$$
+
+Here $\mu$ is the service rate (requests per second the server can complete when busy), $\lambda$ is the arrival rate, $1/\mu$ is the bare service time, and $\rho$ is utilisation.
+
+Take a server with a 1 ms service time, so $\mu = 1{,}000$ per second.
+
+| Utilisation $\rho$ | Mean time in system $W$ | Multiple of bare service time |
+| --- | --- | --- |
+| 0.5 | 2 ms | 2x |
+| 0.9 | 10 ms | 10x |
+| 0.95 | 20 ms | 20x |
+| 0.99 | 100 ms | 100x |
+
+Waiting time blows up as $\rho \to 1$; tail latency blows up earlier, because the tail is where queues are longest. This is why latency-sensitive serving fleets run at 40-60% average utilisation, and why "the GPUs are only 50% utilised" is not automatically waste.
+
+**A common confusion.** Throughput and latency are not opposites you trade one-for-one. Up to the knee, batching raises throughput a lot for a small latency cost. Past the knee, and especially as utilisation approaches 1, you gain little throughput and pay heavily in tail latency.
 
 ### 3. CPU versus GPU serving for recommendation
 
-Classic recommendation models (DLRM-style, Naumov et al., 2019) are dominated by sparse embedding lookups (memory capacity and random-access bandwidth) and comparatively small MLPs. For years, CPU serving was cheaper: embeddings live in large DRAM, MLPs at batch 500 run acceptably on AVX-512 or AMX, and there is no PCIe transfer. Studies of production recommendation inference (Gupta et al., 2020) found wide variation in where the time goes across model classes.
+**The idea in one sentence.** Recommendation models are a mix of memory-hungry embedding lookups and compute-hungry dense layers, and whichever part dominates decides whether CPUs or GPUs serve them more cheaply.
 
-The calculus shifts toward GPUs when:
+**Building intuition.** A classic recommendation model is like a huge library plus a small calculator. The library is the **embedding tables**: one learned vector per user, item, category and so on, often hundreds of gigabytes, read at random positions. The calculator is the **dense part**: a few MLP layers (multi-layer perceptrons, stacks of matrix multiplies) that combine those vectors into a score. CPUs come with large, cheap DRAM, which suits the library. GPUs come with enormous matrix-multiply throughput but limited, expensive memory (HBM, high-bandwidth memory), which suits the calculator.
+
+Classic recommendation models (DLRM-style, Naumov et al., 2019) are dominated by sparse embedding lookups, which stress memory capacity and random-access bandwidth, and comparatively small MLPs. For years, CPU serving was cheaper:
+
+- Embeddings live in large DRAM.
+- MLPs at batch 500 (one request's candidates) run acceptably on AVX-512 or AMX (the vector and matrix instruction sets on modern Intel CPUs).
+- There is no PCIe transfer (the bus between host and GPU) to pay for.
+
+Studies of production recommendation inference (Gupta et al., 2020) found wide variation in where the time goes across model classes: some are dominated by embeddings, others by MLPs or attention.
+
+**When the calculus shifts toward GPUs.**
 
 - The dense part grows: sequence transformers over user histories, large cross networks, multi-task towers with many experts.
-- Candidates per request grow (thousands), making large batched matmuls natural.
-- Embedding tables fit in GPU memory after quantisation or with hot-row caching.
+- Candidates per request grow (thousands), making large batched matrix multiplies natural.
+- Embedding tables fit in GPU memory after quantisation (Sections 4 and 6) or with hot-row caching (Section 4).
 
-Hybrid designs are common: embeddings on CPU hosts or a parameter server tier, dense compute on GPUs, or hot embeddings cached in GPU HBM with cold rows fetched from host memory. The honest answer in an interview is "measure cost per 1K requests at the p99 SLO on both," since CPU serving often wins for small models and GPUs win decisively for transformer-heavy rankers.
+**Hybrid designs are common.** The diagram shows a typical split: embeddings on CPU hosts or a parameter server tier (a fleet of machines that only stores and serves parameters), dense compute on GPUs, and a cache of hot embeddings in GPU HBM with cold rows fetched from host memory.
+
+```mermaid
+flowchart LR
+  A[Request with 500 candidates] --> B[Hot embedding cache in GPU HBM]
+  B -->|hit| D[Dense towers on GPU]
+  B -->|miss| C[Cold rows on CPU host or parameter server]
+  C --> D
+  D --> E[Scores]
+```
+
+**A worked example: deciding by cost per 1K requests.** Suppose a CPU instance costs USD 2 per hour and sustains 400 QPS at the p99 SLO, and a GPU instance costs USD 10 per hour and sustains 3,000 QPS at the same SLO. Ignoring utilisation for now (Section 12 adds it back), cost per 1K requests is $1{,}000 \times C_{\text{hour}} / (3{,}600 \times \text{QPS})$:
+
+- CPU: $1{,}000 \times 2 / (3{,}600 \times 400) \approx$ USD 0.00139.
+- GPU: $1{,}000 \times 10 / (3{,}600 \times 3{,}000) \approx$ USD 0.00093.
+
+Here the GPU wins by about a third. But if the model were small and the GPU only reached 1,500 QPS before host-side work saturated, its cost would be about USD 0.00185 and the CPU would win. The answer depends on measured QPS at the SLO, not on peak FLOPs.
+
+**The honest interview answer.** "Measure cost per 1K requests at the p99 SLO on both." CPU serving often wins for small models, and GPUs win decisively for transformer-heavy rankers.
 
 ### 4. Embedding serving and caching
 
-Embedding tables dominate model size: $10^9$ rows at 128 dimensions in FP32 is 512 GB. Levers:
+**The idea in one sentence.** Embedding tables are the bulk of a recommendation model's size, so most serving wins come from storing them in fewer bytes, keeping the popular rows close at hand, and avoiding online computation altogether.
 
-- **Row-wise quantisation.** INT8 per row with an FP16 or FP32 scale and offset: $128 + 8 = 136$ bytes per row instead of 512, about 3.8x smaller, typically with negligible quality loss. INT4 row-wise ($64 + 8$ bytes) is often viable for long-tail rows. Quality is usually more sensitive to quantising hot rows.
-- **Caching hot rows.** Access frequencies are roughly Zipfian. For Zipf exponent near 1 over $N$ rows, caching the top $k$ gives hit rate about $H_k/H_N \approx \ln k/\ln N$. With $N = 10^9$ and $k = 10^7$ (1% of rows), the hit rate is about $16.1/20.7 \approx 78\%$; real distributions are often more skewed, giving 90%+.
-- **Sharding.** Table-wise, row-wise or column-wise sharding across hosts; the lookup becomes a distributed fan-out, inheriting tail-latency issues.
-- **Precomputation.** For two-tower retrieval, item embeddings are precomputed and indexed; only the query tower runs online.
-- **Pruning and hashing.** Drop rows with too few occurrences, use hashing tricks or mixed-dimension embeddings for the tail.
+**Building intuition.** Embedding tables dominate model size: $10^9$ rows at 128 dimensions in FP32 (4 bytes per number) is $10^9 \times 128 \times 4 = 512$ GB. That does not fit on any single GPU and barely fits in a large server's DRAM. Fortunately, access is very uneven: a small fraction of users and items receive most of the traffic. That unevenness is what caching exploits.
+
+**The levers.**
+
+- **Row-wise quantisation.** Store each row as INT8 with its own FP16 or FP32 scale and offset. A 128-dimensional row then costs $128 + 8 = 136$ bytes instead of 512, about 3.8x smaller, typically with negligible quality loss. For the full table above, that is 136 GB instead of 512 GB. INT4 row-wise ($64 + 8 = 72$ bytes per row) is often viable for long-tail rows. Quality is usually more sensitive to quantising hot rows, because they are read on most requests.
+- **Caching hot rows.** Access frequencies are roughly Zipfian (the $r$-th most popular row is accessed in proportion to $1/r^s$ for some exponent $s$).
+- **Sharding.** Split tables across hosts: table-wise (each host owns whole tables), row-wise (each host owns a range of rows) or column-wise (each host owns some of the dimensions). The lookup becomes a distributed fan-out, inheriting tail-latency issues (Section 10).
+- **Precomputation.** For two-tower retrieval, item embeddings are precomputed and indexed; only the query tower runs online. See [Chapter 7](./07_ann_search_and_vector_indexing.md) for the index side.
+- **Pruning and hashing.** Drop rows with too few occurrences, and use hashing tricks (several IDs share one row) or mixed-dimension embeddings (fewer dimensions for rare IDs) for the tail.
+
+**A small worked example of row-wise INT8.** Suppose one row has minimum value $-0.5$ and maximum $0.7$. With 256 integer levels, the step (scale) is $1.2/255 \approx 0.0047$ and the offset is $-0.5$. The value $0.1$ is stored as $\mathrm{round}((0.1 + 0.5)/0.0047) = 128$ and read back as $-0.5 + 128 \times 0.0047 \approx 0.102$. The error of about 0.002 is small compared with the spread of the row, and each row gets its own scale, so a row with large values does not hurt the precision of a row with small ones.
+
+**The cache hit-rate formula.** For Zipf exponent near 1 over $N$ rows, caching the top $k$ rows gives a hit rate of about:
+
+$$
+\text{hit rate} \approx \frac{H_k}{H_N} \approx \frac{\ln k}{\ln N}
+$$
+
+Here $H_k = 1 + 1/2 + \dots + 1/k$ is the $k$-th harmonic number, the total access weight of the top $k$ rows, and $H_N$ is the total weight of all rows. Harmonic numbers grow like the natural log.
+
+With $N = 10^9$ and $k = 10^7$ (1% of rows), the hit rate is about $\ln 10^7 / \ln 10^9 \approx 16.1/20.7 \approx 78\%$. Real distributions are often more skewed (exponent above 1), giving 90%+. The striking point is that 1% of the rows serves roughly four out of five lookups, so a 5 GB cache (1% of 512 GB) in GPU HBM can absorb most of the traffic.
+
+The diagram shows how the levers stack from the full table down to what is actually read online.
+
+```mermaid
+flowchart TD
+  A[Full table: 1B rows FP32, 512 GB] --> B[Prune rare rows, hash the tail]
+  B --> C[Row-wise INT8 or INT4]
+  C --> D[Shard across hosts]
+  D --> E[Hot rows cached near the model]
+  E --> F[Online lookup: most hits served from cache]
+```
+
+**Why it matters in practice.** Before buying more memory, ask three questions: can the rows be smaller (quantisation, mixed dimensions), can fewer rows be stored (pruning, hashing), and can fewer rows be fetched remotely (caching, precomputation)?
 
 ### 5. Roofline reasoning
 
-A kernel with $F$ floating-point operations that moves $Q$ bytes from memory has **arithmetic intensity** $I = F/Q$ (FLOPs per byte). Achievable performance is
+**The idea in one sentence.** A kernel is limited either by how fast the chip can do arithmetic or by how fast it can move bytes from memory, and the ratio of FLOPs to bytes tells you which.
+
+**Building intuition.** Picture a kitchen with a very fast chef and a slow delivery van. If each dish needs lots of chopping per ingredient (a complicated recipe), the chef is the bottleneck. If each dish needs only a quick stir per ingredient, the chef waits for the van. Accelerators are the same: tensor cores are the chef, and memory bandwidth is the van.
+
+A kernel (one GPU operation, such as a matrix multiply) with $F$ floating-point operations that moves $Q$ bytes from memory has **arithmetic intensity**:
+
+$$
+I = F/Q
+$$
+
+Here $I$ is measured in FLOPs per byte. Achievable performance is bounded by the **roofline** (Williams et al., 2009):
 
 $$
 P \le \min\left(P_{\text{peak}},\; I \cdot B_{\text{mem}}\right)
 $$
 
-(Williams et al., 2009). The ridge point $I^* = P_{\text{peak}}/B_{\text{mem}}$ separates memory-bound ($I < I^*$) from compute-bound kernels. Approximate numbers (dense, no sparsity):
+Here $P$ is achieved FLOPs per second, $P_{\text{peak}}$ is the chip's peak compute rate, and $B_{\text{mem}}$ is memory bandwidth in bytes per second. The ridge point $I^* = P_{\text{peak}}/B_{\text{mem}}$ separates memory-bound kernels ($I < I^*$, the van is the limit) from compute-bound kernels ($I > I^*$, the chef is the limit).
+
+Approximate numbers (dense, no sparsity):
 
 | Accelerator | BF16 peak | HBM bandwidth | Ridge point |
 |---|---|---|---|
 | A100 80GB SXM | ~312 TFLOPS | ~2.0 TB/s | ~150 FLOP/byte |
 | H100 SXM | ~990 TFLOPS | ~3.35 TB/s | ~295 FLOP/byte |
+
+For the H100, $990 \times 10^{12} / (3.35 \times 10^{12}) \approx 295$: a kernel must do about 295 FLOPs for every byte it reads to keep the tensor cores busy.
 
 **Matrix multiply.** For $Y = XW$ with $X \in \mathbb{R}^{M\times K}$ and $W \in \mathbb{R}^{K \times N}$ in 2-byte types:
 
@@ -117,21 +291,47 @@ $$
 I = \frac{2MKN}{2(MK + KN + MN)}
 $$
 
-When $M$ is small (decode, batch size $b$ tokens) and $K = N = d \gg b$, $I \approx \frac{2bd^2}{2d^2} = b$. So **decode arithmetic intensity is roughly the batch size**. On an H100, you need about 300 concurrent sequences before the linear layers become compute-bound — and attention over the KV cache stays memory-bound regardless, because each sequence reads its own cache.
+Here $M$ is the number of rows of the input (tokens or examples in the batch), $K$ is the input width, and $N$ is the output width. The numerator counts one multiply and one add per output element per input element. The denominator counts the bytes of $X$, $W$ and $Y$ at 2 bytes each.
 
-**Worked example: decode for an 8B model** (32 layers, grouped-query attention with 8 KV heads of dimension 128, BF16):
+**Step by step for decode.** During LLM decode, each sequence contributes one new token per step, so $M = b$, the batch size. Let $K = N = d$, the model width, with $d \gg b$.
 
-- Weights: about 16 GB, read once per decode step regardless of batch.
-- KV cache per token: $2 \times 32 \times 8 \times 128 \times 2 = 131{,}072$ bytes, about 128 KB.
+1. The numerator is $2bd^2$.
+2. In the denominator, $KN = d^2$ dwarfs $MK = bd$ and $MN = bd$, so it is about $2d^2$.
+3. Therefore $I \approx \frac{2bd^2}{2d^2} = b$.
+
+So **decode arithmetic intensity is roughly the batch size**. For a concrete check, with $d = 4{,}096$ and $b = 64$ the exact formula gives $64 \times 4{,}096 / (128 + 4{,}096) \approx 62$, close to 64. On an H100, you need about 300 concurrent sequences before the linear layers become compute-bound, and attention over the KV cache stays memory-bound regardless, because each sequence reads its own cache (there is no weight sharing across the batch to amortise).
+
+**Worked example: decode for an 8B model** (32 layers, grouped-query attention with 8 KV heads of dimension 128, BF16). Grouped-query attention lets several query heads share one key/value head, shrinking the cache.
+
+- Weights: about 16 GB (8 billion parameters at 2 bytes), read once per decode step regardless of batch.
+- KV cache per token: $2 \times 32 \times 8 \times 128 \times 2 = 131{,}072$ bytes, about 128 KB. The factors are keys and values, layers, KV heads, head dimension, and bytes per element.
 - Batch 64 sequences at 4K context each: $64 \times 4{,}096 \times 128\text{ KB} \approx 32$ GB of KV cache, also read every step.
 - Bytes per step: about 48 GB. At 3.35 TB/s: at least about 14 ms per step.
 - FLOPs per step: about $2 \times 8\times10^9 \times 64 \approx 10^{12}$, about 1 ms at peak.
 
-The step is memory-bound by more than an order of magnitude, and the KV cache, not the weights, dominates at long context. Throughput is about $64/0.014 \approx 4{,}500$ tokens/s per GPU at best. This single calculation motivates grouped-query attention, KV cache quantisation, paging, and speculative decoding.
+The step is memory-bound by more than an order of magnitude, and the KV cache, not the weights, dominates at long context. Throughput is about $64/0.014 \approx 4{,}500$ tokens/s per GPU at best. This single calculation motivates grouped-query attention, KV cache quantisation, paging, and speculative decoding (Sections 6, 8 and 9).
 
 **Prefill** processes the whole prompt at once: $M$ equals the prompt length (thousands), so intensity is high and prefill is compute-bound. Prefill determines time to first token; decode determines time per output token.
 
+The diagram turns the roofline into a decision procedure.
+
+```mermaid
+flowchart TD
+  A[Count FLOPs and bytes moved] --> B[Arithmetic intensity I]
+  B --> C[Compare with ridge point of the chip]
+  C -->|I below ridge| D[Memory-bound]
+  C -->|I above ridge| E[Compute-bound]
+  D --> F[Move fewer bytes: quantise weights and KV cache, batch more, GQA, speculate]
+  E --> G[Do cheaper math: FP8 or INT8 tensor cores, sparsity, smaller model]
+```
+
+**A common confusion.** Faster tensor cores do nothing for a memory-bound kernel. Upgrading to a chip with 3x the FLOPs but 1.7x the bandwidth speeds up decode by roughly 1.7x, not 3x.
+
 ### 6. Quantisation
+
+**The idea in one sentence.** Quantisation stores numbers on a coarse integer or low-precision grid, which cuts bytes moved and can unlock faster math, at the cost of a rounding error that depends on how wide a range each scale must cover.
+
+**Building intuition.** Imagine measuring everyone in a room with a ruler marked only every 2 cm. Heights come out slightly off, but the errors are small. Now imagine the same ruler must also measure a 100 m tower in the same room, so the marks are spaced 1 m apart. Every person now rounds to 1 m or 2 m, and the error is huge. One outlier ruined the precision for everyone. That is the central story of quantisation.
 
 **Affine quantisation** maps a real tensor to integers:
 
@@ -139,12 +339,24 @@ $$
 x_q = \mathrm{clamp}\left(\mathrm{round}(x/s) + z,\; q_{\min},\; q_{\max}\right), \qquad \hat x = s\,(x_q - z)
 $$
 
-Symmetric quantisation sets $z = 0$ and $s = \max\lvert x\rvert / 127$ for INT8. Rounding error for step $s$ is approximately uniform with variance $s^2/12$, so a single outlier that inflates $\max\lvert x\rvert$ inflates error for every other value in the group. That is the entire story of granularity:
+Here $x$ is the original value, $s$ is the scale (the spacing between grid points), $z$ is the zero point (the integer that represents real 0), $q_{\min}$ and $q_{\max}$ are the integer limits (for example $-127$ and $127$ for symmetric INT8), $x_q$ is the stored integer, and $\hat x$ is the reconstructed value.
 
-- **Per-tensor**: one scale; cheap; fragile to outliers.
-- **Per-channel** (per output row of $W$): standard for weights.
-- **Per-group** (for example 128 consecutive weights share a scale): standard for INT4 weight-only LLM quantisation.
-- **Per-token** for activations: handles varying token magnitudes.
+**Symmetric quantisation** sets $z = 0$ and $s = \max\lvert x\rvert / 127$ for INT8. Rounding error for step $s$ is approximately uniform with variance $s^2/12$, so a single outlier that inflates $\max\lvert x\rvert$ inflates error for every other value in the group.
+
+**A worked example.** Take the values $(0.5, -1.0, 0.25, 2.0)$. The maximum magnitude is 2.0, so $s = 2.0/127 \approx 0.0157$. The value 0.5 becomes $\mathrm{round}(0.5/0.0157) = 32$, reconstructed as $32 \times 0.0157 \approx 0.504$: an error under 1%. The rounding standard deviation is $s/\sqrt{12} \approx 0.0045$.
+
+Now add one outlier, 50.0, to the same group. The scale becomes $50/127 \approx 0.394$. The value 0.5 becomes $\mathrm{round}(1.27) = 1$, reconstructed as 0.394, and 0.25 also becomes 1 and is reconstructed as 0.394. The rounding standard deviation jumps to about 0.114, 25x worse, for every value in the group.
+
+**Granularity: how many values share one scale.** Smaller groups isolate outliers, at the cost of storing more scales.
+
+| Granularity | What shares a scale | Typical use |
+| --- | --- | --- |
+| Per-tensor | The whole tensor | Cheap; fragile to outliers |
+| Per-channel | One output row of $W$ | Standard for weights |
+| Per-group | For example 128 consecutive weights | Standard for INT4 weight-only LLM quantisation |
+| Per-token | One token's activation vector | Handles varying token magnitudes in activations |
+
+The code below performs symmetric per-channel INT8 quantisation and measures the relative error.
 
 ```python
 import torch
@@ -164,93 +376,321 @@ rel_err = (dequantize(q, s) - w).norm() / w.norm()
 print(f"relative error: {rel_err:.4f}")
 ```
 
-**What each format buys.**
+**What each format buys.** The answer follows directly from the roofline in Section 5.
 
-- *Weight-only INT8/INT4* cuts weight bytes 2x/4x. For memory-bound decode, that is close to a 2x/4x speed-up of the weight-reading part; compute still happens in BF16 after on-the-fly dequantisation.
+- *Weight-only INT8/INT4* cuts weight bytes 2x/4x. For memory-bound decode, that is close to a 2x/4x speed-up of the weight-reading part; compute still happens in BF16 after on-the-fly dequantisation. For the 8B model of Section 5, the 16 GB of weights become about 8 GB (INT8) or 4 GB (INT4) plus scales.
 - *Weight-and-activation INT8 or FP8* also uses faster tensor-core math (2x peak over BF16 on H100), which matters for compute-bound prefill and large-batch ranking.
-- *FP8* (E4M3 for weights and activations, E5M2 more often for gradients; Micikevicius et al., 2022) has a floating exponent, so it tolerates dynamic range better than INT8 with a per-tensor scale.
+- *FP8* (E4M3 for weights and activations, E5M2 more often for gradients; Micikevicius et al., 2022) has a floating exponent, so it tolerates dynamic range better than INT8 with a per-tensor scale. E4M3 means 4 exponent bits and 3 mantissa bits (more precision); E5M2 means 5 exponent bits and 2 mantissa bits (more range).
 
-**Why LLM activations are hard.** Beyond a few billion parameters, transformers develop a small number of activation channels with magnitudes 10-100x larger than the rest (Dettmers et al., 2022, LLM.int8()). Per-tensor activation quantisation then crushes the normal channels. Responses:
+**Why LLM activations are hard.** Beyond a few billion parameters, transformers develop a small number of activation channels with magnitudes 10-100x larger than the rest (Dettmers et al., 2022, LLM.int8()). These are exactly the "100 m tower" of the ruler analogy: per-tensor activation quantisation then crushes the normal channels. Weights, by contrast, are well behaved. The methods below are different answers to the same outlier problem.
 
-- **LLM.int8()**: keep outlier feature dimensions in FP16 and quantise the rest — accurate but slower due to mixed computation.
-- **SmoothQuant** (Xiao et al., 2022): migrate difficulty from activations to weights with a per-channel scale $s_j$, using the identity $XW = (X\,\mathrm{diag}(s)^{-1})(\mathrm{diag}(s)\,W)$ and $s_j = \max\lvert X_j\rvert^{\alpha} / \max\lvert W_j\rvert^{1-\alpha}$ with $\alpha \approx 0.5$. Activations become smoother, weights absorb the scale, and both quantise well to INT8. The scale is folded into the preceding layer offline, so it is free at inference.
-- **GPTQ** (Frantar et al., 2022): weight-only, layer-wise. Minimise $\lVert WX - \hat W X\rVert_F^2$ over quantised $\hat W$ by quantising columns one at a time and updating the not-yet-quantised columns to compensate, using the inverse of the Hessian $H = 2XX^\top$ from a calibration set. This second-order error compensation is what makes 4-bit (and sometimes 3-bit) weights usable.
-- **AWQ** (Lin et al., 2023): a small fraction of weight channels matter disproportionately — those multiplied by large activations. Scale those channels up before quantisation (and the activations down correspondingly) so their relative rounding error shrinks; no backpropagation or reconstruction needed, and it generalises well across domains.
+- **LLM.int8()**: keep the outlier feature dimensions in FP16 and quantise the rest to INT8. It is accurate but slower, because the matrix multiply is split into a mixed-precision part and an integer part.
+- **SmoothQuant** (Xiao et al., 2022): migrate difficulty from activations to weights with a per-channel scale $s_j$. It uses the identity
 
-**KV cache quantisation** (INT8 or FP8 per head or per token) halves the dominant memory term of long-context decode; quality is usually robust at 8 bits and more delicate at 4.
+$$
+XW = \left(X\,\mathrm{diag}(s)^{-1}\right)\left(\mathrm{diag}(s)\,W\right), \qquad s_j = \frac{\max\lvert X_j\rvert^{\alpha}}{\max\lvert W_j\rvert^{1-\alpha}}
+$$
 
-**Recsys specifics.** For ranking models, embedding-table quantisation is the big win; MLP quantisation to INT8 is generally safe but must be validated on *calibration* (predicted CTR vs observed), not just AUC — a 1% shift in mean predicted CTR moves ad auction prices and spend.
+  Here $X_j$ is input channel $j$ of the activations, $W_j$ is the matching row of weights, $\mathrm{diag}(s)$ is a diagonal matrix of the per-channel scales, and $\alpha \approx 0.5$ controls how much difficulty moves. Activations become smoother, weights absorb the scale, and both quantise well to INT8. The scale is folded into the preceding layer offline, so it is free at inference. *Example:* if channel $j$ has $\max\lvert X_j\rvert = 100$ and $\max\lvert W_j\rvert = 0.1$, then with $\alpha = 0.5$, $s_j = \sqrt{100}/\sqrt{0.1} \approx 31.6$. The activation maximum becomes $100/31.6 \approx 3.16$ and the weight maximum becomes $0.1 \times 31.6 \approx 3.16$: the difficulty is now shared evenly.
+- **GPTQ** (Frantar et al., 2022): weight-only, layer-wise. It minimises the layer's output error
+
+$$
+\lVert WX - \hat W X\rVert_F^2
+$$
+
+  over quantised $\hat W$. Here $W$ is the original weight matrix, $\hat W$ the quantised one, $X$ a batch of calibration inputs, and $\lVert\cdot\rVert_F$ the Frobenius norm (square root of the sum of squared entries). GPTQ quantises columns one at a time and updates the not-yet-quantised columns to compensate for the error just introduced, using the inverse of the Hessian $H = 2XX^\top$ computed from a calibration set. This second-order error compensation is what makes 4-bit (and sometimes 3-bit) weights usable.
+- **AWQ** (Lin et al., 2023): a small fraction of weight channels matter disproportionately, namely those multiplied by large activations. AWQ scales those channels up before quantisation (and the activations down correspondingly) so their relative rounding error shrinks. It needs no backpropagation or reconstruction, and it generalises well across domains.
+
+The diagram summarises which method to reach for.
+
+```mermaid
+flowchart TD
+  A[Goal of quantisation] --> B[Speed up memory-bound decode]
+  A --> C[Speed up compute-bound prefill or large-batch ranking]
+  B --> D[Weight-only INT4 or INT8]
+  D --> E[GPTQ: second-order error compensation]
+  D --> F[AWQ: protect salient channels]
+  C --> G[Weights and activations in INT8 or FP8]
+  G --> H[SmoothQuant: move outliers into weights]
+  G --> I[LLM.int8: keep outlier dims in FP16]
+  B --> J[KV cache INT8 or FP8]
+```
+
+**KV cache quantisation.** Storing the KV cache in INT8 or FP8, with scales per head or per token, halves the dominant memory term of long-context decode (Section 5 showed the cache was 32 of the 48 GB read per step). Quality is usually robust at 8 bits and more delicate at 4.
+
+**Recsys specifics.** For ranking models, embedding-table quantisation (Section 4) is the big win. MLP quantisation to INT8 is generally safe but must be validated on *calibration* (predicted CTR versus observed CTR), not just AUC. AUC only checks ordering, and quantisation can shift all predictions slightly while preserving order. Yet a 1% shift in mean predicted CTR moves ad auction prices and spend. See [Chapter 11](./11_ctr_prediction.md) and [Chapter 15](./15_computational_advertising.md).
+
+**A common confusion.** "INT4 makes the model 4x faster" is only true for the weight-reading part of memory-bound decode. If KV cache reads dominate, or if the workload is compute-bound prefill with BF16 math, the speed-up is much smaller.
 
 ### 7. Pruning and distillation
 
+**The idea in one sentence.** Pruning removes parts of a model and distillation trains a smaller model to imitate a bigger one, but only removals the hardware can exploit, and only students trained on the right targets, actually save cost.
+
+**Building intuition.** Deleting random words from a book does not make it faster to print if the printer still prints every page. Deleting whole chapters does. Hardware behaves the same way: zeroing scattered weights leaves the dense matrix multiply unchanged, while removing whole heads, layers or channels makes the matrices genuinely smaller.
+
+**The four options.**
+
+| Technique | What is removed or changed | Real speed-up on dense hardware? |
+| --- | --- | --- |
+| Unstructured pruning | Individual weights set to zero | Rarely, unless sparsity patterns are supported |
+| Semi-structured 2:4 sparsity | Two of every four consecutive weights | Up to about 2x math throughput on recent NVIDIA tensor cores; requires fine-tuning to recover quality |
+| Structured pruning | Heads, layers, channels or experts | Yes; the practical form in production |
+| Distillation | A whole new smaller student model | Yes; the student is simply smaller |
+
 - **Unstructured pruning** zeroes individual weights; it rarely speeds up dense hardware unless sparsity patterns are supported.
-- **Semi-structured 2:4 sparsity** (two non-zeros in every four) is supported by recent NVIDIA tensor cores for up to about 2x math throughput; requires fine-tuning to recover quality.
-- **Structured pruning** removes heads, layers, channels or experts; delivers real speed-ups and is the practical form in production.
-- **Distillation** (Hinton et al., 2015) trains a smaller student to match a teacher's soft outputs. For rankers, use a teacher with expensive features or bigger towers, distil on large volumes of unlabelled or logged traffic, and match both the ranking (listwise KL over candidates) and the calibrated probability (pointwise loss on teacher logits). Students in production routinely recover most of the teacher's lift at a fraction of the cost.
+- **Semi-structured 2:4 sparsity** keeps two non-zeros in every four. For example, the four weights $(0.9, -0.1, 0.3, -0.7)$ keep the two largest magnitudes and become $(0.9, 0, 0, -0.7)$. Recent NVIDIA tensor cores skip the zeros for up to about 2x math throughput, but the model needs fine-tuning to recover quality. Note that this helps compute-bound work; memory-bound decode gains less.
+- **Structured pruning** removes heads, layers, channels or experts; it delivers real speed-ups and is the practical form in production.
+- **Distillation** (Hinton et al., 2015) trains a smaller student to match a teacher's soft outputs (its full probability distribution, not just the hard label).
 
-### 8. LLM serving
+**Distillation for rankers.** The recipe that works in practice, shown in the diagram:
 
-**Prefill vs decode.** Prefill is compute-bound and parallel over prompt tokens; decode is memory-bound and sequential. Key metrics:
+- Use a teacher with expensive features or bigger towers that would be too slow to serve.
+- Distil on large volumes of unlabelled or logged traffic, since the teacher can label anything.
+- Match both the ranking (a listwise KL divergence over the candidates of a request) and the calibrated probability (a pointwise loss on the teacher's logits), because downstream systems need both the order and the values.
+
+```mermaid
+flowchart LR
+  A[Logged or unlabelled traffic] --> B[Teacher: big towers, expensive features]
+  B --> C[Soft scores per candidate]
+  A --> D[Student: small, cheap features]
+  C --> E[Listwise KL over candidates]
+  C --> F[Pointwise loss on teacher logits]
+  D --> E
+  D --> F
+  E --> G[Update student]
+  F --> G
+```
+
+**A small worked example of the listwise term.** For one request with three candidates, suppose the teacher's softmax over scores is $(0.7, 0.2, 0.1)$ and the student's is $(0.5, 0.3, 0.2)$. The KL divergence from teacher to student is
+
+$$
+\sum_i p_i \ln\frac{p_i}{q_i} = 0.7\ln 1.4 + 0.2 \ln 0.667 + 0.1 \ln 0.5 \approx 0.236 - 0.081 - 0.069 \approx 0.085
+$$
+
+Here $p_i$ is the teacher's probability for candidate $i$ and $q_i$ the student's. Training pushes this toward 0, which teaches the student the teacher's full preference ordering, including how much it prefers candidate 1 over candidate 2. [Chapter 8](./08_cross_encoders_late_interaction_and_distillation.md) covers distillation for retrieval in more depth.
+
+**Why it matters in practice.** Students in production routinely recover most of the teacher's lift at a fraction of the cost. A distilled student is also the natural "cheaper model" tier in graceful degradation (Section 11).
+
+### 8. LLM serving: prefill, decode, KV cache and scheduling
+
+**The idea in one sentence.** LLM serving has two phases with opposite bottlenecks, and almost every modern serving technique exists either to fit more sequences into GPU memory or to stop one phase from stalling the other.
+
+**Building intuition.** Reading a question and writing an answer are different jobs. Reading (prefill) happens all at once: the model processes every prompt token in parallel, which keeps the tensor cores busy. Writing (decode) happens one token at a time, and each new token requires re-reading all the weights and the whole KV cache, which keeps the memory bus busy. Prefill is compute-bound and parallel over prompt tokens; decode is memory-bound and sequential (Section 5).
+
+**Key metrics.**
 
 - **TTFT** (time to first token): queueing plus prefill.
-- **TPOT** (time per output token) or inter-token latency: decode step time.
+- **TPOT** (time per output token), also called inter-token latency: the decode step time.
 - **Throughput**: total tokens/s per GPU at the SLO.
-- End-to-end latency $\approx \text{TTFT} + (n_{\text{out}} - 1)\cdot\text{TPOT}$.
+- End-to-end latency:
 
-**KV cache sizing.**
+$$
+\text{latency} \approx \text{TTFT} + (n_{\text{out}} - 1)\cdot\text{TPOT}
+$$
+
+Here $n_{\text{out}}$ is the number of output tokens; the first token arrives at TTFT and each later one adds one TPOT. For example, with TTFT 300 ms, TPOT 30 ms and 200 output tokens, latency is $0.3 + 199 \times 0.03 \approx 6.3$ s. For long answers, TPOT dominates; for short answers such as an LLM reranker's single score, TTFT dominates.
+
+**KV cache sizing.** The **KV cache** stores, for every past token, the key and value vectors of every layer, so they are not recomputed at each step.
 
 $$
 \text{bytes per token} = 2 \times n_{\text{layers}} \times n_{\text{kv heads}} \times d_{\text{head}} \times \text{bytes per element}
 $$
 
-Examples in 16-bit: a 7B model with full multi-head attention (32 layers, 32 heads, $d_{\text{head}}=128$) needs 512 KB/token; a 70B model with 8 KV heads (80 layers) needs 320 KB/token. A 70B model in BF16 is 140 GB of weights alone, before cache.
+Here the 2 counts keys and values, $n_{\text{layers}}$ is the number of transformer layers, $n_{\text{kv heads}}$ is the number of key/value heads (smaller than the number of query heads under grouped-query attention), and $d_{\text{head}}$ is the dimension of each head.
 
-**PagedAttention** (Kwon et al., 2023, vLLM) stores the KV cache in fixed-size blocks (for example 16 tokens) with a per-sequence block table, like virtual memory. It removes the need to reserve contiguous memory for the maximum sequence length, nearly eliminating fragmentation and over-reservation, and enables sharing blocks across sequences (copy-on-write for parallel sampling and shared prefixes). More resident sequences means a larger decode batch, which is directly more throughput.
+Examples in 16-bit:
 
-**Continuous (iteration-level) batching** (Yu et al., 2022, Orca): schedule at the granularity of decode steps; finished sequences leave and new ones join every iteration, rather than waiting for the whole batch to finish. This removes the head-of-line blocking of static batching where short responses wait for long ones.
+- A 7B model with full multi-head attention (32 layers, 32 heads, $d_{\text{head}}=128$) needs $2 \times 32 \times 32 \times 128 \times 2 = 524{,}288$ bytes, or 512 KB/token.
+- A 70B model with 8 KV heads (80 layers) needs $2 \times 80 \times 8 \times 128 \times 2 = 327{,}680$ bytes, or 320 KB/token.
+- A 70B model in BF16 is 140 GB of weights alone, before cache.
 
-**Chunked prefill** (for example Sarathi-Serve, Agrawal et al., 2024) splits long prompts into chunks interleaved with decode steps, so a 30K-token prompt does not stall every other user's token stream. **Disaggregated serving** (for example DistServe, Zhong et al., 2024) runs prefill and decode on separate GPU pools sized independently and transfers the KV cache between them, decoupling TTFT and TPOT tuning.
+**PagedAttention** (Kwon et al., 2023, vLLM). A naive server reserves contiguous memory for each sequence's maximum length. Consider the 7B model on an 80 GB GPU: after 14 GB of weights, about 66 GB remain, roughly 126,000 tokens of cache. Reserving 4K tokens per sequence allows only about 30 sequences, even if the average sequence actually uses 1K tokens, so three quarters of the reservation sits empty.
 
-**Prefix caching.** Reuse KV blocks for shared prefixes (system prompts, instructions, few-shot examples, conversation history). SGLang's RadixAttention (Zheng et al., 2023) organises cached prefixes in a radix tree. For RAG and LLM reranking with a long shared instruction, prefix caching can cut prefill work by a large fraction.
+PagedAttention stores the KV cache in fixed-size blocks (for example 16 tokens) with a per-sequence block table, like virtual memory in an operating system. It removes the need to reserve contiguous memory for the maximum sequence length, nearly eliminating fragmentation and over-reservation: the waste is at most one partly filled block per sequence. In the example, the same memory now holds about 120 sequences of 1K tokens. It also enables sharing blocks across sequences (copy-on-write for parallel sampling and shared prefixes). More resident sequences means a larger decode batch, which is directly more throughput, because decode intensity is roughly the batch size.
 
-**Speculative decoding** (Leviathan et al., 2023; Chen et al., 2023). A cheap draft model proposes $\gamma$ tokens; the target model scores all of them in one forward pass (which costs about the same as one decode step, because decode is memory-bound); tokens are accepted left to right with probability $\min(1, p(x)/q(x))$, and on the first rejection a replacement is sampled from the normalised residual $\max(0, p - q)$. This procedure provably samples from the target distribution $p$. With per-token acceptance rate $\alpha$ (equal to $1 - \mathrm{TV}(p, q) = \sum_x \min(p(x), q(x))$ in expectation), the expected number of tokens produced per target forward pass is
+**Continuous (iteration-level) batching** (Yu et al., 2022, Orca). Schedule at the granularity of decode steps: finished sequences leave and new ones join every iteration, rather than waiting for the whole batch to finish. This removes the head-of-line blocking of static batching, where short responses wait for long ones. The diagram contrasts the two.
+
+```mermaid
+flowchart LR
+  subgraph Static
+    S1[Batch of 8 starts] --> S2[Short answers finish early]
+    S2 --> S3[Their slots sit idle]
+    S3 --> S4[Wait for longest answer]
+    S4 --> S5[Next batch starts]
+  end
+  subgraph Continuous
+    C1[Each decode step] --> C2[Finished sequences leave]
+    C2 --> C3[Waiting requests join]
+    C3 --> C1
+  end
+```
+
+**Chunked prefill** (for example Sarathi-Serve, Agrawal et al., 2024) splits long prompts into chunks interleaved with decode steps, so a 30K-token prompt does not stall every other user's token stream.
+
+**Disaggregated serving** (for example DistServe, Zhong et al., 2024) runs prefill and decode on separate GPU pools sized independently and transfers the KV cache between them, decoupling TTFT and TPOT tuning. The diagram shows the flow.
+
+```mermaid
+flowchart LR
+  A[Request with prompt] --> B[Router]
+  B --> C[Prefill pool: compute-bound, sized for TTFT]
+  C -->|transfer KV cache| D[Decode pool: memory-bound, sized for TPOT]
+  D --> E[Token stream to user]
+  P[Prefix cache of shared prompts] --> C
+```
+
+**Prefix caching.** Reuse KV blocks for shared prefixes: system prompts, instructions, few-shot examples, conversation history. SGLang's RadixAttention (Zheng et al., 2023) organises cached prefixes in a radix tree, so any request whose prompt starts with a cached path skips that part of prefill. For RAG and LLM reranking with a long shared instruction, prefix caching can cut prefill work by a large fraction. For example, if every reranking call shares a 2,000-token instruction and adds 500 tokens of query and document, prefix caching skips 80% of prefill. [Chapter 19](./19_llms_for_search_and_recommendation.md) covers those use cases.
+
+**Trade-offs.**
+
+| Technique | Main gain | Main cost |
+| --- | --- | --- |
+| PagedAttention | More sequences resident, bigger batch | Block-table indirection in attention kernels |
+| Continuous batching | No head-of-line blocking at decode | More complex scheduler |
+| Chunked prefill | Smooth TPOT under long prompts | Slightly higher TTFT for the long prompt |
+| Disaggregation | Independent TTFT and TPOT tuning | KV cache transfer between pools |
+| Prefix caching | Skips repeated prefill | Cache memory and eviction policy |
+
+### 9. Speculative decoding and tensor parallelism
+
+**The idea in one sentence.** Because a decode step is memory-bound, checking several guessed tokens costs about the same as producing one, and splitting weights across GPUs divides the bytes each GPU must read; both techniques cut per-token latency.
+
+**Building intuition: speculative decoding.** A senior editor (the large target model) is slow to write but can check a whole paragraph in one read. A junior writer (the draft model) is fast but less reliable. Let the junior draft four words, have the editor check all four at once, keep the ones the editor agrees with, and fix the first one it does not. If the junior is usually right, the editor's single read yields several words.
+
+**The procedure** (Leviathan et al., 2023; Chen et al., 2023), shown in the diagram:
+
+1. A cheap draft model proposes $\gamma$ tokens.
+2. The target model scores all of them in one forward pass. That costs about the same as one decode step, because decode is memory-bound and the extra tokens add little extra memory traffic.
+3. Tokens are accepted left to right, each with probability $\min(1, p(x)/q(x))$, where $p$ is the target's distribution and $q$ the draft's.
+4. On the first rejection, a replacement is sampled from the normalised residual $\max(0, p - q)$, and the rest of the draft is discarded.
+
+```mermaid
+flowchart LR
+  A[Draft model proposes gamma tokens] --> B[Target model scores all in one pass]
+  B --> C[Accept tokens left to right]
+  C -->|all accepted| D[Keep all plus one bonus token]
+  C -->|first rejection| E[Resample from residual, drop the rest]
+  D --> A
+  E --> A
+```
+
+This procedure provably samples from the target distribution $p$: the output quality is identical to running the target alone, only faster.
+
+**A small example of acceptance.** Suppose over three possible next tokens the target gives $p = (0.6, 0.3, 0.1)$ and the draft gives $q = (0.5, 0.4, 0.1)$. If the draft proposes the second token, it is accepted with probability $\min(1, 0.3/0.4) = 0.75$. Averaged over the draft's choices, the acceptance rate is $\sum_x \min(p(x), q(x)) = 0.5 + 0.3 + 0.1 = 0.9$.
+
+**Expected speed-up.** With per-token acceptance rate $\alpha$ (equal to $1 - \mathrm{TV}(p, q) = \sum_x \min(p(x), q(x))$ in expectation, where TV is the total variation distance between the two distributions), the expected number of tokens produced per target forward pass is:
 
 $$
 \mathbb{E}[\text{tokens}] = \frac{1 - \alpha^{\gamma+1}}{1 - \alpha}
 $$
 
-and if a draft step costs a fraction $c$ of a target step, the expected speed-up is $\frac{1 - \alpha^{\gamma+1}}{(1-\alpha)(\gamma c + 1)}$. With $\alpha = 0.8$, $\gamma = 4$, $c = 0.05$: $3.36/1.2 = 2.8\times$. Variants replace the draft model with extra decoding heads (Medusa, Cai et al., 2024) or n-gram lookup from the prompt (very effective when outputs copy from the context, as in RAG). Speculation helps at low batch sizes; at high batch the target is closer to compute-bound and the extra verification work competes with useful work.
+This is a geometric series $1 + \alpha + \alpha^2 + \dots + \alpha^{\gamma}$: you always get at least one token, a second if the first draft token is accepted, and so on, up to $\gamma + 1$ when all are accepted (the bonus token comes free from the target's pass).
 
-**Tensor parallelism** (Shoeybi et al., 2019, Megatron-LM) splits each weight matrix across $t$ GPUs; for a transformer layer this costs two all-reduces per layer in the forward pass (after attention and after the MLP). For decode it divides the weight and KV bytes read per GPU by $t$, cutting per-token latency nearly linearly until the all-reduce latency (small messages, latency-bound) dominates — hence tensor parallelism within an NVLink domain (typically up to 8 GPUs) and pipeline or data parallelism across nodes. Pope et al. (2022) give a thorough analysis of partitioning choices for inference.
+If a draft step costs a fraction $c$ of a target step, each round costs $\gamma c + 1$ target-step equivalents, so the expected speed-up is:
 
-### 9. Tail latency
+$$
+\text{speed-up} = \frac{1 - \alpha^{\gamma+1}}{(1-\alpha)(\gamma c + 1)}
+$$
 
-If a request fans out to $N$ shards and each independently exceeds its own p99 with probability 0.01, the request is slow with probability
+**Worked example.** With $\alpha = 0.8$, $\gamma = 4$, $c = 0.05$:
+
+1. $\alpha^{5} = 0.328$, so the numerator is $1 - 0.328 = 0.672$.
+2. Dividing by $1 - \alpha = 0.2$ gives $3.36$ expected tokens per target pass.
+3. The cost per round is $4 \times 0.05 + 1 = 1.2$.
+4. Speed-up is $3.36/1.2 = 2.8\times$.
+
+**Variants.** Some replace the draft model with extra decoding heads on the target itself (Medusa, Cai et al., 2024). Others use n-gram lookup from the prompt as the draft, which is very effective when outputs copy from the context, as in RAG.
+
+**When speculation stops helping.** Speculation helps at low batch sizes. At high batch the target is closer to compute-bound (Section 5: intensity grows with batch), and the extra verification work competes with useful work for other sequences.
+
+**Tensor parallelism** (Shoeybi et al., 2019, Megatron-LM) splits each weight matrix across $t$ GPUs. For a transformer layer this costs two all-reduces per layer in the forward pass (after attention and after the MLP). An **all-reduce** is a collective operation in which every GPU ends up with the sum of all GPUs' partial results.
+
+For decode, tensor parallelism divides the weight and KV bytes read per GPU by $t$, cutting per-token latency nearly linearly until the all-reduce latency dominates. Those all-reduces carry small messages, so they are latency-bound rather than bandwidth-bound. For example, a 70B model's 140 GB of BF16 weights split across $t = 8$ GPUs is 17.5 GB per GPU per step, about 5 ms at 3.35 TB/s, but the 160 all-reduces per step (2 per layer times 80 layers) add a fixed cost that no further splitting removes. Hence the usual layout: tensor parallelism within an NVLink domain (typically up to 8 GPUs, connected by a fast GPU-to-GPU link) and pipeline or data parallelism across nodes. Pope et al. (2022) give a thorough analysis of partitioning choices for inference.
+
+| Parallelism | What is split | Best for |
+| --- | --- | --- |
+| Tensor | Each weight matrix | Per-token latency, within an NVLink domain |
+| Pipeline | Layers, in stages | Fitting very large models across nodes |
+| Data | Whole model replicated | Throughput scaling |
+
+### 10. Tail latency
+
+**The idea in one sentence.** When a request waits for many backends, rare per-backend slowness becomes common request-level slowness, so large fan-outs must be engineered for the tail, not the average.
+
+**Building intuition.** Suppose each of your friends is late to dinner only 1 time in 100. Invite one friend and dinner almost always starts on time. Invite 100 friends and wait for all of them, and dinner is almost always delayed by someone.
+
+If a request fans out to $N$ shards and each independently exceeds its own p99 with probability 0.01, the request is slow with probability:
 
 $$
 1 - 0.99^N
 $$
 
-which is 9.6% for $N=10$ and 63% for $N=100$ (Dean and Barroso, 2013, *The Tail at Scale*). Per-shard p99 becomes request p37. Remedies:
+Here $0.99^N$ is the probability that all $N$ shards are fast, so one minus it is the probability that at least one is slow.
 
-- **Hedged requests**: send a second copy to another replica after the p95 latency has elapsed; costs about 5% extra load and cuts the tail dramatically if slowness is uncorrelated across replicas.
-- **Tied requests**: enqueue on two replicas and cancel the other when one starts.
-- **Partial results with deadlines**: merge whatever shards answered by the deadline; for retrieval, missing one of 100 shards costs about 1% recall for that request, which is better than a timeout.
-- **Reduce variance at the source**: GC pauses, noisy neighbours, compaction, cold caches, and long-prompt head-of-line blocking in LLM servers.
-- **Admission control and load shedding** before queues grow unbounded.
+| Shards $N$ | Probability request hits a shard's p99 tail |
+| --- | --- |
+| 1 | 1% |
+| 10 | $1 - 0.904 = 9.6\%$ |
+| 100 | $1 - 0.366 = 63\%$ |
 
-### 10. Graceful degradation
+This is the core result of Dean and Barroso (2013), *The Tail at Scale*. With 100 shards, per-shard p99 becomes request p37: the "rare" slow case is what most requests see.
+
+**Remedies.**
+
+- **Hedged requests**: send a second copy to another replica after the p95 latency has elapsed. This costs about 5% extra load (only the 5% of requests slower than p95 are duplicated) and cuts the tail dramatically if slowness is uncorrelated across replicas. For example, if each replica independently has a 1% chance of a long stall, a request now stalls only if both copies do, roughly $0.01 \times 0.01 = 0.0001$.
+- **Tied requests**: enqueue on two replicas and cancel the other when one starts. This avoids even the p95 wait, at the cost of cross-server cancellation messages.
+- **Partial results with deadlines**: merge whatever shards answered by the deadline. For retrieval, missing one of 100 shards costs about 1% recall for that request, which is better than a timeout.
+- **Reduce variance at the source**: GC pauses, noisy neighbours, compaction, cold caches, and long-prompt head-of-line blocking in LLM servers (Section 8's chunked prefill addresses the last one).
+- **Admission control and load shedding** before queues grow unbounded (Section 2 showed how fast waiting grows as utilisation nears 1).
+
+The diagram shows a hedged request.
+
+```mermaid
+flowchart LR
+  A[Client sends to replica 1] --> B[Wait until p95 latency]
+  B -->|reply arrived| E[Use reply]
+  B -->|still waiting| C[Send copy to replica 2]
+  C --> D[Take first reply, cancel the other]
+  D --> E
+```
+
+**Why it matters in practice.** Any design with a fan-out (retrieval shards, feature-store lookups, sharded embeddings) needs an explicit answer to "what happens when one shard is slow?" The answer should be a deadline plus partial results or hedging, not "wait".
+
+### 11. Graceful degradation
+
+**The idea in one sentence.** Under overload or partial failure, a well-designed system serves a slightly worse answer on time rather than no answer at all, by stepping down through pre-planned, tested tiers.
+
+**Building intuition.** A restaurant that runs out of a special does not close; it offers a simpler dish. A ranking service should behave the same way: if the real-time feature service is struggling, rank without those features; if the main model is overloaded, use a smaller one; and if everything personalised fails, show popular items.
 
 Design explicit degradation tiers, triggered by latency, error rate or load:
 
-1. Drop optional expensive features (for example the real-time sequence features) and use a model variant trained with feature dropout so it remains calibrated without them.
+1. Drop optional expensive features (for example the real-time sequence features) and use a model variant trained with **feature dropout** (randomly hiding those features during training) so it remains calibrated without them.
 2. Shrink candidate sets (rank 300 instead of 1,000).
-3. Fall back to a cheaper model (distilled student) or to a cached ranking for the user or the query.
+3. Fall back to a cheaper model (a distilled student, Section 7) or to a cached ranking for the user or the query.
 4. Serve popularity or non-personalised results.
 
-Each tier must be tested regularly in production (game days), must preserve calibration for ads, and must be observable (a dashboard that shows what fraction of traffic is served at each tier). A fallback that has never run in production is not a fallback.
+The diagram shows the ladder. Each step trades some quality for a large drop in cost and risk.
 
-### 11. Cost per 1K queries
+```mermaid
+flowchart TD
+  A[Full model, all features, 1000 candidates] -->|feature service slow| B[Tier 1: drop optional features, dropout-trained variant]
+  B -->|still over budget| C[Tier 2: rank 300 candidates]
+  C -->|still over budget| D[Tier 3: distilled student or cached ranking]
+  D -->|model tier down| E[Tier 4: popularity or non-personalised results]
+```
+
+**A small worked example.** Suppose ranking 1,000 candidates takes 30 ms of model time and cost scales roughly linearly with candidates. Tier 2 cuts that to about $30 \times 300/1{,}000 = 9$ ms, freeing over two thirds of the model budget, usually with a small quality loss because the dropped candidates were the lowest-scored by retrieval.
+
+**Three non-negotiable properties.**
+
+- **Tested regularly in production** (game days, planned exercises in which tiers are triggered on purpose). A fallback that has never run in production is not a fallback.
+- **Preserves calibration for ads.** A degraded model that over-predicts CTR by 10% will distort auction prices and spend just as a quantisation bug would (Section 6).
+- **Observable.** A dashboard should show what fraction of traffic is served at each tier, so silent degradation does not quietly erode metrics. See [Chapter 22](./22_production_ml_systems.md) for monitoring practice.
+
+### 12. Cost per 1K queries
+
+**The idea in one sentence.** The real cost of serving is the instance price divided by the throughput you can sustain at the latency SLO, inflated by the fact that a fleet sized for peak traffic sits partly idle most of the day.
+
+**Building intuition.** A taxi that can carry 4 passengers an hour does not earn 4 fares every hour; at 3 a.m. it is mostly empty, and it must keep spare seats for surges. Serving fleets are the same: capacity is bought for the peak plus headroom, but traffic averages far below that.
 
 The core formula:
 
@@ -258,11 +698,78 @@ $$
 \text{Cost per 1K} = \frac{1000 \times C_{\text{hour}}}{3600 \times \text{QPS per instance at SLO}} \times \frac{1}{u}
 $$
 
-where $C_{\text{hour}}$ is the instance cost per hour and $u$ is the average utilisation you can actually run at (accounting for diurnal peaks, redundancy and SLO headroom). If peak-to-average is 2x and you hold 30% headroom at peak, $u \approx 0.5/1.3 \approx 0.38$. Ignoring $u$ is the most common error: a benchmark QPS at 100% utilisation understates real cost by 2-3x.
+Here $C_{\text{hour}}$ is the instance cost per hour, "QPS per instance at SLO" is the throughput one instance sustains while still meeting the p99 latency target, 3,600 converts hours to seconds, 1,000 converts per-query to per-1K-queries, and $u$ is the average utilisation you can actually run at, accounting for diurnal peaks, redundancy and SLO headroom.
 
-### 12. GPU utilisation
+**Deriving $u$ step by step.** If peak-to-average is 2x and you hold 30% headroom at peak:
 
-"GPU utilisation" in common monitoring tools reports the fraction of time *any* kernel was running, not how much of the chip was used; a GPU can show 100% while achieving 5% of peak FLOPs. Use model FLOPs utilisation (MFU, achieved model FLOPs divided by peak) for compute-bound work and achieved memory bandwidth for memory-bound work. Fleet-level waste usually comes from over-provisioned latency-critical services, idle reserved capacity, small models on large GPUs, and lack of multiplexing — not from kernels.
+1. At peak, the fleet runs at $1/1.3 \approx 0.77$ of its SLO capacity.
+2. On average, traffic is half of peak, so average utilisation is $0.77/2$.
+3. Therefore $u \approx 0.5/1.3 \approx 0.38$.
+
+**A worked example.** An instance costs USD 4 per hour and sustains 1,000 QPS at the SLO.
+
+- Benchmark cost: $1{,}000 \times 4 / (3{,}600 \times 1{,}000) \approx$ USD 0.0011 per 1K queries.
+- Real cost with $u = 0.38$: $0.0011/0.38 \approx$ USD 0.0029 per 1K queries.
+
+Ignoring $u$ is the most common error: a benchmark QPS at 100% utilisation understates real cost by 2-3x, here by about 2.6x.
+
+The diagram shows how each factor feeds the final number, and where each earlier section acts.
+
+```mermaid
+flowchart LR
+  A[Instance price per hour] --> E[Cost per 1K queries]
+  B[QPS per instance at p99 SLO] --> E
+  C[Average utilisation u] --> E
+  D[Batching, quantisation, distillation] --> B
+  F[Diurnal peak, redundancy, headroom] --> C
+  G[Autoscaling, multiplexing, batch jobs off-peak] --> C
+```
+
+**Why it matters in practice.** Two levers move cost: raise QPS at the SLO (Sections 2 to 9) or raise $u$ (autoscaling, sharing GPUs across models, filling off-peak capacity with batch work). Many teams obsess over the first and ignore the second.
+
+### 13. GPU utilisation
+
+**The idea in one sentence.** The common "GPU utilisation" number only says whether the GPU was busy, not how much of it was used, so judge efficiency with MFU or achieved bandwidth instead.
+
+**Building intuition.** An office light that is on all day tells you someone was in the room, not how much work got done. "GPU utilisation" in common monitoring tools reports the fraction of time *any* kernel was running, not how much of the chip was used. A GPU can show 100% while achieving 5% of peak FLOPs.
+
+**Better metrics.**
+
+- **Model FLOPs utilisation (MFU)**: achieved model FLOPs divided by peak FLOPs. Use it for compute-bound work such as prefill, training and large-batch ranking.
+- **Achieved memory bandwidth** as a fraction of peak. Use it for memory-bound work such as decode and embedding lookups.
+
+**A worked example.** Take the 8B decode from Section 5 at about 4,500 tokens/s. Model FLOPs are about $2 \times 8\times10^9 \times 4{,}500 \approx 7.2\times10^{13}$ per second, or 72 TFLOPS. On a 990 TFLOPS H100 that is an MFU of about 7%, even though the monitoring tool shows near 100%. Yet the kernel is not wasteful: it moves about 48 GB every 14 ms, roughly 3.4 TB/s, essentially the full memory bandwidth. Low MFU is the expected signature of memory-bound work, and the right question is whether bandwidth is saturated.
+
+The diagram shows which metric to read for which workload.
+
+```mermaid
+flowchart TD
+  A[Monitoring shows GPU busy 100 percent] --> B[Which bound is the workload]
+  B -->|compute-bound: prefill, training, big-batch ranking| C[Check MFU against peak FLOPs]
+  B -->|memory-bound: decode, embedding lookups| D[Check achieved bandwidth against peak]
+  C --> E[Low MFU: fix kernels, batch size, precision]
+  D --> F[Low bandwidth: fix access patterns, overlap, batching]
+```
+
+**Where fleet-level waste really comes from.** Not from kernels, usually, but from:
+
+- Over-provisioned latency-critical services (Section 12's low $u$).
+- Idle reserved capacity.
+- Small models on large GPUs.
+- Lack of multiplexing (several models or tenants sharing one GPU).
+
+**A common confusion.** Raising average GPU utilisation toward 100% on a latency-critical service is not a goal in itself; Section 2 showed that queueing delay explodes as utilisation nears 1. The goal is the lowest cost per 1K queries at the SLO.
+
+### Key takeaways
+
+- Find where p99 actually goes before optimising: feature fetch and fan-out tails usually dominate, serialisation is not free, and restructuring the graph (user side once, item side precomputed) often beats compression.
+- Little's law ($L = \lambda W$) sizes pools; batching amortises fixed overhead up to a knee; queueing delay explodes as utilisation nears 1, which is why serving fleets run at 40-60%.
+- Roofline reasoning decides everything: decode arithmetic intensity is roughly the batch size, so decode is memory-bound and the KV cache dominates at long context, while prefill is compute-bound.
+- Quantisation is about outliers and granularity: weight-only INT4/INT8 helps memory-bound decode, weight-and-activation INT8/FP8 helps compute-bound work, and GPTQ, AWQ, SmoothQuant and LLM.int8() each handle outliers differently. Validate ranking models on calibration, not just AUC.
+- Only structured pruning, 2:4 sparsity and distillation give real speed-ups; distil rankers with both listwise and pointwise targets.
+- LLM serving combines PagedAttention, continuous batching, chunked prefill, disaggregation, prefix caching, speculative decoding (expected tokens $\frac{1 - \alpha^{\gamma+1}}{1 - \alpha}$) and tensor parallelism within an NVLink domain.
+- Fan-outs turn per-shard p99 into request medians ($1 - 0.99^N$); use hedging, deadlines with partial results and tested, observable degradation tiers.
+- Cost per 1K queries must include realistic utilisation $u$, and "GPU utilisation" should be replaced by MFU or achieved bandwidth.
 
 ## Question bank
 

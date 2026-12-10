@@ -31,47 +31,104 @@ Where senior candidates plateau: they can describe the MDP and name DQN, but the
 
 ## Primer: what you must own
 
-### Recommendation as a Markov decision process
+This primer explains how reinforcement learning (RL) applies to recommendation, ads and notifications, and when it is worth the trouble. It starts with the framing (recommendation as a sequential decision problem, and why greedy click prediction falls short), moves through the core algorithms (policy gradients with off-policy and top-K corrections, value-based methods, actor-critic, offline RL), and then covers the practical pieces: reward design, simulators, off-policy evaluation, constraints, and specific applications. It ends with the link to RLHF and an honest summary of where RL has and has not paid off. Each section opens with the idea in one sentence, builds intuition with a small example, and only then introduces the formulas.
 
-An MDP is a tuple $(\mathcal{S}, \mathcal{A}, P, R, \rho_0, \gamma)$. For recommendation:
+### 1. Recommendation as a Markov decision process
 
-- **State** $s_t$: everything the policy conditions on at decision time: user history (sequence of past interactions, as in [User modeling and embeddings](./13_user_modeling_and_embeddings.md)), context (time, device, surface), and possibly latent user state such as satiation or fatigue. In practice the true state is unobserved and the problem is a POMDP; the user-history encoder (an RNN or transformer) is the belief-state approximation.
-- **Action** $a_t$: a single item, a slate $A_t = (a_{t,1}, \dots, a_{t,K})$, a notification decision (send or not, which one, when), or a continuous control such as a bid multiplier. The action space is enormous: $10^6$ to $10^9$ items, and $\binom{N}{K} K!$ ordered slates.
+**The idea in one sentence.** A recommender is an agent that repeatedly observes a user, chooses what to show, gets feedback, and in doing so changes the user it will see next time; a Markov decision process (MDP) is the formal language for exactly that loop.
+
+**Building intuition.** Think of a video app. Each time the user opens the feed, the system looks at what it knows (recent watches, time of day, device), picks a slate of videos, and observes what happens: a click, some watch time, or the user leaving. That outcome changes what the system knows the next time, and it may also change the user (they are now a bit bored of cooking videos). The loop below shows this cycle.
+
+```mermaid
+flowchart LR
+    S[User state: history, context] --> P[Policy picks item or slate]
+    P --> U[User responds]
+    U --> R[Reward: click, watch time, return visit]
+    U --> N[Next user state]
+    N --> P
+    R --> L[Logged for training]
+```
+
+Formally, an MDP is a tuple $(\mathcal{S}, \mathcal{A}, P, R, \rho_0, \gamma)$. Here $\mathcal{S}$ is the set of states, $\mathcal{A}$ the set of actions, $P$ the transition probabilities, $R$ the reward function, $\rho_0$ the distribution of starting states, and $\gamma$ the discount factor. For recommendation:
+
+- **State** $s_t$: everything the policy conditions on at decision time: user history (sequence of past interactions, as in [User modeling and embeddings](./13_user_modeling_and_embeddings.md)), context (time, device, surface), and possibly latent user state such as satiation or fatigue. In practice the true state is unobserved and the problem is a POMDP (partially observable MDP); the user-history encoder (an RNN or transformer) is the belief-state approximation, that is, its best guess of the hidden state.
+- **Action** $a_t$: a single item, a slate $A_t = (a_{t,1}, \dots, a_{t,K})$, a notification decision (send or not, which one, when), or a continuous control such as a bid multiplier. The action space is enormous: $10^6$ to $10^9$ items, and $\binom{N}{K} K!$ ordered slates. For example, with only $N = 1000$ candidates and $K = 5$ slots there are about $9.9 \times 10^{14}$ ordered slates.
 - **Transition** $P(s_{t+1} \mid s_t, a_t)$: the user's response and its effect on the next state, including whether there is a next state at all (session ends, user churns).
 - **Reward** $r_t$: clicks, watch time, purchases, survey responses, or a shaped combination; may be delayed (return visits tomorrow).
 - **Horizon and discount**: a "step" can be a request within a session, a session, or a day. The discount $\gamma$ sets the effective horizon $H_{\text{eff}} \approx 1/(1-\gamma)$: $\gamma = 0.9$ looks about 10 steps ahead, $\gamma = 0.99$ about 100.
 
-The objective is the expected discounted return under policy $\pi_\theta(a \mid s)$:
+**What the policy maximises.** The objective is the expected discounted return under policy $\pi_\theta(a \mid s)$:
 
 $$
-J(\pi_\theta) = \mathbb{E}_{\tau \sim \pi_\theta}\left[\sum_{t=0}^{T} \gamma^t r_t\right],
+J(\pi_\theta) = \mathbb{E}_{\tau \sim \pi_\theta}\left[\sum_{t=0}^{T} \gamma^t r_t\right]
 $$
 
-with value functions $V^\pi(s) = \mathbb{E}_\pi[\sum_{k \ge 0} \gamma^k r_{t+k} \mid s_t = s]$ and $Q^\pi(s,a) = r(s,a) + \gamma\, \mathbb{E}_{s'}[V^\pi(s')]$, and advantage $A^\pi(s,a) = Q^\pi(s,a) - V^\pi(s)$.
+Here $\tau = (s_0, a_0, r_0, s_1, \dots)$ is a trajectory generated by running the policy, $\theta$ are the policy's parameters, and $T$ is the final step. Three related quantities appear everywhere in RL:
 
-The choice of step granularity is the single most consequential modelling decision. Request-level steps with $\gamma$ near 1 produce long, noisy credit assignment; session-level or day-level steps with retention as the reward make the horizon short in steps but each step is a complex aggregate. Production systems that report retention gains (for example Kuaishou's work on reinforcing user retention, Cai et al., 2023) typically model the time between sessions as the delayed signal and attach it to the last step of a session.
+- The **state value** $V^\pi(s) = \mathbb{E}_\pi[\sum_{k \ge 0} \gamma^k r_{t+k} \mid s_t = s]$: how much discounted reward to expect from state $s$ if you follow $\pi$.
+- The **action value** $Q^\pi(s,a) = r(s,a) + \gamma\, \mathbb{E}_{s'}[V^\pi(s')]$: the immediate reward of action $a$ plus the discounted value of wherever it leads ($s'$ is the next state).
+- The **advantage** $A^\pi(s,a) = Q^\pi(s,a) - V^\pi(s)$: how much better $a$ is than the policy's average action in $s$.
 
-### Why myopic optimisation fails
+A tiny example of discounting: suppose a session gives rewards $1, 0, 2$ over three steps and $\gamma = 0.9$. The return is $1 + 0.9 \times 0 + 0.81 \times 2 = 2.62$. With $\gamma = 0$ the return is just $1$: only the first step counts.
 
-A supervised CTR model ranks by $\hat{p}(\text{click} \mid s, a)$: equivalent to a policy with $\gamma = 0$ and reward equal to click. It fails long-term in three distinct ways that a candidate should separate:
+**The most consequential modelling decision.** The choice of step granularity matters more than any algorithm choice. Request-level steps with $\gamma$ near 1 produce long, noisy credit assignment: a return visit tomorrow must be credited back across hundreds of requests. Session-level or day-level steps with retention as the reward make the horizon short in steps, but each step is a complex aggregate. Production systems that report retention gains (for example Kuaishou's work on reinforcing user retention, Cai et al., 2023) typically model the time between sessions as the delayed signal and attach it to the last step of a session.
 
-1. **State effects.** Actions change the user: clickbait raises today's CTR and lowers trust, satisfaction and return probability; repetitive recommendations cause satiation; a notification today reduces the marginal value of one tomorrow. A greedy policy ignores $\gamma\,\mathbb{E}[V(s')]$.
+| Step granularity | Steps per day | Credit assignment | Each step is |
+| --- | --- | --- | --- |
+| Request | Hundreds | Long and noisy | Simple: one slate |
+| Session | A few | Moderate | An aggregate of many slates |
+| Day | One | Short | A complex aggregate |
+
+### 2. Why myopic optimisation fails
+
+**The idea in one sentence.** Ranking by predicted click probability is an RL policy that looks zero steps ahead, and it breaks long-term outcomes in three separate ways: it ignores how actions change the user, it ignores what data actions collect, and it optimises a proxy instead of the real goal.
+
+**Building intuition.** A supervised CTR model ranks by $\hat{p}(\text{click} \mid s, a)$, the predicted probability that the user clicks item $a$ in state $s$. In RL terms this is a policy with $\gamma = 0$ and reward equal to click. It fails long-term in three distinct ways, and a strong candidate keeps them separate because each has a different fix.
+
+```mermaid
+flowchart TD
+    G[Greedy CTR ranking, gamma 0] --> A[State effects]
+    G --> B[Information effects]
+    G --> C[Proxy misalignment]
+    A --> A2[Fix: model future value, RL]
+    B --> B2[Fix: exploration, even with gamma 0]
+    C --> C2[Fix: better reward definition]
+```
+
+1. **State effects.** Actions change the user: clickbait raises today's CTR and lowers trust, satisfaction and return probability; repetitive recommendations cause satiation; a notification today reduces the marginal value of one tomorrow. A greedy policy ignores the term $\gamma\,\mathbb{E}[V(s')]$, the discounted value of the state the action leads to.
 2. **Information effects.** Actions determine what data you collect. A greedy policy never shows uncertain items, so it never learns they are good (exploitation trap, feedback loops, popularity bias). This is an exploration problem that exists even with $\gamma = 0$.
 3. **Proxy misalignment.** The immediate label (click) is not the objective (satisfaction, retention, value). This is a reward-definition problem, not an RL problem, and it is often the largest of the three.
 
-A small numerical illustration of the first effect. Suppose item type C (clickbait) gives immediate reward 1.0 and reduces next-day return probability by 2 points; type Q (quality) gives 0.8 and raises it by 1 point; the value of a returning user-day is 30 reward units. Myopically C wins by 0.2. Including the next day, C is worth $1.0 - 0.02 \times 30 = 0.4$ and Q is worth $0.8 + 0.01 \times 30 = 1.1$. The sign flips because a tiny change in retention multiplied by the value of a user-day dwarfs the immediate difference. That multiplier is exactly why retention-aware objectives are worth fighting for, and exactly why their estimates are fragile: the 2-point effect is a causal quantity you have to estimate from noisy logs.
+**A worked example of the first effect.** Suppose item type C (clickbait) gives immediate reward 1.0 and reduces next-day return probability by 2 points; type Q (quality) gives 0.8 and raises it by 1 point; the value of a returning user-day is 30 reward units.
 
-### Bandits versus full RL
+| Item type | Immediate reward | Change in return probability | Next-day term | Total |
+| --- | --- | --- | --- | --- |
+| C, clickbait | 1.0 | minus 0.02 | $-0.02 \times 30 = -0.6$ | 0.4 |
+| Q, quality | 0.8 | plus 0.01 | $+0.01 \times 30 = +0.3$ | 1.1 |
 
-A contextual bandit is an MDP with $\gamma = 0$, or equivalently one where actions do not affect the next state's distribution. It retains the exploration and off-policy aspects but drops credit assignment over time. Use a bandit when:
+Myopically C wins by 0.2. Including the next day, C is worth $1.0 - 0.02 \times 30 = 0.4$ and Q is worth $0.8 + 0.01 \times 30 = 1.1$. The sign flips because a tiny change in retention multiplied by the value of a user-day dwarfs the immediate difference.
+
+**Why it matters in practice.** That multiplier is exactly why retention-aware objectives are worth fighting for, and exactly why their estimates are fragile: the 2-point effect is a causal quantity you have to estimate from noisy logs. If your estimate were off by just 1 point (say the true drop is 1 point, not 2), C would be worth 0.7 instead of 0.4; the ranking still holds here, but small estimation errors are multiplied by 30 in the decision.
+
+### 3. Bandits versus full RL
+
+**The idea in one sentence.** A contextual bandit keeps RL's exploration and off-policy machinery but assumes today's action does not change tomorrow's user, which makes it far simpler and safer whenever that assumption is roughly true.
+
+**Building intuition.** Picture choosing which of three thumbnails to show for a new video. Showing thumbnail B today does not meaningfully change the user tomorrow; the only questions are "which thumbnail is best for this context?" and "how much should I try the others to find out?". That is a bandit. Compare deciding whether to send a fifth notification today: the decision changes the user's fatigue, which changes the value of every future notification. That is full RL.
+
+Formally, a contextual bandit is an MDP with $\gamma = 0$, or equivalently one where actions do not affect the next state's distribution. It retains the exploration and off-policy aspects but drops credit assignment over time.
+
+**A small exploration example.** Suppose thumbnails A, B and C have true click rates 5%, 6% and 4%, and after a few hundred impressions your estimates are 5.5%, 5.0% and 4.0%. A purely greedy rule shows A forever and never discovers B is better. With $\epsilon$-greedy at $\epsilon = 0.1$, 10% of traffic is spread across all three (about 3.3% each), so B keeps getting impressions until its estimate overtakes A's. Thompson sampling does this more efficiently: it samples a plausible click rate for each arm from its posterior and shows the arm with the highest sample, so arms with uncertain but promising estimates get tried more often than clearly bad ones.
+
+**When to use a bandit:**
 
 - the action's effect on future state is negligible or captured by a cheap proxy (for instance a short-term satisfaction label);
 - the decision is repeated, high-volume and low-stakes (thumbnail selection, creative choice, ranking-weight tuning, cold-start item exploration);
 - you need regret guarantees and simple, auditable behaviour.
 
-Algorithms: $\epsilon$-greedy, UCB and LinUCB (Li et al., 2010) with regret $\tilde{O}(d\sqrt{T})$ for linear rewards, Thompson sampling (often the best default in practice, especially with delayed feedback because it randomises naturally across batched updates), and neural variants that approximate posterior uncertainty with ensembles, dropout or last-layer Bayesian regression.
+**Algorithms.** $\epsilon$-greedy; UCB and LinUCB (Li et al., 2010) with regret $\tilde{O}(d\sqrt{T})$ for linear rewards, where $d$ is the feature dimension, $T$ the number of rounds, and regret the total reward lost compared with always choosing the best arm; Thompson sampling, often the best default in practice, especially with delayed feedback because it randomises naturally across batched updates; and neural variants that approximate posterior uncertainty with ensembles, dropout or last-layer Bayesian regression.
 
-Use full RL when actions demonstrably shift future state in ways you can measure and the gain from modelling it exceeds the variance cost: notification volume (fatigue), session-level sequencing, retention-oriented feeds, budget pacing (the budget remaining is literally the state).
+**When to use full RL.** Use it when actions demonstrably shift future state in ways you can measure and the gain from modelling it exceeds the variance cost: notification volume (fatigue), session-level sequencing, retention-oriented feeds, budget pacing (the budget remaining is literally the state).
 
 | Aspect | Contextual bandit | Full RL |
 |---|---|---|
@@ -81,73 +138,186 @@ Use full RL when actions demonstrably shift future state in ways you can measure
 | Evaluation | IPS, DR, mature | OPE for sequences, high variance |
 | Typical uses | Creative, cold start, exploration | Notifications, pacing, retention |
 
-### Policy gradient and REINFORCE
+IPS (inverse propensity scoring), DR (doubly robust) and OPE (off-policy evaluation) are explained in Sections 6 and 12.
 
-For a parametrised stochastic policy, the likelihood-ratio trick gives
+### 4. Policy gradient and REINFORCE
 
-$$
-\nabla_\theta J(\pi_\theta) = \mathbb{E}_{\tau \sim \pi_\theta}\left[\sum_{t=0}^{T} \nabla_\theta \log \pi_\theta(a_t \mid s_t)\, G_t\right], \qquad G_t = \sum_{k=t}^{T} \gamma^{k-t} r_k .
-$$
+**The idea in one sentence.** Policy gradient methods make actions that led to high return more likely and actions that led to low return less likely, and in recommendation this turns out to be a softmax retrieval model trained with reward-weighted cross-entropy.
 
-Derivation sketch: $J = \int p_\theta(\tau) R(\tau)\, d\tau$, so $\nabla J = \int p_\theta \nabla \log p_\theta\, R\, d\tau$. Since $\log p_\theta(\tau) = \log \rho_0(s_0) + \sum_t [\log \pi_\theta(a_t \mid s_t) + \log P(s_{t+1} \mid s_t, a_t)]$, the dynamics terms do not depend on $\theta$ and vanish from the gradient, which is why policy gradients are model-free. Causality (rewards before $t$ do not depend on $a_t$) lets us replace the total return with the reward-to-go $G_t$.
+**Building intuition.** Suppose the policy is a softmax over three items with logits $(2, 1, 0)$, so $\pi = (0.67, 0.24, 0.09)$. The log shows the user was shown item 2 and the session that followed had return $G = 3$. For a softmax, the gradient of $\log \pi(\text{item } 2)$ with respect to the logits is "one-hot minus probabilities": $(0, 1, 0) - (0.67, 0.24, 0.09) = (-0.67, 0.76, -0.09)$. Multiplying by $G = 3$ gives the update direction $(-2.01, 2.28, -0.27)$: raise item 2's logit, lower the others. A trajectory with a higher return pushes harder; one with zero return does nothing.
 
-**Baselines.** For any $b(s_t)$ independent of $a_t$, $\mathbb{E}_{a \sim \pi}[\nabla \log \pi(a \mid s)\, b(s)] = b(s) \nabla \sum_a \pi(a \mid s) = 0$, so subtracting $b(s_t)$ keeps the gradient unbiased and, with $b \approx V(s_t)$, reduces variance substantially. Using a learned $V_\phi$ gives the advantage estimate $G_t - V_\phi(s_t)$ and leads to actor-critic.
-
-**In recommendation**, $\pi_\theta(a \mid s) = \text{softmax}(u_s^\top v_a / \tau)$ over the corpus: a two-tower retrieval model is already a policy. The REINFORCE loss is a reward-weighted softmax cross-entropy: for each logged (state, item, return) the loss is $-G_t \log \pi_\theta(a_t \mid s_t)$. Computing the softmax over $10^7$ items uses sampled softmax with the same logQ correction you would use in retrieval (see [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md)). The structural difference from supervised retrieval is the weighting: by return, and by importance ratio.
-
-### Off-policy correction and the top-K correction
-
-Recommendation never trains on-policy. Logs are generated by a behaviour policy $\beta$ (yesterday's model, a mixture of several models, heuristics, business rules), and we want to improve $\pi_\theta$. Importance sampling re-weights:
+**The formula.** For a parametrised stochastic policy, the likelihood-ratio trick gives
 
 $$
-\nabla_\theta J(\pi_\theta) \approx \mathbb{E}_{\tau \sim \beta}\left[\sum_{t} \left(\prod_{t'=0}^{t} \frac{\pi_\theta(a_{t'} \mid s_{t'})}{\beta(a_{t'} \mid s_{t'})}\right) \nabla_\theta \log \pi_\theta(a_t \mid s_t)\, G_t\right].
+\nabla_\theta J(\pi_\theta) = \mathbb{E}_{\tau \sim \pi_\theta}\left[\sum_{t=0}^{T} \nabla_\theta \log \pi_\theta(a_t \mid s_t)\, G_t\right], \qquad G_t = \sum_{k=t}^{T} \gamma^{k-t} r_k
 $$
 
-The product of ratios is unbiased and useless: with per-step ratios of mean 1 and modest spread, the variance of a product of 20 such ratios grows geometrically. Chen et al. (2019, *Top-K Off-Policy Correction for a REINFORCE Recommender System*, YouTube) use the first-order approximation that drops the state-distribution correction and keeps only the current-step ratio:
+Here $\nabla_\theta \log \pi_\theta(a_t \mid s_t)$ is the direction in parameter space that makes action $a_t$ more likely in state $s_t$, and $G_t$ is the reward-to-go: the discounted sum of rewards from step $t$ onwards.
+
+**Derivation, step by step.**
+
+1. Write the objective as an integral over trajectories: $J = \int p_\theta(\tau) R(\tau)\, d\tau$, where $p_\theta(\tau)$ is the probability of trajectory $\tau$ and $R(\tau)$ its total return.
+2. Use $\nabla p_\theta = p_\theta \nabla \log p_\theta$ to get $\nabla J = \int p_\theta \nabla \log p_\theta\, R\, d\tau$, which is an expectation we can estimate by sampling.
+3. Expand the trajectory log-probability: $\log p_\theta(\tau) = \log \rho_0(s_0) + \sum_t [\log \pi_\theta(a_t \mid s_t) + \log P(s_{t+1} \mid s_t, a_t)]$.
+4. The dynamics terms $\log \rho_0$ and $\log P$ do not depend on $\theta$, so they vanish from the gradient. This is why policy gradients are model-free: you never need to know how users respond, only to observe it.
+5. Causality: rewards before $t$ do not depend on $a_t$, so we can replace the total return with the reward-to-go $G_t$.
+
+**Baselines.** For any $b(s_t)$ independent of $a_t$,
 
 $$
-\nabla_\theta J(\pi_\theta) \approx \mathbb{E}_{s_t \sim d_\beta,\, a_t \sim \beta}\left[\frac{\pi_\theta(a_t \mid s_t)}{\beta(a_t \mid s_t)} \nabla_\theta \log \pi_\theta(a_t \mid s_t)\, G_t\right].
+\mathbb{E}_{a \sim \pi}[\nabla \log \pi(a \mid s)\, b(s)] = b(s) \nabla \sum_a \pi(a \mid s) = 0
 $$
 
-This is biased (it optimises under the behaviour policy's state distribution) but the bias is small when $\pi_\theta$ stays close to $\beta$, which is the regime a production system operates in anyway.
+because probabilities always sum to 1, so their gradient is zero. Subtracting $b(s_t)$ therefore keeps the gradient unbiased and, with $b \approx V(s_t)$, reduces variance substantially. In the example above, if typical returns from this state are around 2, using $G - b = 1$ instead of $G = 3$ gives the update $(-0.67, 0.76, -0.09)$: the same direction, but without the large shared push that every trajectory would otherwise carry. A trajectory with $G = 1$ would now push item 2 down, which is correct because it did worse than average. Using a learned $V_\phi$ gives the advantage estimate $G_t - V_\phi(s_t)$ and leads to actor-critic (Section 8).
 
-**Top-K correction.** The policy does not recommend one item; it recommends $K$ items. If the slate is formed by sampling $K$ times independently from $\pi_\theta$, the probability that item $a$ appears is
-
-$$
-\alpha_\theta(a \mid s) = 1 - (1 - \pi_\theta(a \mid s))^K .
-$$
-
-Optimising $J = \mathbb{E}_s[\sum_a \alpha_\theta(a \mid s) R(s,a)]$ under the additive-reward assumption gives
+**In recommendation.** The policy is
 
 $$
-\nabla_\theta J = \mathbb{E}_{s \sim d_\beta,\, a \sim \beta}\left[\frac{\pi_\theta(a \mid s)}{\beta(a \mid s)}\, \lambda_K(s,a)\, \nabla_\theta \log \pi_\theta(a \mid s)\, R(s,a)\right], \qquad \lambda_K(s,a) = K\,(1 - \pi_\theta(a \mid s))^{K-1}.
+\pi_\theta(a \mid s) = \text{softmax}(u_s^\top v_a / \tau)
 $$
+
+over the corpus, where $u_s$ is the user-state embedding, $v_a$ the item embedding, and $\tau$ a temperature. A two-tower retrieval model is already a policy. The REINFORCE loss is a reward-weighted softmax cross-entropy: for each logged (state, item, return) the loss is $-G_t \log \pi_\theta(a_t \mid s_t)$. Computing the softmax over $10^7$ items uses sampled softmax with the same logQ correction you would use in retrieval (see [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md)). The structural difference from supervised retrieval is the weighting: by return, and by importance ratio (next section).
+
+| | Supervised retrieval | REINFORCE retrieval |
+| --- | --- | --- |
+| Model | Two-tower softmax | Same two-tower softmax |
+| Loss per logged example | $-\log \pi_\theta(a_t \mid s_t)$ | $-w_t\, G_t \log \pi_\theta(a_t \mid s_t)$ |
+| Weight | 1 for every positive | Return times importance ratio $w_t$ |
+
+### 5. Off-policy correction and the top-K correction
+
+**The idea in one sentence.** Because the logs were produced by an older policy, each logged example must be re-weighted by how much more (or less) likely the new policy is to take that action, and because the system shows $K$ items rather than one, the gradient should also stop pushing items that are already safely in the top $K$.
+
+**Building intuition.** Recommendation never trains on-policy. Logs are generated by a behaviour policy $\beta$ (yesterday's model, a mixture of several models, heuristics, business rules), and we want to improve $\pi_\theta$. If yesterday's system showed item X to 1% of users in some state, but the new policy would show it to 2%, then each logged instance of X should count twice as much: it stands in for two impressions under the new policy. That factor, $\pi_\theta / \beta = 0.02 / 0.01 = 2$, is the importance ratio.
+
+**Full importance sampling.** Re-weighting whole trajectories gives
+
+$$
+\nabla_\theta J(\pi_\theta) \approx \mathbb{E}_{\tau \sim \beta}\left[\sum_{t} \left(\prod_{t'=0}^{t} \frac{\pi_\theta(a_{t'} \mid s_{t'})}{\beta(a_{t'} \mid s_{t'})}\right) \nabla_\theta \log \pi_\theta(a_t \mid s_t)\, G_t\right]
+$$
+
+Here $\beta(a \mid s)$ is the probability the logging policy took action $a$ in state $s$, and the product corrects for every action along the trajectory up to step $t$. The product of ratios is unbiased and useless: with per-step ratios of mean 1 and modest spread, the variance of a product of 20 such ratios grows geometrically. For instance, if each ratio is 0.5 or 1.5 with equal chance, the mean is 1 but the second moment is 1.25, so the variance of a product of 20 such ratios is $1.25^{20} - 1 \approx 86$.
+
+**The first-order approximation.** Chen et al. (2019, *Top-K Off-Policy Correction for a REINFORCE Recommender System*, YouTube) drop the state-distribution correction and keep only the current-step ratio:
+
+$$
+\nabla_\theta J(\pi_\theta) \approx \mathbb{E}_{s_t \sim d_\beta,\, a_t \sim \beta}\left[\frac{\pi_\theta(a_t \mid s_t)}{\beta(a_t \mid s_t)} \nabla_\theta \log \pi_\theta(a_t \mid s_t)\, G_t\right]
+$$
+
+Here $d_\beta$ is the distribution of states visited under the behaviour policy. This is biased (it optimises under the behaviour policy's state distribution) but the bias is small when $\pi_\theta$ stays close to $\beta$, which is the regime a production system operates in anyway.
+
+**The top-K correction.** The policy does not recommend one item; it recommends $K$ items. If the slate is formed by sampling $K$ times independently from $\pi_\theta$, the probability that item $a$ appears is
+
+$$
+\alpha_\theta(a \mid s) = 1 - (1 - \pi_\theta(a \mid s))^K
+$$
+
+Optimising $J = \mathbb{E}_s[\sum_a \alpha_\theta(a \mid s) R(s,a)]$ under the additive-reward assumption (slate reward is the sum of item rewards) gives
+
+$$
+\nabla_\theta J = \mathbb{E}_{s \sim d_\beta,\, a \sim \beta}\left[\frac{\pi_\theta(a \mid s)}{\beta(a \mid s)}\, \lambda_K(s,a)\, \nabla_\theta \log \pi_\theta(a \mid s)\, R(s,a)\right], \qquad \lambda_K(s,a) = K\,(1 - \pi_\theta(a \mid s))^{K-1}
+$$
+
+Here $R(s,a)$ is the reward for item $a$ and $\lambda_K$ is the extra multiplier from the top-K correction.
+
+**A worked example of $\lambda_K$.** Take $K = 10$.
+
+| $\pi_\theta(a \mid s)$ | $\lambda_K = 10\,(1-\pi)^9$ | Meaning |
+| --- | --- | --- |
+| 0.001 | about 9.91 | Rare item: push hard |
+| 0.05 | about 6.30 | Moderate push |
+| 0.3 | about 0.40 | Already likely in top 10: little push |
 
 Interpretation: when $\pi_\theta(a \mid s) \to 0$, $\lambda_K \to K$, a large push; when $\pi_\theta(a \mid s)$ is already large, $\lambda_K \to 0$ because the item will be in the top $K$ anyway and further mass is wasted. The correction spreads probability mass across more good items instead of piling it onto one. That is why it improves slate-level metrics.
 
-**Where $\beta$ comes from.** Logged propensities are rarely available, because logs come from many policies and deterministic rule layers. Chen et al. learn $\beta$ with a second softmax head on the same user-state representation, trained by plain supervised learning on logged actions, with gradients blocked from flowing into the shared state encoder so that $\beta$ estimation does not distort the policy's representation. Estimated propensities are the dominant source of error: an under-estimated $\beta$ for a few items yields huge ratios. Logging the true serving probability whenever the serving stack is stochastic is cheap insurance that every Principal should push for.
+**Where $\beta$ comes from.** Logged propensities are rarely available, because logs come from many policies and deterministic rule layers. Chen et al. learn $\beta$ with a second softmax head on the same user-state representation, trained by plain supervised learning on logged actions, with gradients blocked from flowing into the shared state encoder so that $\beta$ estimation does not distort the policy's representation. The diagram shows this two-head setup.
 
-### Variance control
+```mermaid
+flowchart LR
+    H[User history] --> E[Shared state encoder]
+    E --> PI[Policy head: softmax pi]
+    E -->|stop gradient| B[Behaviour head: softmax beta]
+    B --> W[Importance ratio pi over beta, capped]
+    PI --> W
+    W --> L[Loss: ratio times lambda K times return times log pi]
+```
 
-Importance weights $w = \pi/\beta$ have mean 1 under $\beta$ but heavy tails. Three standard tools, usually combined:
+Estimated propensities are the dominant source of error: an under-estimated $\beta$ for a few items yields huge ratios. If the true $\beta$ is 0.01 but you estimate 0.0005, the ratio for a policy probability of 0.02 jumps from 2 to 40. Logging the true serving probability whenever the serving stack is stochastic is cheap insurance that every Principal should push for.
 
-- **Clipping or truncation**: $\bar{w} = \min(w, c)$. Introduces downward bias for actions that $\pi$ favours much more than $\beta$; bounds variance by $c^2$. Typical $c$ between 5 and 100 depending on the policy gap. Chen et al. cap the weights; Ionides (2008) analyses truncated IS.
-- **Self-normalisation (SNIPS)**: replace $\frac{1}{n}\sum_i w_i r_i$ with $\sum_i w_i r_i / \sum_i w_i$. Biased but consistent, scale-invariant, and much lower variance when weights are heavy-tailed; for learning, it also protects against the "propensity overfitting" failure where the learner inflates the weights of all logged actions (Swaminathan and Joachims, 2015).
-- **Baselines and control variates**: subtract $b(s)$ from the return, or use doubly robust estimators $\hat{V}_{DR} = \frac{1}{n}\sum_i [\hat{q}(s_i, \pi) + w_i (r_i - \hat{q}(s_i, a_i))]$ (Dudík et al., 2011), unbiased if either the propensities or the reward model is correct and lower variance when $\hat{q}$ is decent.
+### 6. Variance control
 
-A useful number: the effective sample size of a weighted sample is $n_{\text{eff}} = (\sum w_i)^2 / \sum w_i^2$. If 1% of samples have weight 50 and the rest weight about 0.5, then for $n = 10^6$: $\sum w \approx 0.99 \times 10^6 \times 0.5 + 10^4 \times 50 \approx 9.95 \times 10^5$, $\sum w^2 \approx 2.5 \times 10^5 + 2.5 \times 10^7 \approx 2.5 \times 10^7$, so $n_{\text{eff}} \approx 4 \times 10^4$. Your million logs behave like forty thousand. Report $n_{\text{eff}}$ next to every off-policy number.
+**The idea in one sentence.** Importance weights make off-policy learning and evaluation unbiased in principle, but a handful of huge weights can dominate the estimate, so every practical system tames them with clipping, self-normalisation and baselines.
 
-### Value-based methods: DQN and SlateQ
+**Building intuition.** Imagine estimating the average reward of a new policy from four logged impressions. Three of them have weight $w = \pi/\beta = 0.5$ (the new policy likes those items less than the old one did) and one has weight 20 (the new policy loves an item the old one almost never showed). The rewards are $1, 0, 1, 1$.
 
-**DQN** (Mnih et al., 2015) learns $Q_\phi(s,a)$ by minimising the TD error against a target network:
+- Plain importance sampling (IPS) averages $w_i r_i$: $(0.5 + 0 + 0.5 + 20)/4 = 5.25$. A reward that can only be 0 or 1 now has an estimated mean of 5.25, driven by one sample.
+- Clipping at $c = 5$ replaces 20 with 5: $(0.5 + 0 + 0.5 + 5)/4 = 1.5$. Still noisy, but bounded.
+- Self-normalisation divides by the sum of weights instead of $n$: $21 / 21.5 \approx 0.98$. Back inside the range of possible rewards.
+
+Importance weights $w = \pi/\beta$ have mean 1 under $\beta$ but heavy tails. That is the whole problem: on average they are fine, but the rare big ones carry most of the variance.
+
+**The three standard tools, usually combined.**
+
+- **Clipping or truncation**: $\bar{w} = \min(w, c)$. Here $c$ is the cap. It introduces downward bias for actions that $\pi$ favours much more than $\beta$ (their weight is cut, so their contribution is under-counted), and it bounds the variance by $c^2$. Typical $c$ is between 5 and 100 depending on the policy gap. Chen et al. cap the weights; Ionides (2008) analyses truncated IS.
+- **Self-normalisation (SNIPS)**: replace $\frac{1}{n}\sum_i w_i r_i$ with $\sum_i w_i r_i / \sum_i w_i$. Here $r_i$ is the reward of logged sample $i$. The estimator is biased but consistent (the bias vanishes as $n$ grows), scale-invariant (multiplying all weights by a constant changes nothing), and has much lower variance when weights are heavy-tailed. For learning, it also protects against the "propensity overfitting" failure, where the learner inflates the weights of all logged actions to make the objective look good (Swaminathan and Joachims, 2015).
+- **Baselines and control variates**: subtract a baseline $b(s)$ from the return, or use a doubly robust (DR) estimator (Dudík et al., 2011):
 
 $$
-\mathcal{L}(\phi) = \mathbb{E}_{(s,a,r,s') \sim \mathcal{D}}\left[\left(r + \gamma \max_{a'} Q_{\bar{\phi}}(s', a') - Q_\phi(s,a)\right)^2\right],
+\hat{V}_{DR} = \frac{1}{n}\sum_i \left[\hat{q}(s_i, \pi) + w_i \left(r_i - \hat{q}(s_i, a_i)\right)\right]
 $$
 
-with experience replay and a slowly updated target $\bar{\phi}$; Double DQN replaces $\max_{a'} Q_{\bar\phi}(s',a')$ with $Q_{\bar\phi}(s', \arg\max_{a'} Q_\phi(s',a'))$ to curb overestimation. In recommendation, the max over millions of items is itself a retrieval problem: it is approximated with a candidate set from an upstream retriever, which means the Bellman target depends on the retriever and is biased toward what the retriever can see.
+Here $\hat{q}(s, a)$ is a learned reward model, $\hat{q}(s_i, \pi)$ is its prediction averaged over the target policy's actions in state $s_i$, and the second term uses importance weights only to correct the model's residual error. DR is unbiased if either the propensities or the reward model is correct, and has lower variance when $\hat{q}$ is decent, because the weights multiply small residuals instead of whole rewards.
 
-**SlateQ** (Ie et al., 2019, *SlateQ: A Tractable Decomposition for Reinforcement Learning with Recommendation Sets*) addresses the combinatorial slate action. Two assumptions:
+The diagram shows how the three tools trade bias for variance.
+
+```mermaid
+flowchart LR
+    W[Raw importance weights: unbiased, high variance] --> C[Clip at c: bounded variance, downward bias]
+    W --> S[Self-normalise: consistent, scale-invariant]
+    W --> D[Doubly robust: weights only on residuals]
+    C --> E[Usable estimate]
+    S --> E
+    D --> E
+```
+
+**A useful number: effective sample size.** The effective sample size of a weighted sample is
+
+$$
+n_{\text{eff}} = \frac{\left(\sum_i w_i\right)^2}{\sum_i w_i^2}
+$$
+
+Here the sums run over all $n$ logged samples. If all weights are equal, $n_{\text{eff}} = n$; the more skewed they are, the smaller it gets. Worked example: if 1% of samples have weight 50 and the rest weight about 0.5, then for $n = 10^6$:
+
+- $\sum w \approx 0.99 \times 10^6 \times 0.5 + 10^4 \times 50 \approx 9.95 \times 10^5$
+- $\sum w^2 \approx 2.5 \times 10^5 + 2.5 \times 10^7 \approx 2.5 \times 10^7$
+- $n_{\text{eff}} \approx (9.95 \times 10^5)^2 / (2.5 \times 10^7) \approx 4 \times 10^4$
+
+Your million logs behave like forty thousand. Report $n_{\text{eff}}$ next to every off-policy number.
+
+| Tool | Bias | Variance | When to use |
+| --- | --- | --- | --- |
+| Plain IPS | None | Very high | Policies very close to logging |
+| Clipping | Downward for favoured actions | Bounded by $c^2$ | Training and evaluation, almost always |
+| SNIPS | Small, vanishes with $n$ | Much lower | Dashboards, learning objectives |
+| Doubly robust | None if either model is right | Low if $\hat{q}$ is decent | When a good reward model exists |
+
+### 7. Value-based methods: DQN and SlateQ
+
+**The idea in one sentence.** Instead of learning the policy directly, learn how valuable each action is in each state (the Q-function) and act greedily on it; SlateQ makes this tractable for slates by breaking slate value into per-item long-term values weighted by a user choice model.
+
+**Building intuition.** Suppose a slate shows two videos, $x$ and $y$. Users click $x$ more often, but people who watch $y$ come back more over the next week. A click-through-rate (CTR) ranker puts $x$ first. A value-based ranker asks a different question: "if the user picks this, how much long-term value follows?" That is the switch from CTR to long-term value (LTV).
+
+**DQN.** Deep Q-Networks (Mnih et al., 2015) learn $Q_\phi(s,a)$ by minimising the temporal-difference (TD) error against a target network:
+
+$$
+\mathcal{L}(\phi) = \mathbb{E}_{(s,a,r,s') \sim \mathcal{D}}\left[\left(r + \gamma \max_{a'} Q_{\bar{\phi}}(s', a') - Q_\phi(s,a)\right)^2\right]
+$$
+
+Here $\phi$ are the network parameters, $\mathcal{D}$ is a replay buffer of logged transitions $(s, a, r, s')$, $\bar{\phi}$ is a slowly updated copy of $\phi$ (the target network), and the bracket is the gap between the current estimate and a one-step bootstrapped target. Two stabilisers matter: experience replay (sampling old transitions at random to break correlations) and the slow target. Double DQN replaces $\max_{a'} Q_{\bar\phi}(s',a')$ with $Q_{\bar\phi}(s', \arg\max_{a'} Q_\phi(s',a'))$ to curb overestimation: one network picks the action, the other scores it, so a single network's optimistic noise is not both selected and trusted.
+
+**The recommendation twist.** In recommendation, the max over millions of items is itself a retrieval problem. It is approximated with a candidate set from an upstream retriever (see [ANN search and vector indexing](./07_ann_search_and_vector_indexing.md)), which means the Bellman target depends on the retriever and is biased toward what the retriever can see.
+
+**SlateQ.** SlateQ (Ie et al., 2019, *SlateQ: A Tractable Decomposition for Reinforcement Learning with Recommendation Sets*) addresses the combinatorial slate action. It rests on two assumptions:
 
 1. **Single choice**: the user consumes at most one item from the slate per step (or none, the null item $\perp$).
 2. **Reward and transition depend only on the consumed item** (RTDS): given the chosen item, the rest of the slate does not matter.
@@ -155,127 +325,445 @@ with experience replay and a slowly updated target $\bar{\phi}$; Double DQN repl
 Under these, the slate value decomposes into item-level long-term values (LTVs):
 
 $$
-Q(s, A) = \sum_{i \in A \cup \{\perp\}} P(i \mid s, A)\, \bar{Q}(s, i),
+Q(s, A) = \sum_{i \in A \cup \{\perp\}} P(i \mid s, A)\, \bar{Q}(s, i)
 $$
 
-where $P(i \mid s, A)$ is a user choice model (typically conditional logit, $P(i \mid s, A) = v(s,i) / (v(s,\perp) + \sum_{j \in A} v(s,j))$) and $\bar{Q}(s,i)$ is the item-level long-term value learned with SARSA- or Q-learning-style TD updates on consumed items:
+Here $A$ is the slate, $P(i \mid s, A)$ is a user choice model, and $\bar{Q}(s,i)$ is the long-term value of the user consuming item $i$. The choice model is typically a conditional logit, $P(i \mid s, A) = v(s,i) / (v(s,\perp) + \sum_{j \in A} v(s,j))$, where $v(s,i)$ is an item's attractiveness score and $v(s,\perp)$ is the attractiveness of choosing nothing. $\bar{Q}$ is learned with SARSA- or Q-learning-style TD updates on consumed items:
 
 $$
-\bar{Q}(s,i) \leftarrow r(s,i) + \gamma \sum_{j \in A'} P(j \mid s', A')\, \bar{Q}(s', j).
+\bar{Q}(s,i) \leftarrow r(s,i) + \gamma \sum_{j \in A'} P(j \mid s', A')\, \bar{Q}(s', j)
 $$
 
-Learning is tractable because $\bar{Q}$ is item-level; slate optimisation becomes a fractional programme over the choice model that can be solved exactly as a linear programme, or approximated by ranking items by $v(s,i)\bar{Q}(s,i)$ and taking the top $K$, which is what makes it deployable. The conceptual lesson travels far beyond the paper: **the ranker's score should be an LTV, not a CTR**, and the choice model separates "will they pick it" from "how good is it for them if they do". The assumptions are violated by multi-consumption feeds (users watch several items from one slate) and by slate-level effects (diversity, complementarity), so in practice SlateQ is used as a decomposition principle, with heuristics layered on top for diversity.
+Here $s'$ is the next state and $A'$ the next slate.
 
-### Actor-critic
+**A worked example.** Let $v(x) = 2$, $v(y) = 1$, $v(\perp) = 1$, with $\bar{Q}(x) = 4$, $\bar{Q}(y) = 10$ and $\bar{Q}(\perp) = 0$. The choice probabilities for slate $\{x, y\}$ are $P(x) = 2/4 = 0.5$, $P(y) = 1/4 = 0.25$, $P(\perp) = 0.25$. The slate value is $0.5 \times 4 + 0.25 \times 10 + 0.25 \times 0 = 4.5$. Ranking by $v \cdot \bar{Q}$ gives $x$: $8$, $y$: $10$, so $y$ ranks first even though $x$ is twice as likely to be clicked.
 
-Actor-critic combines a policy (actor) with a learned value (critic) to reduce policy-gradient variance:
+**Why it is deployable.** Learning is tractable because $\bar{Q}$ is item-level. Slate optimisation becomes a fractional programme over the choice model that can be solved exactly as a linear programme, or approximated by ranking items by $v(s,i)\bar{Q}(s,i)$ and taking the top $K$, which is what makes it deployable. The flow below shows how the pieces fit.
+
+```mermaid
+flowchart LR
+    C[Candidates from retriever] --> V[Choice model: will they pick it]
+    C --> Q[Item LTV: how good if picked]
+    V --> S[Score: v times Q bar]
+    Q --> S
+    S --> K[Top K slate]
+    K --> T[Consumed item updates Q bar by TD]
+```
+
+**The conceptual lesson travels far beyond the paper.** The ranker's score should be an LTV, not a CTR, and the choice model separates "will they pick it" from "how good is it for them if they do".
+
+**A common confusion.** SlateQ's assumptions are not true of real feeds. They are violated by multi-consumption feeds (users watch several items from one slate) and by slate-level effects (diversity, complementarity). So in practice SlateQ is used as a decomposition principle, with heuristics layered on top for diversity.
+
+### 8. Actor-critic
+
+**The idea in one sentence.** Actor-critic pairs a policy (the actor, which chooses actions) with a learned value function (the critic, which judges them), so the policy gradient uses a low-noise "better or worse than expected" signal instead of raw, noisy returns.
+
+**Building intuition.** REINFORCE (section 4) tells the policy "this whole trajectory earned 37, so push up everything you did". That is noisy: a good action in a bad session gets blamed. A critic gives local feedback instead: "after this action you landed in a state worth 5.0, plus you got reward 1, and before it you expected 5.2; so this action was a bit better than average". Worked numbers with $\gamma = 0.9$: $r_t = 1$, $V(s_{t+1}) = 5$, $V(s_t) = 5.2$ gives an advantage of $1 + 0.9 \times 5 - 5.2 = 0.3$. The actor gets a small positive push.
+
+**The gradient.**
 
 $$
-\nabla_\theta J \approx \mathbb{E}\left[\nabla_\theta \log \pi_\theta(a_t \mid s_t)\, \hat{A}_t\right], \qquad \hat{A}_t = r_t + \gamma V_\phi(s_{t+1}) - V_\phi(s_t),
+\nabla_\theta J \approx \mathbb{E}\left[\nabla_\theta \log \pi_\theta(a_t \mid s_t)\, \hat{A}_t\right], \qquad \hat{A}_t = r_t + \gamma V_\phi(s_{t+1}) - V_\phi(s_t)
 $$
 
-or with generalised advantage estimation (GAE), $\hat{A}_t^{(\lambda)} = \sum_{l \ge 0} (\gamma\lambda)^l \delta_{t+l}$, trading bias ($\lambda \to 0$) for variance ($\lambda \to 1$). PPO adds a clipped surrogate $\min(\rho_t \hat{A}_t, \text{clip}(\rho_t, 1-\epsilon, 1+\epsilon)\hat{A}_t)$ to keep updates close to the data-generating policy, which is exactly the property off-policy recommendation wants. For continuous actions (bid multipliers, ranking-weight vectors), DDPG-style deterministic actors are used; Zhao et al. (2018, JD) applied actor-critic to page-wise recommendation by having the actor emit a weight vector that scores items, a common trick for turning a continuous actor into a discrete ranker. The critic is where things go wrong offline: it is queried on actions the logs never contained.
+Here $V_\phi$ is the critic with parameters $\phi$, and $\hat{A}_t$ is the one-step TD advantage estimate (often written $\delta_t$).
 
-### Offline (batch) RL and extrapolation error
+**Generalised advantage estimation (GAE).** Instead of a one-step estimate, GAE blends multi-step ones:
 
-Production RL for recommendation is offline RL: learn from a fixed log $\mathcal{D}$ collected by $\beta$, deploy, collect more, repeat. The core failure is **extrapolation error** (Fujimoto et al., 2019): Q-learning's $\max_{a'} Q(s',a')$ selects actions where $Q$ is over-estimated, and those are disproportionately actions absent from the data, where nothing corrects the error. The policy then chases its own hallucinations. In a catalogue of $10^7$ items of which a user state ever saw a few hundred, almost every action is out of distribution.
+$$
+\hat{A}_t^{(\lambda)} = \sum_{l \ge 0} (\gamma\lambda)^l \delta_{t+l}
+$$
 
-Fixes fall into two families:
+Here $\delta_{t+l}$ is the one-step TD error at step $t+l$ and $\lambda \in [0,1]$ is a mixing knob. It trades bias ($\lambda \to 0$, which trusts the critic heavily) for variance ($\lambda \to 1$, which approaches the full Monte Carlo return).
 
-- **Policy constraint**: keep $\pi$ near $\beta$. **BCQ** (Fujimoto et al., 2019, *Off-Policy Deep Reinforcement Learning without Exploration*) only considers actions with high behaviour probability; in the discrete version, actions with $\hat{\beta}(a \mid s) / \max_{a'} \hat{\beta}(a' \mid s) < \tau$ are masked from the max. BEAR, BRAC and TD3+BC add divergence penalties or behaviour-cloning terms.
+**PPO.** Proximal Policy Optimisation adds a clipped surrogate objective:
+
+$$
+\min\left(\rho_t \hat{A}_t,\; \text{clip}(\rho_t, 1-\epsilon, 1+\epsilon)\,\hat{A}_t\right)
+$$
+
+Here $\rho_t = \pi_\theta(a_t \mid s_t) / \pi_{\text{old}}(a_t \mid s_t)$ is the probability ratio between the new and data-generating policy, and $\epsilon$ (often 0.2) sets how far the ratio may move. Example: with $\rho_t = 1.5$, $\epsilon = 0.2$ and $\hat{A}_t = 2$, the unclipped term is 3 but the clipped term is $1.2 \times 2 = 2.4$, so the objective takes 2.4 and stops rewarding further moves away. This keeps updates close to the data-generating policy, which is exactly the property off-policy recommendation wants.
+
+The training loop below shows how actor and critic feed each other.
+
+```mermaid
+flowchart LR
+    S[User state] --> A[Actor: policy picks action]
+    A --> U[User responds with reward and next state]
+    U --> C[Critic: estimates value]
+    C --> D[Advantage: TD error or GAE]
+    D --> A
+    U --> C2[Critic update toward TD target]
+    C2 --> C
+```
+
+**Continuous actions.** For continuous actions (bid multipliers, ranking-weight vectors), DDPG-style deterministic actors are used. Zhao et al. (2018, JD) applied actor-critic to page-wise recommendation by having the actor emit a weight vector that scores items, a common trick for turning a continuous actor into a discrete ranker: the actor outputs $w$, each item embedding $e_i$ gets score $w^\top e_i$, and the top items fill the page.
+
+**Where it breaks.** The critic is where things go wrong offline: it is queried on actions the logs never contained, and nothing in the data tells it those estimates are wrong. That is the bridge to the next section.
+
+### 9. Offline (batch) RL and extrapolation error
+
+**The idea in one sentence.** Production RL for recommendation learns from a fixed log it cannot add to, and the central danger is that the learner falls in love with actions the log never tried, whose values are pure guesses.
+
+**Building intuition.** Production RL for recommendation is offline RL: learn from a fixed log $\mathcal{D}$ collected by $\beta$, deploy, collect more, repeat. The loop is shown below.
+
+```mermaid
+flowchart LR
+    B[Behaviour policy serves traffic] --> D[Fixed log D]
+    D --> T[Offline training with constraint or pessimism]
+    T --> O[Off-policy evaluation]
+    O --> P[Deploy new policy]
+    P -->|becomes next behaviour policy| B
+```
+
+Now picture the failure. A user state has two logged items, each with true value about 1. The model also scores 1,000 items this user never saw; its estimates for them are the truth (about 1) plus random error with standard deviation 0.5. The largest of 1,000 such noisy guesses is roughly $1 + 3.2 \times 0.5 \approx 2.6$. Q-learning's max picks that item, believing it is worth 2.6, and propagates 2.6 into the Bellman targets of earlier states. Nothing in the data can correct it, because the data never contains that action.
+
+This is **extrapolation error** (Fujimoto et al., 2019): Q-learning's $\max_{a'} Q(s',a')$ selects actions where $Q$ is over-estimated, and those are disproportionately actions absent from the data, where nothing corrects the error. The policy then chases its own hallucinations. In a catalogue of $10^7$ items of which a user state ever saw a few hundred, almost every action is out of distribution.
+
+**Fixes fall into two families.**
+
+- **Policy constraint**: keep $\pi$ near $\beta$. **BCQ** (Fujimoto et al., 2019, *Off-Policy Deep Reinforcement Learning without Exploration*) only considers actions with high behaviour probability. In the discrete version, actions with $\hat{\beta}(a \mid s) / \max_{a'} \hat{\beta}(a' \mid s) < \tau$ are masked from the max. Here $\hat{\beta}$ is the estimated behaviour policy and $\tau$ a threshold. Example: estimated behaviour probabilities 0.5, 0.3 and 0.001 give ratios 1, 0.6 and 0.002; with $\tau = 0.3$ the third action is masked. BEAR, BRAC and TD3+BC add divergence penalties or behaviour-cloning terms instead of a hard mask.
 - **Value pessimism**: **CQL** (Kumar et al., 2020, *Conservative Q-Learning for Offline Reinforcement Learning*) adds a regulariser that pushes down Q on all actions and pushes up Q on dataset actions:
 
 $$
-\min_\phi\; \alpha\, \mathbb{E}_{s \sim \mathcal{D}}\left[\log \sum_a \exp Q_\phi(s,a) - \mathbb{E}_{a \sim \mathcal{D}(\cdot \mid s)}[Q_\phi(s,a)]\right] + \tfrac{1}{2}\,\mathbb{E}_{\mathcal{D}}\left[\left(Q_\phi(s,a) - \hat{\mathcal{B}}^\pi Q_{\bar\phi}(s,a)\right)^2\right].
+\min_\phi\; \alpha\, \mathbb{E}_{s \sim \mathcal{D}}\left[\log \sum_a \exp Q_\phi(s,a) - \mathbb{E}_{a \sim \mathcal{D}(\cdot \mid s)}[Q_\phi(s,a)]\right] + \tfrac{1}{2}\,\mathbb{E}_{\mathcal{D}}\left[\left(Q_\phi(s,a) - \hat{\mathcal{B}}^\pi Q_{\bar\phi}(s,a)\right)^2\right]
 $$
 
-The log-sum-exp term is a softmax over actions, so in recommendation it is the same sampled-softmax machinery you already have; CQL is, structurally, "TD learning plus a contrastive loss against logged actions". The learned Q lower-bounds the true value of the policy in expectation, which makes the resulting policy conservative where data is thin.
+Here $\alpha$ sets the strength of the pessimism, the log-sum-exp is a soft maximum over all actions, $\mathcal{D}(\cdot \mid s)$ is the distribution of logged actions in state $s$, and $\hat{\mathcal{B}}^\pi Q_{\bar\phi}$ is the empirical Bellman target computed with the target network. The second term is the usual TD loss.
 
-The connection a strong candidate makes: the off-policy REINFORCE weight clip, BCQ's action mask and CQL's penalty all express the same principle. **Do not trust estimates where the behaviour policy put no mass.** And they all trade improvement for safety: the more conservative, the closer you are to imitating yesterday's system.
+**Why CQL feels familiar.** The log-sum-exp term is a softmax over actions, so in recommendation it is the same sampled-softmax machinery you already have (see [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md)). CQL is, structurally, "TD learning plus a contrastive loss against logged actions". The learned Q lower-bounds the true value of the policy in expectation, which makes the resulting policy conservative where data is thin.
 
-### Reward design and shaping
+**The connection a strong candidate makes.** The off-policy REINFORCE weight clip, BCQ's action mask and CQL's penalty all express the same principle: **do not trust estimates where the behaviour policy put no mass.** And they all trade improvement for safety: the more conservative, the closer you are to imitating yesterday's system.
 
-The reward defines the product. Common components, roughly from fast and noisy to slow and meaningful:
+| Method | Mechanism | Knob | Too conservative means |
+| --- | --- | --- | --- |
+| Off-policy REINFORCE | Cap importance weights | Cap $c$ | Ignores items the new policy likes |
+| BCQ | Mask low-propensity actions | Threshold $\tau$ | Behaviour cloning |
+| BEAR, BRAC, TD3+BC | Divergence or cloning penalty | Penalty weight | Behaviour cloning |
+| CQL | Push down unseen-action Q | $\alpha$ | Q only trusts logged actions |
+
+### 10. Reward design and shaping
+
+**The idea in one sentence.** The reward defines the product: whatever number you hand the RL agent is what it will relentlessly push up, so choosing and shaping that number is the most important design decision in the whole system.
+
+**Building intuition.** Think of reward signals on a ladder from fast and noisy to slow and meaningful. A click arrives in seconds but says little about whether the user was glad. A survey answer is closer to the truth but rare. A return visit next week is what the business cares about but arrives days later and is tangled with everything else. Good reward design combines rungs of this ladder.
+
+**Common components, roughly from fast and noisy to slow and meaningful.**
 
 - **Immediate engagement**: click, watch time, completion, like, share, purchase. Dense, cheap, gameable.
 - **Explicit satisfaction**: in-product surveys ("Was this a good recommendation?"), dislikes, "not interested", hides. Sparse (often under 1% of impressions get a survey), biased by who answers, but the closest thing to ground truth. The standard pattern is to train a **satisfaction model** on survey responses and use its prediction as a dense reward term for every impression, so the survey acts as a label source, not as the reward itself.
 - **Long-term proxies**: next-day return, return time, sessions per week, 28-day retention. Delayed by hours to weeks, causally entangled with everything else.
 
-Shaping options:
+The diagram shows how these signals typically become one training reward.
 
-- **Potential-based shaping** (Ng et al., 1999): $r'(s,a,s') = r + \gamma\Phi(s') - \Phi(s)$ preserves the optimal policy for any potential $\Phi$. A predicted-retention model is a natural $\Phi$: the policy gets credit immediately for moving the user into states with higher predicted future value, without changing what is optimal.
-- **Learned surrogate rewards**: regress the long-term outcome (e.g., 7-day active days) on short-term features of a session, then use the surrogate as reward. Validate the surrogate causally: the treatment effect on the surrogate in past A/B tests should predict the treatment effect on the long-term metric (the surrogate index idea from Athey et al., 2019).
+```mermaid
+flowchart LR
+    E[Engagement: clicks, watch time] --> M[Combined reward]
+    SV[Sparse surveys] --> SM[Satisfaction model]
+    SM -->|dense prediction per impression| M
+    LT[Long-term outcomes: return, retention] --> SU[Surrogate or potential model]
+    SU --> M
+    M --> P[Policy training]
+    C[Integrity and well-being constraints] --> P
+```
+
+**Shaping options.**
+
+- **Potential-based shaping** (Ng et al., 1999):
+
+$$
+r'(s,a,s') = r + \gamma\Phi(s') - \Phi(s)
+$$
+
+Here $\Phi$ is any function of state (the potential) and $r'$ is the shaped reward. It preserves the optimal policy for any potential $\Phi$. The reason is a telescoping sum: over a trajectory, the added terms $\sum_t \gamma^t(\gamma\Phi(s_{t+1}) - \Phi(s_t))$ collapse to $-\Phi(s_0)$ plus a vanishing end term, which does not depend on the actions taken. A predicted-retention model is a natural $\Phi$: the policy gets credit immediately for moving the user into states with higher predicted future value, without changing what is optimal. Example: with $\gamma = 0.9$, $r = 0$, $\Phi(s) = 10$ and $\Phi(s') = 12$, the shaped reward is $0 + 0.9 \times 12 - 10 = 0.8$, an immediate signal that this step helped.
+
+- **Learned surrogate rewards**: regress the long-term outcome (e.g., 7-day active days) on short-term features of a session, then use the surrogate as reward. Validate the surrogate causally: the treatment effect on the surrogate in past A/B tests should predict the treatment effect on the long-term metric (the surrogate index idea from Athey et al., 2019; see [Causal inference beyond A/B tests](./30_causal_inference_beyond_ab_tests.md)).
 - **Return-time rewards**: Kuaishou's retention work uses the negative time until the user's next visit as a delayed reward at session boundaries, learned with a critic so that per-request actions get credit.
 
-The pitfalls are always the same. A dense proxy that is cheaper to move than the real objective gets moved (Goodhart). Surveys can be gamed by survey placement. Retention proxies conflate the effect of the recommender with seasonality and marketing. And any reward that encodes "time spent" will, if optimised hard enough, find content that is compulsive rather than valuable, which is why integrity and well-being constraints belong in the formulation, not in a post-hoc filter.
+**The pitfalls are always the same.**
 
-### User simulators
+- A dense proxy that is cheaper to move than the real objective gets moved (Goodhart's law: a measure that becomes a target stops being a good measure).
+- Surveys can be gamed by survey placement.
+- Retention proxies conflate the effect of the recommender with seasonality and marketing.
+- Any reward that encodes "time spent" will, if optimised hard enough, find content that is compulsive rather than valuable. That is why integrity and well-being constraints belong in the formulation, not in a post-hoc filter.
 
-Simulators let you test RL pipelines, compare algorithms and reason about long-term dynamics without user risk. **RecSim** (Ie et al., 2019, *RecSim: A Configurable Simulation Platform for Recommender Systems*) provides configurable user models (interest vectors, choice models, satiation, time budgets) and document models. Virtual-Taobao (Shi et al., 2019) learns a simulator from logs with GAN-style imitation.
+### 11. User simulators
 
-Pitfalls a Staff candidate must name:
+**The idea in one sentence.** A user simulator is a model of how users respond to recommendations, useful for testing RL code and comparing algorithms safely, but never trustworthy enough to make a launch decision.
 
-- **The simulator is a model trained on biased logs.** It has never seen users respond to actions the old policy never took, so it extrapolates exactly where the RL agent wants to go. The agent will find and exploit simulator errors (the model-exploitation problem of model-based RL).
+**Building intuition.** Simulators let you test RL pipelines, compare algorithms and reason about long-term dynamics without user risk. Think of a flight simulator: excellent for practising procedures, useless for proving a new aircraft design flies, because the simulator only knows the physics someone put into it. A recommendation simulator only knows the user behaviour present in the old logs.
+
+A concrete scenario: the old policy never showed long documentaries to teenage users. The simulator, trained on those logs, has to guess how teenagers respond to documentaries. Suppose its guess happens to be too optimistic, say a 40% completion rate when the truth is 5%. An RL agent trained in the simulator quickly discovers "show documentaries to teenagers" as a winning strategy. In the simulator it looks like a big improvement; in production it is a failure.
+
+**Two well-known simulators.**
+
+- **RecSim** (Ie et al., 2019, *RecSim: A Configurable Simulation Platform for Recommender Systems*) provides configurable user models (interest vectors, choice models, satiation, time budgets) and document models.
+- **Virtual-Taobao** (Shi et al., 2019) learns a simulator from logs with GAN-style imitation (a generator produces user behaviour, and a discriminator tries to tell it from real logs).
+
+**Pitfalls a Staff candidate must name.**
+
+- **The simulator is a model trained on biased logs.** It has never seen users respond to actions the old policy never took, so it extrapolates exactly where the RL agent wants to go. The agent will find and exploit simulator errors (the model-exploitation problem of model-based RL). This is the same extrapolation error as in section 9, moved from the Q-function into the environment model.
 - **Sim-to-real gap in dynamics**: satiation, boredom, social effects and novelty are hand-specified or poorly identified. Long-term effects, the whole reason you wanted RL, are the least identifiable part of the simulator.
 - **Circular evaluation**: if you tune the agent on the simulator and evaluate on the simulator, you measure the simulator.
 
-Legitimate uses: unit-testing RL code (does the agent learn known optimal behaviour in a toy world?), comparing algorithms' qualitative behaviour (does CQL stay conservative where data is thin?), stress-testing for degenerate behaviour (does the policy collapse to a few items?), and sanity bounds. Never as the launch decision.
+The diagram shows the circular trap.
 
-### Off-policy evaluation for slates
+```mermaid
+flowchart LR
+    L[Biased logs from old policy] --> S[Simulator]
+    S --> A[Train RL agent]
+    A -->|exploits simulator errors| S
+    S --> E[Evaluate in simulator]
+    E -->|looks great, measures the simulator| X[Misleading launch signal]
+```
 
-Before launch you want $V(\pi)$ from logs of $\beta$. Standard IPS for a slate of $K$ slots, each chosen from $m$ candidates, uses the slate-level ratio $\pi(A \mid s)/\beta(A \mid s)$, whose range scales like $m^K$: for $m = 100$, $K = 5$, uniform logging, a single slate weight can reach $10^{10}$. Unusable.
+**Legitimate uses.**
 
-The **pseudoinverse (PI) estimator** (Swaminathan et al., 2017, *Off-policy evaluation for slate recommendation*) assumes the slate reward is **additive over slot-item pairs** (an unknown, context-dependent contribution per item per position, summed), and estimates
+| Use | Question it answers |
+| --- | --- |
+| Unit-testing RL code | Does the agent learn known optimal behaviour in a toy world? |
+| Comparing algorithms qualitatively | Does CQL stay conservative where data is thin? |
+| Stress-testing | Does the policy collapse to a few items? |
+| Sanity bounds | Is the claimed gain even plausible? |
 
-$$
-\hat{V}_{PI}(\pi) = \frac{1}{n}\sum_{i=1}^{n} r_i \; q_{\pi, s_i}^\top\, \Gamma_{\beta, s_i}^{\dagger}\, \mathbf{1}_{A_i},
-$$
+Never use the simulator as the launch decision. That role belongs to off-policy evaluation (next section) and, above all, to online experiments with long-term holdouts.
 
-where $\mathbf{1}_{A_i}$ is the indicator vector of slot-item pairs in the logged slate, $q_{\pi,s} = \mathbb{E}_{A \sim \pi}[\mathbf{1}_A]$ the target policy's marginal slot-item probabilities, and $\Gamma_{\beta,s} = \mathbb{E}_{A \sim \beta}[\mathbf{1}_A \mathbf{1}_A^\top]$. When the logging policy chooses slots independently, this simplifies to
+### 12. Off-policy evaluation for slates
 
-$$
-\hat{V}_{PI}(\pi) = \frac{1}{n}\sum_{i=1}^{n} r_i\left(\sum_{k=1}^{K} \frac{\pi(a_{ik} \mid s_i, k)}{\beta(a_{ik} \mid s_i, k)} - K + 1\right),
-$$
+**The idea in one sentence.** To estimate a new slate policy's value from old logs, you cannot afford whole-slate importance weights, so the pseudoinverse estimator assumes rewards add up across slots and replaces a product of per-slot ratios with a sum.
 
-so the weight is a **sum** of $K$ per-slot ratios rather than a product: in the example above, at most about $5 \times 100 = 500$ instead of $10^{10}$. Unbiased under additivity, biased when slot interactions matter (diversity, cannibalisation, whole-page layout). Alternatives: cascade or position-based click-model estimators (Li et al., 2018), and the self-normalised version of PI, which is what you would ship in a dashboard.
+**Building intuition.** Before launch you want $V(\pi)$, the value of the new policy, from logs of $\beta$. Standard IPS for a slate of $K$ slots, each chosen from $m$ candidates, uses the slate-level ratio $\pi(A \mid s)/\beta(A \mid s)$, whose range scales like $m^K$. Concretely, for $m = 100$, $K = 5$ and uniform logging, each slot has $\beta = 1/100$. A deterministic target policy that happens to match the logged slate has $\pi = 1$, so each slot contributes a factor of 100 and the slate weight is $100^5 = 10^{10}$. A single such sample swamps everything else. Unusable.
 
-### Constrained RL
-
-Many requirements are constraints, not objectives: borderline-content exposure under 0.1% of impressions, at most 3 notifications per user per day on average, creator exposure floors, advertiser budgets. A constrained MDP (Altman, 1999):
-
-$$
-\max_\pi J_R(\pi) \quad \text{s.t.} \quad J_{C_j}(\pi) \le d_j, \quad j = 1, \dots, m.
-$$
-
-The Lagrangian $\mathcal{L}(\pi, \lambda) = J_R(\pi) - \sum_j \lambda_j (J_{C_j}(\pi) - d_j)$ is solved by primal-dual iteration: a policy step on $r - \sum_j \lambda_j c_j$, then a dual step $\lambda_j \leftarrow [\lambda_j + \eta(\hat{J}_{C_j} - d_j)]_+$. RCPO (Tessler et al., 2019) and CPO (Achiam et al., 2017) are the canonical deep-RL versions.
-
-Production caveats: constraints hold only in expectation and only at convergence; dual variables oscillate when estimates are noisy and lag when traffic shifts; aggregate constraints can be satisfied while a vulnerable subgroup is badly treated. Safety-critical constraints (policy-violating content, minors' protections) belong in hard filters upstream of the policy; Lagrangian constraints are for trade-offs you are willing to make in expectation.
-
-### RL in ads: bidding and pacing
-
-An advertiser with budget $B$ over a day faces auctions $i = 1, \dots, N$ with value $v_i$ (e.g., predicted conversions times value per conversion, see [Computational advertising](./15_computational_advertising.md)) and cost $c_i$ if won. In the offline-optimal LP relaxation, $\max \sum_i x_i v_i$ s.t. $\sum_i x_i c_i \le B$, $0 \le x_i \le 1$, the dual gives a threshold rule: win auction $i$ iff $v_i / c_i \ge \lambda^*$. In a second-price auction, bidding $b_i = v_i / \lambda^*$ implements this exactly (you win iff $c_i \le v_i/\lambda^*$). Pacing is the online estimation of $\lambda^*$: dual descent, $\lambda_{t+1} = \lambda_t \exp(\eta (\text{spend}_t - \text{target}_t))$ or a PID controller on spend rate.
-
-That is a sequential decision problem with an obvious state (time left, budget left, recent win rate and cost) and an action (adjust $\lambda$ or a bid multiplier), which is why ads bidding is one of the more natural RL applications: Cai et al. (2017, *Real-Time Bidding by Reinforcement Learning in Display Advertising*) solve a model-based MDP; Wu et al. (2018, *Budget Constrained Bidding by Model-free Reinforcement Learning in Display Advertising*) learn the $\lambda$ adjustment with DQN and careful reward design. The honest assessment: well-tuned dual controllers with good traffic forecasts are strong baselines, and RL gains come mostly in non-stationary traffic and multi-constraint settings (CPA caps plus budgets). In first-price and auto-bidding environments, the platform is also a stakeholder and the RL agent's environment includes other agents adapting to it.
-
-### RL for notifications
-
-Notifications are the cleanest sequential recommendation problem: the action (send or not, which item, when) has a strong state effect (fatigue, habituation), a delayed severe penalty (the user disables notifications, which removes the channel permanently), and an outcome that must be measured causally (sessions the notification caused, not sessions that would have happened anyway). A typical formulation: per user, at each decision opportunity, action $\in \{\text{send } j, \text{hold}\}$; reward = incremental sessions minus $\mu \times$ (probability of disable or unsubscribe) times its long-term cost; constraint on volume. Most production systems implement this as uplift models plus a per-user threshold set by a constrained optimiser (see LinkedIn's published work on notification volume optimisation, for example Gao et al., 2018), with RL entering via learned thresholds and value functions over the fatigue state.
-
-### Multi-stakeholder rewards and exploration
-
-A platform serves users, creators or sellers, advertisers and itself. Scalarising, $r = \sum_k w_k r_k$, hides a political decision inside a hyperparameter; constraints make it explicit ("creator exposure Gini at most x", "ad load at most y"). The weights should be set by measured exchange rates (how much long-term retention one unit of each component buys) and owned by a named decision-maker, not tuned by whoever runs the last A/B test.
-
-Exploration in production is a budget: a few percent of traffic or a few slots per page, Boltzmann sampling in candidate generation rather than argmax, optimistic boosts for fresh items, and logging the exact propensities so the exploration data is usable. Its value is long-term and ecosystem-level (corpus coverage, creator onboarding, better future models), which is why it is routinely under-funded when judged on short-term A/B metrics; Chen et al. (2021, *Values of User Exploration in Recommender Systems*) argue for measuring it with long-term and user-level metrics.
-
-### The RLHF connection
-
-RLHF for LLMs (see [LLM training and alignment](./18_llm_training_and_alignment.md)) is the same mathematics: a reward model fit from pairwise preferences (Bradley-Terry), and a KL-regularised policy objective
+**The pseudoinverse (PI) estimator.** Swaminathan et al. (2017, *Off-policy evaluation for slate recommendation*) assume the slate reward is **additive over slot-item pairs**: each (item, position) pair makes an unknown, context-dependent contribution, and the slate reward is their sum. Under that assumption:
 
 $$
-\max_\pi\; \mathbb{E}_{x,\, y \sim \pi}[r(x,y)] - \beta\, \mathrm{KL}\left(\pi(\cdot \mid x)\,\|\,\pi_{\text{ref}}(\cdot \mid x)\right), \qquad \pi^*(y \mid x) \propto \pi_{\text{ref}}(y \mid x)\exp(r(x,y)/\beta).
+\hat{V}_{PI}(\pi) = \frac{1}{n}\sum_{i=1}^{n} r_i \; q_{\pi, s_i}^\top\, \Gamma_{\beta, s_i}^{\dagger}\, \mathbf{1}_{A_i}
 $$
 
-The KL anchor plays the role of the behaviour-policy constraint in offline RL; reward hacking is clickbait; the reward model is the satisfaction model; DPO is the observation that the optimum has a closed form, so you can fit the policy directly from preference pairs. The transfer goes both ways: recommendation contributes decades of experience with logged bandit feedback, propensities and proxy gaming; LLM alignment contributes scalable preference collection and the habit of an explicit reference-policy anchor.
+Here $n$ is the number of logged slates, $r_i$ the reward of slate $i$, $\mathbf{1}_{A_i}$ the indicator vector of slot-item pairs in the logged slate, $q_{\pi,s} = \mathbb{E}_{A \sim \pi}[\mathbf{1}_A]$ the target policy's marginal slot-item probabilities, $\Gamma_{\beta,s} = \mathbb{E}_{A \sim \beta}[\mathbf{1}_A \mathbf{1}_A^\top]$ the logging policy's second-moment matrix of slot-item pairs, and $\dagger$ the Moore-Penrose pseudoinverse (which gives the estimator its name).
+
+**The simple case.** When the logging policy chooses slots independently, this simplifies to
+
+$$
+\hat{V}_{PI}(\pi) = \frac{1}{n}\sum_{i=1}^{n} r_i\left(\sum_{k=1}^{K} \frac{\pi(a_{ik} \mid s_i, k)}{\beta(a_{ik} \mid s_i, k)} - K + 1\right)
+$$
+
+Here $a_{ik}$ is the item logged in slot $k$ of slate $i$. The weight is a **sum** of $K$ per-slot ratios rather than a product: in the example above, at most $5 \times 100 - 5 + 1 = 496$, about 500, instead of $10^{10}$. A smaller example: with $K = 2$ and per-slot ratios 3 and 0.5, slate IPS uses $3 \times 0.5 = 1.5$, while PI uses $3 + 0.5 - 2 + 1 = 2.5$. The two differ sample by sample, but PI's weights never explode multiplicatively.
+
+The diagram contrasts the two weightings.
+
+```mermaid
+flowchart TD
+    L[Logged slate with K per-slot ratios] --> P[Slate IPS: multiply ratios]
+    L --> S[Pseudoinverse: add ratios, minus K plus 1]
+    P --> P2[Weight up to m to the power K: 10 billion]
+    S --> S2[Weight up to about K times m: 500]
+    S2 --> A[Unbiased only if reward is additive over slots]
+```
+
+**Trade-offs.** PI is unbiased under additivity and biased when slot interactions matter (diversity, cannibalisation, whole-page layout). Alternatives:
+
+| Estimator | Assumption | Variance | Notes |
+| --- | --- | --- | --- |
+| Slate IPS | None | Explodes like $m^K$ | Unusable for real slates |
+| Pseudoinverse | Additive slot-item rewards | Grows like $K \cdot m$ | Biased under slot interactions |
+| Self-normalised PI | Same as PI | Lower | What you would ship in a dashboard |
+| Cascade or position-based click models (Li et al., 2018) | A click model of how users scan | Low | Biased if the click model is wrong |
+
+See [Evaluation metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md) for how such estimates are reported alongside online results.
+
+### 13. Constrained RL
+
+**The idea in one sentence.** Many product requirements are limits rather than goals, and constrained RL handles them by attaching an automatically tuned price (a Lagrange multiplier) to each limit, raising the price when the limit is breached and lowering it when there is slack.
+
+**Building intuition.** Many requirements are constraints, not objectives: borderline-content exposure under 0.1% of impressions, at most 3 notifications per user per day on average, creator exposure floors, advertiser budgets. Rather than guessing a fixed penalty weight for each, you let a "price" float. Suppose the notification price $\lambda$ is currently 1, the limit is $d = 3$ per day, and this week's policy sent 3.4 per user per day. With step size $\eta = 0.5$, the price rises to $1 + 0.5 \times (3.4 - 3) = 1.2$. Each notification now costs more in the policy's reward, so the next policy sends fewer. If it overshoots to 2.6 per day, the price falls to $1.2 + 0.5 \times (2.6 - 3) = 1.0$.
+
+**The formulation.** A constrained MDP (Altman, 1999):
+
+$$
+\max_\pi J_R(\pi) \quad \text{s.t.} \quad J_{C_j}(\pi) \le d_j, \quad j = 1, \dots, m
+$$
+
+Here $J_R$ is the expected return of the reward, $J_{C_j}$ the expected cumulative cost of constraint $j$ (for example, borderline impressions), $d_j$ its limit, and $m$ the number of constraints.
+
+**The Lagrangian and primal-dual iteration.**
+
+$$
+\mathcal{L}(\pi, \lambda) = J_R(\pi) - \sum_j \lambda_j \left(J_{C_j}(\pi) - d_j\right)
+$$
+
+Here $\lambda_j \ge 0$ is the multiplier (price) for constraint $j$. It is solved by alternating two steps:
+
+1. A policy (primal) step on the combined reward $r - \sum_j \lambda_j c_j$, where $c_j$ is the per-step cost for constraint $j$.
+2. A dual step $\lambda_j \leftarrow [\lambda_j + \eta(\hat{J}_{C_j} - d_j)]_+$, where $\hat{J}_{C_j}$ is the measured cost, $\eta$ a step size, and $[\cdot]_+$ means "clip at zero".
+
+RCPO (Tessler et al., 2019) and CPO (Achiam et al., 2017) are the canonical deep-RL versions.
+
+The loop looks like this.
+
+```mermaid
+flowchart LR
+    P[Policy step on reward minus priced costs] --> M[Measure constraint costs]
+    M --> D[Check: over the limit]
+    D -->|yes| U[Raise lambda]
+    D -->|no| L[Lower lambda toward zero]
+    U --> P
+    L --> P
+```
+
+**Production caveats.**
+
+- Constraints hold only in expectation and only at convergence.
+- Dual variables oscillate when estimates are noisy and lag when traffic shifts.
+- Aggregate constraints can be satisfied while a vulnerable subgroup is badly treated.
+
+**Where hard rules belong.** Safety-critical constraints (policy-violating content, minors' protections) belong in hard filters upstream of the policy. Lagrangian constraints are for trade-offs you are willing to make in expectation.
+
+| Requirement type | Example | Mechanism |
+| --- | --- | --- |
+| Must never happen | Policy-violating content, minors' protections | Hard filter upstream |
+| Acceptable on average | Notification volume, borderline exposure, creator floors | Lagrangian constraint |
+| Pure goal | Long-term satisfaction | Reward |
+
+### 14. RL in ads: bidding and pacing
+
+**The idea in one sentence.** Budget-constrained bidding reduces to "bid value divided by a price $\lambda$", and pacing is the sequential problem of tracking the right $\lambda$ through the day, which makes ads one of the most natural homes for RL.
+
+**Building intuition.** An advertiser with budget $B$ over a day faces auctions $i = 1, \dots, N$ with value $v_i$ (e.g., predicted conversions times value per conversion, see [Computational advertising](./15_computational_advertising.md)) and cost $c_i$ if won. Take three auctions and a budget of 5:
+
+| Auction | Value $v_i$ | Cost $c_i$ | $v_i / c_i$ |
+| --- | --- | --- | --- |
+| 1 | 10 | 2 | 5 |
+| 2 | 6 | 3 | 2 |
+| 3 | 4 | 4 | 1 |
+
+The best use of 5 units is to buy auctions 1 and 2 (cost 5, value 16): take the highest value-per-cost first until the budget runs out. A threshold $\lambda^* = 2$ captures this rule. Bidding $b_i = v_i / 2$ gives bids 5, 3 and 2; in a second-price auction you win when your bid is at least the cost, so you win auctions 1 and 2 (the second at the tie) and lose auction 3.
+
+**The formal version.** In the offline-optimal LP (linear programme) relaxation,
+
+$$
+\max \sum_i x_i v_i \quad \text{s.t.} \quad \sum_i x_i c_i \le B, \quad 0 \le x_i \le 1
+$$
+
+Here $x_i$ is the (fractional) decision to win auction $i$. The dual gives a threshold rule: win auction $i$ iff $v_i / c_i \ge \lambda^*$, where $\lambda^*$ is the optimal dual variable on the budget (the value of one more unit of budget). In a second-price auction, bidding $b_i = v_i / \lambda^*$ implements this exactly (you win iff $c_i \le v_i/\lambda^*$).
+
+**Pacing.** Pacing is the online estimation of $\lambda^*$, since you do not know tomorrow's auctions in advance. Two standard controllers:
+
+- Dual descent: $\lambda_{t+1} = \lambda_t \exp(\eta (\text{spend}_t - \text{target}_t))$, where $\eta$ is a step size and target is the planned spend for interval $t$. Example: $\lambda_t = 2$, $\eta = 0.01$, spend 120 against a target of 100 gives $\lambda_{t+1} = 2 e^{0.2} \approx 2.44$, so all bids shrink by about 18%.
+- A PID controller on spend rate.
+
+The control loop is shown below.
+
+```mermaid
+flowchart LR
+    S[State: time left, budget left, win rate, cost] --> A[Action: adjust lambda or bid multiplier]
+    A --> B[Bid equals value over lambda]
+    B --> AU[Auctions]
+    AU --> R[Spend and conversions]
+    R --> S
+```
+
+**Why RL fits.** That is a sequential decision problem with an obvious state (time left, budget left, recent win rate and cost) and an action (adjust $\lambda$ or a bid multiplier), which is why ads bidding is one of the more natural RL applications. Cai et al. (2017, *Real-Time Bidding by Reinforcement Learning in Display Advertising*) solve a model-based MDP; Wu et al. (2018, *Budget Constrained Bidding by Model-free Reinforcement Learning in Display Advertising*) learn the $\lambda$ adjustment with DQN and careful reward design.
+
+**The honest assessment.** Well-tuned dual controllers with good traffic forecasts (see [Forecasting for marketplaces and ads](./34_forecasting_for_marketplaces_and_ads.md)) are strong baselines, and RL gains come mostly in non-stationary traffic and multi-constraint settings (CPA caps plus budgets). In first-price and auto-bidding environments, the platform is also a stakeholder and the RL agent's environment includes other agents adapting to it.
+
+### 15. RL for notifications
+
+**The idea in one sentence.** Notifications are the cleanest sequential recommendation problem, because each send changes the user's fatigue, a bad streak can permanently close the channel, and the only outcome that counts is the incremental engagement the notification caused.
+
+**Building intuition.** The action (send or not, which item, when) has a strong state effect (fatigue, habituation), a delayed severe penalty (the user disables notifications, which removes the channel permanently), and an outcome that must be measured causally (sessions the notification caused, not sessions that would have happened anyway). Consider one decision for one user:
+
+- An uplift model says sending this notification causes 0.05 extra sessions on average.
+- A fatigue model says it raises the chance the user disables notifications by 0.002.
+- Losing the channel costs about 30 future sessions.
+
+With $\mu = 1$, the net value is $0.05 - 0.002 \times 30 = -0.01$. Hold. A myopic system that looked only at the 0.05 would send, and repeat that mistake until the user switched notifications off.
+
+**A typical formulation.** Per user, at each decision opportunity:
+
+- Action $\in \{\text{send } j, \text{hold}\}$, where $j$ indexes candidate notifications.
+- Reward = incremental sessions minus $\mu \times$ (probability of disable or unsubscribe) times its long-term cost, where $\mu$ is a trade-off weight.
+- A constraint on volume (as in section 13).
+
+The decision flow is below.
+
+```mermaid
+flowchart LR
+    F[Fatigue state: recent sends, opens] --> U[Uplift model: incremental sessions]
+    F --> D[Disable-risk model]
+    U --> N[Net value: uplift minus mu times risk times cost]
+    D --> N
+    N --> T[Per-user threshold from constrained optimiser]
+    T -->|above| S[Send]
+    T -->|below| H[Hold]
+    S --> F
+```
+
+**How it is built in practice.** Most production systems implement this as uplift models plus a per-user threshold set by a constrained optimiser (see LinkedIn's published work on notification volume optimisation, for example Gao et al., 2018), with RL entering via learned thresholds and value functions over the fatigue state. Measuring uplift correctly requires causal methods; see [Causal inference beyond A/B tests](./30_causal_inference_beyond_ab_tests.md).
+
+### 16. Multi-stakeholder rewards and exploration
+
+**The idea in one sentence.** A platform's reward mixes the interests of several parties, and both the mixing weights and the exploration budget are business decisions that should be made explicitly, measured in long-term terms, and owned by someone.
+
+**Building intuition.** A platform serves users, creators or sellers, advertisers and itself. Scalarising, $r = \sum_k w_k r_k$ (here $r_k$ is stakeholder $k$'s reward component and $w_k$ its weight), hides a political decision inside a hyperparameter. Suppose an engineer bumps the creator-exposure weight from 0.1 to 0.2 because it won the last A/B test on a two-week metric. That one-line change has just reallocated traffic between creators and users with no named owner and no long-term evidence. Constraints make the trade-off explicit instead ("creator exposure Gini at most x", "ad load at most y"; the Gini coefficient measures how unequally exposure is spread).
+
+**Setting the weights.** The weights should be set by measured exchange rates (how much long-term retention one unit of each component buys) and owned by a named decision-maker, not tuned by whoever runs the last A/B test. For example, if past experiments show that 1% more watch time buys 0.5% more 28-day retention while 1% more creator uploads buys 0.2%, the relative weights should reflect that 5 to 2 ratio unless leadership deliberately decides otherwise.
+
+**Exploration as a budget.** Exploration in production is a budget, typically spent in a few ways:
+
+- A few percent of traffic or a few slots per page. At 100 million daily impressions, a 3% budget is 3 million exploration impressions a day.
+- Boltzmann sampling (sampling items with probability proportional to the exponential of their score) in candidate generation rather than argmax.
+- Optimistic boosts for fresh items.
+- Logging the exact propensities so the exploration data is usable for off-policy learning and evaluation (sections 5, 6 and 12).
+
+**Why it is under-funded.** Its value is long-term and ecosystem-level (corpus coverage, creator onboarding, better future models), which is why it is routinely under-funded when judged on short-term A/B metrics. Chen et al. (2021, *Values of User Exploration in Recommender Systems*) argue for measuring it with long-term and user-level metrics. The chain below shows why short tests miss the value.
+
+```mermaid
+flowchart LR
+    E[Exploration budget] --> C[Short-term cost: slightly worse slates]
+    E --> D[More diverse logged data with propensities]
+    D --> M[Better future models]
+    E --> N[New creators and items get discovered]
+    N --> K[Healthier corpus]
+    M --> L[Long-term retention]
+    K --> L
+```
+
+A two-week A/B test sees the short-term cost clearly and the long-term benefit barely at all.
+
+### 17. The RLHF connection
+
+**The idea in one sentence.** RLHF for large language models is the same mathematics as off-policy recommendation: a learned reward model, a policy optimised against it, and an explicit anchor that stops the policy drifting too far from a trusted reference.
+
+**Building intuition.** RLHF for LLMs (see [LLM training and alignment](./18_llm_training_and_alignment.md)) fits a reward model from pairwise preferences using the Bradley-Terry model, which says the probability a rater prefers response $y_1$ over $y_2$ is $\sigma(r(x,y_1) - r(x,y_2))$, where $\sigma$ is the logistic function. Then it optimises a KL-regularised policy objective:
+
+$$
+\max_\pi\; \mathbb{E}_{x,\, y \sim \pi}[r(x,y)] - \beta\, \mathrm{KL}\left(\pi(\cdot \mid x)\,\|\,\pi_{\text{ref}}(\cdot \mid x)\right), \qquad \pi^*(y \mid x) \propto \pi_{\text{ref}}(y \mid x)\exp(r(x,y)/\beta)
+$$
+
+Here $x$ is a prompt, $y$ a response, $r(x,y)$ the reward model's score, $\pi_{\text{ref}}$ the reference policy (usually the supervised fine-tuned model), $\beta$ the KL strength (not the behaviour policy of earlier sections; the letter is reused by convention), and $\pi^*$ the closed-form optimum.
+
+**A worked example of the anchor.** Take two responses, each with reference probability 0.5, and rewards 1 and 0.
+
+- With $\beta = 0.5$: weights are $e^{2} \approx 7.39$ and $1$, so $\pi^* \approx 0.88$ and $0.12$.
+- With $\beta = 2$: weights are $e^{0.5} \approx 1.65$ and $1$, so $\pi^* \approx 0.62$ and $0.38$.
+
+A larger $\beta$ keeps the policy closer to the reference; a smaller one lets the reward dominate. That is exactly the conservatism dial of offline RL.
+
+**The mapping.**
+
+| LLM alignment | Recommendation |
+| --- | --- |
+| KL anchor to $\pi_{\text{ref}}$ | Behaviour-policy constraint in offline RL (weight caps, BCQ, CQL) |
+| Reward hacking | Clickbait |
+| Reward model from preferences | Satisfaction model from surveys |
+| DPO | Fitting the policy directly, since the optimum has a closed form |
+
+DPO is the observation that the optimum has a closed form, so you can fit the policy directly from preference pairs without a separate RL loop.
+
+**The transfer goes both ways.** Recommendation contributes decades of experience with logged bandit feedback, propensities and proxy gaming; LLM alignment contributes scalable preference collection and the habit of an explicit reference-policy anchor. See also [LLMs for search and recommendation](./19_llms_for_search_and_recommendation.md).
+
+**The whole production loop.** The diagram ties together the pieces of this primer: serving with propensities, multi-signal rewards, offline training with importance sampling and pessimism, off-policy evaluation, and a guarded A/B test before the new policy becomes the next behaviour policy.
 
 ```mermaid
 flowchart LR
@@ -289,15 +777,58 @@ flowchart LR
   G --> P
 ```
 
-### The real-world track record
+### 18. The real-world track record
 
-A fair summary, which candidates should be able to give without either hype or dismissal:
+**The idea in one sentence.** RL has real, documented wins in recommendation and ads, but many teams matched those wins with supervised value models plus better objectives and exploration, so the mature position is to use the RL framing everywhere and RL algorithms only where state effects are large and measurable.
 
-- **Documented wins.** Off-policy REINFORCE candidate generation at YouTube (Chen et al., 2019) reported among the larger single launches of its period, with most of the gain attributed to the off-policy and top-K corrections; SlateQ was tested live on YouTube with engagement gains; short-video platforms report retention gains from RL that targets return time; budget pacing and auto-bidding use sequential control broadly; notification systems routinely use constrained optimisation over fatigue state.
-- **Where supervised value models won.** Many teams found that a multi-task ranker (see [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md)) predicting short-term outcomes plus a few long-term-proxy heads, combined with a tuned value formula and an exploration budget, matched an RL system's online gains. Ablations often show the RL win decomposes into (a) a better objective, (b) importance weighting of logged data, and (c) more exploration, each of which can be adopted without sequential credit assignment.
-- **Why that happens.** Per-request state effects are small and noisy relative to the variance of off-policy estimators; the critic is hard to validate; and the debugging, monitoring and on-call cost of RL systems is high.
+**Building intuition.** Imagine an RL launch that improves daily active users by 1%. An ablation study then shows that changing the objective to include a retention-proxy head gets 0.5%, importance-weighting the logged data gets 0.3%, and the extra exploration gets 0.2%. Each of those can be adopted in a supervised ranker without any sequential credit assignment. Such decompositions are why the evidence is mixed, and a candidate should be able to give a fair summary without either hype or dismissal.
 
-The Principal position is not "RL good" or "RL bad". It is: adopt the RL framing everywhere (policies, propensities, counterfactual evaluation, exploration), and adopt RL algorithms where the state effect is large and measurable.
+**Documented wins.**
+
+- Off-policy REINFORCE candidate generation at YouTube (Chen et al., 2019) reported among the larger single launches of its period, with most of the gain attributed to the off-policy and top-K corrections.
+- SlateQ was tested live on YouTube with engagement gains.
+- Short-video platforms report retention gains from RL that targets return time.
+- Budget pacing and auto-bidding use sequential control broadly.
+- Notification systems routinely use constrained optimisation over fatigue state.
+
+**Where supervised value models won.** Many teams found that a multi-task ranker (see [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md)) predicting short-term outcomes plus a few long-term-proxy heads, combined with a tuned value formula and an exploration budget, matched an RL system's online gains. Ablations often show the RL win decomposes into:
+
+1. a better objective,
+2. importance weighting of logged data, and
+3. more exploration,
+
+each of which can be adopted without sequential credit assignment.
+
+**Why that happens.**
+
+- Per-request state effects are small and noisy relative to the variance of off-policy estimators.
+- The critic is hard to validate.
+- The debugging, monitoring and on-call cost of RL systems is high (see [Production ML systems](./22_production_ml_systems.md)).
+
+The decision tree below summarises when to reach for RL algorithms rather than just the RL framing.
+
+```mermaid
+flowchart TD
+    A[New ranking or control problem] --> B[Adopt RL framing: policies, propensities, counterfactual evaluation, exploration]
+    B --> C[Is the state effect large and measurable]
+    C -->|no| D[Supervised multi-task value model plus exploration budget]
+    C -->|yes| E[Is there a reliable reward and evaluation path]
+    E -->|no| F[Fix reward and logging first]
+    E -->|yes| G[Use RL algorithms with conservatism and guarded rollout]
+```
+
+**The Principal position.** It is not "RL good" or "RL bad". It is: adopt the RL framing everywhere (policies, propensities, counterfactual evaluation, exploration), and adopt RL algorithms where the state effect is large and measurable.
+
+### Key takeaways
+
+- Recommendation is a sequential decision problem (an MDP, really a POMDP); the choice of step granularity and reward matters more than the choice of algorithm.
+- Production RL for recommendation is always off-policy and offline: importance weights, the top-K correction and a learned behaviour head (with stop-gradient) are what made REINFORCE work at YouTube scale.
+- Importance weights need taming: clip, self-normalise, use doubly robust estimators, and report the effective sample size $n_{\text{eff}}$ next to every off-policy number.
+- Value-based methods carry the key conceptual lesson of SlateQ: rank by long-term value weighted by a choice model, not by CTR.
+- Weight caps, BCQ masks, CQL pessimism and the RLHF KL anchor all say the same thing: do not trust estimates where the behaviour policy put no mass, and accept that safety costs improvement.
+- Reward design defines the product: use satisfaction models, potential-based shaping and causally validated surrogates, and put integrity limits into the formulation as constraints or hard filters.
+- Simulators are for testing code and stress-testing behaviour; slate OPE (pseudoinverse, self-normalised) and guarded A/B tests with long-term holdouts make launch decisions.
+- Adopt the RL framing everywhere; adopt RL algorithms where the state effect is large and measurable, such as notifications, bidding and retention.
 
 ## Question bank
 

@@ -31,13 +31,27 @@ This chapter goes into the internals. For the system-level view of feature store
 
 ## Primer: what you must own
 
-### Anatomy of a DLRM-style training step
+This primer explains how large recommendation and ads models are actually trained: where the parameters live, how data moves between GPUs, why the hardware looks underused, and how the surrounding systems (data loading, checkpointing, streaming joins, feature stores) keep the trainer fed and safe. It starts with the anatomy of one training step and the memory arithmetic that follows from it, then works outward to communication, caching, kernels, pipelining, data, reliability, hardware and cost. Each section opens with the idea in one sentence, builds intuition with a concrete example, and only then gives formulas. One fact runs through every section: recsys models are dominated by huge, sparsely accessed embedding tables, and that single property shapes the whole infrastructure.
 
-The canonical architecture (Naumov et al., 2019, DLRM) has three parts: sparse categorical features mapped through embedding tables and pooled, dense features through a bottom MLP, and an interaction (dot products, DCN cross layers, or attention) feeding a top MLP. Modern rankers replace the interaction with transformers over user sequences, but the infrastructure skeleton is unchanged: **a very large, sparsely accessed, memory-bound embedding layer and a comparatively small, dense, compute-bound network.**
+### 1. Anatomy of a DLRM-style training step
 
-The size asymmetry drives everything. A production ranker can have 10-100 billion embedding parameters (sometimes over a trillion) and 50-500 million dense parameters. Embeddings cannot be replicated on each GPU, so they are **model-parallel**; the dense network is small enough to replicate, so it is **data-parallel**. This is hybrid parallelism, the design in TorchRec (Ivchenko et al., 2022), HugeCTR and Meta's ZionEX work (Mudigere et al., 2022).
+**The idea in one sentence.** A recommendation model is a gigantic, memory-bound lookup table glued to a small, compute-bound neural network, so the two halves are parallelised in different ways.
 
-One synchronous step on $W$ GPUs, each with local batch $B_\ell$:
+**Building intuition.** Picture a ranking model scoring "will this user click this video?". Some inputs are **dense**: numbers such as the user's age of account or the video's watch-through rate. Most inputs are **sparse categorical** features: the user ID, the video ID, the last 50 videos watched, the creator ID. A sparse feature is turned into numbers by looking up a row in an **embedding table** (one learned vector per ID). When a feature has several IDs, such as a watch history, the looked-up rows are **pooled** (summed or averaged) into one vector; this group of IDs is called a **bag**.
+
+The canonical architecture (Naumov et al., 2019, DLRM) has three parts:
+
+- sparse categorical features mapped through embedding tables and pooled;
+- dense features passed through a **bottom MLP**;
+- an **interaction** layer (dot products, DCN cross layers, or attention) feeding a **top MLP** that produces the prediction.
+
+Modern rankers replace the interaction with transformers over user sequences, but the infrastructure skeleton is unchanged: **a very large, sparsely accessed, memory-bound embedding layer and a comparatively small, dense, compute-bound network.**
+
+**The size asymmetry drives everything.** A production ranker can have 10-100 billion embedding parameters (sometimes over a trillion) and 50-500 million dense parameters. A quick sense of scale: 50 billion FP16 embedding parameters is 100 GB, more than one 80 GB GPU holds, while 200 million dense FP16 parameters is only 400 MB.
+
+So embeddings cannot be replicated on each GPU. Instead each GPU holds a different slice of the tables, which is called **model-parallel**. The dense network is small enough to copy onto every GPU, with each GPU processing different examples, which is called **data-parallel**. Using both at once is **hybrid parallelism**, the design in TorchRec (Ivchenko et al., 2022), HugeCTR and Meta's ZionEX work (Mudigere et al., 2022).
+
+**One synchronous step.** Suppose there are $W$ GPUs, each with a local batch of $B_\ell$ examples. Here $W$ is the world size (number of GPUs) and $B_\ell$ is the number of examples each GPU starts with. The diagram shows the flow of one step; the two branches at the end run concurrently.
 
 ```mermaid
 flowchart LR
@@ -51,19 +65,31 @@ flowchart LR
   H --> I[Dense optimiser step]
 ```
 
-1. **Input distribution.** Each GPU holds a batch with sparse IDs for all features (jagged tensors: per-feature lengths and values). It must send the IDs for feature $f$ to whichever GPU owns the shard of table $f$ that contains those rows. This is an all-to-all of variable-length index tensors (a "KJT all-to-all" in TorchRec terms).
-2. **Lookup and pooling.** Each GPU runs a fused embedding-bag kernel over all its local shards: gather rows, apply per-sample weights, sum or mean within each bag, produce pooled vectors of shape (global batch slice, features owned, $d$).
+1. **Input distribution.** Each GPU holds a batch with sparse IDs for all features, stored as **jagged tensors** (per-feature lengths plus a flat list of values, because bags have different sizes). It must send the IDs for feature $f$ to whichever GPU owns the shard of table $f$ containing those rows. This is an **all-to-all** (every GPU sends a different piece to every other GPU) of variable-length index tensors, a "KJT all-to-all" in TorchRec terms (KJT is KeyedJaggedTensor).
+2. **Lookup and pooling.** Each GPU runs a fused embedding-bag kernel over all its local shards: gather rows, apply per-sample weights, sum or mean within each bag, and produce pooled vectors of shape (global batch slice, features owned, $d$), where $d$ is the embedding dimension.
 3. **Output distribution.** Pooled vectors are routed back to the GPU that owns each sample: a second all-to-all, this time dense and fixed-size.
-4. **Dense forward and backward.** Purely data-parallel. Produces gradients for dense weights and for the pooled embeddings.
-5. **Backward all-to-all.** Gradients for pooled vectors flow back to the shard owners (reverse of step 3).
+4. **Dense forward and backward.** Purely data-parallel. This produces gradients for the dense weights and for the pooled embeddings.
+5. **Backward all-to-all.** Gradients for pooled vectors flow back to the shard owners (the reverse of step 3).
 6. **Sparse update.** Each shard owner expands pooled gradients to row gradients, aggregates duplicates, and applies the optimiser to touched rows only, usually fused into the backward kernel so the gradient is never materialised.
-7. **Dense all-reduce.** Dense gradients are all-reduced (ring or tree), overlapped with backward computation in buckets, exactly as in DDP.
+7. **Dense all-reduce.** Dense gradients are **all-reduced** (summed across all GPUs, by ring or tree algorithms), overlapped with backward computation in buckets, exactly as in PyTorch DDP.
 
-Note what is absent: there is no all-reduce of embedding gradients. Each row has a single owner, and updates are local. That is the whole point of model-parallel embeddings.
+**A tiny walk-through.** Take $W = 2$ GPUs and one table, "video ID", split so GPU 0 owns even IDs and GPU 1 owns odd IDs. GPU 0's example has history bag {4, 7}. In step 1, GPU 0 keeps ID 4 and sends ID 7 to GPU 1. In step 2, GPU 0 looks up row 4 and GPU 1 looks up row 7; each produces a partial pooled vector. In step 3, GPU 1 sends its partial vector back, and GPU 0 adds the two to get the full pooled vector for its example. In backward, the gradient for that pooled vector travels the same route in reverse, and GPU 1 updates row 7 locally.
 
-### Memory arithmetic
+**What is absent.** There is no all-reduce of embedding gradients. Each row has a single owner, and updates are local. That is the whole point of model-parallel embeddings.
 
-For a table with $N$ rows, dimension $d$, $b_w$ bytes per weight, the weight footprint is $N d b_w$. Optimiser state adds:
+### 2. Memory arithmetic
+
+**The idea in one sentence.** The bytes needed to store the tables and their optimiser state, not the FLOPs, decide the minimum number of GPUs you must buy.
+
+**Building intuition.** Think of a warehouse: before asking how fast the workers are, you ask how many shelves you need. For a table with $N$ rows and dimension $d$, the weight footprint is
+
+$$
+\text{bytes} = N \, d \, b_w
+$$
+
+Here $N$ is the number of rows (IDs), $d$ is the embedding dimension, and $b_w$ is the bytes per weight (4 for FP32, 2 for FP16 or BF16).
+
+The optimiser adds its own state on top:
 
 | Optimiser | State per row | Overhead for $d=128$ FP32 |
 |---|---|---|
@@ -72,11 +98,25 @@ For a table with $N$ rows, dimension $d$, $b_w$ bytes per weight, the weight foo
 | Element-wise Adagrad | $d$ scalars | 100% |
 | Adam | $2d$ scalars | 200% |
 
-Row-wise Adagrad (one accumulator per row, using the mean squared gradient across the row) is the default for recsys embeddings precisely because it is almost free in memory while still giving per-row adaptive learning rates, which matters because row frequencies span eight orders of magnitude. Element-wise Adam on embeddings triples memory for a gain that is usually small and sometimes negative.
+The 0.8% is simply $1/128$: one extra float for every 128 weights.
 
-Worked example: 5 billion rows across all tables, $d=128$, FP32 weights with row-wise Adagrad: $5\times10^9 \times 128 \times 4 = 2.56$ TB plus 20 GB of state. FP16 weights halve that to 1.28 TB. An 8-GPU H100 node has 640 GB of HBM, of which perhaps 60-70% is usable for tables after activations, workspace, communication buffers and the dense model. So FP16 needs about 3-4 nodes for capacity alone; FP32 needs 6-8. Capacity, not compute, sets the minimum cluster size. That is the defining fact of recsys training.
+**Why row-wise Adagrad is the default.** Row-wise Adagrad keeps one accumulator per row, using the mean squared gradient across the row. It is almost free in memory, yet still gives each row its own adaptive learning rate. That matters because row frequencies span eight orders of magnitude: a viral video may be seen a hundred million times a day while a tail video is seen once, and each should take steps of a sensible size. Element-wise Adam on embeddings triples memory for a gain that is usually small and sometimes negative.
 
-### Sharding strategies
+**Worked example.** Take 5 billion rows across all tables, $d = 128$, FP32 weights and row-wise Adagrad.
+
+- Weights: $5\times10^9 \times 128 \times 4 = 2.56$ TB.
+- Optimiser state: $5\times10^9 \times 4$ bytes $= 20$ GB.
+- FP16 weights halve the weights to 1.28 TB.
+
+An 8-GPU H100 node has 640 GB of HBM (high-bandwidth memory on the GPU), of which perhaps 60-70% is usable for tables after activations, workspace, communication buffers and the dense model, so roughly 400-450 GB. FP16 therefore needs about 3-4 nodes for capacity alone; FP32 needs 6-8.
+
+**Why it matters in practice.** Capacity, not compute, sets the minimum cluster size. That is the defining fact of recsys training, and it explains why later sections care so much about caching, low precision and memory tiers.
+
+### 3. Sharding strategies
+
+**The idea in one sentence.** Sharding decides how each embedding table is cut up and spread over GPUs, trading memory balance against communication.
+
+**Building intuition.** Imagine splitting a library across branches. You can put whole collections in different branches (by table), split one huge collection by shelf number (by row), split each book's chapters across branches (by column), or put popular books in every branch (replicate). Each choice changes who walks where to fetch a book.
 
 | Strategy | Mechanism | Use when | Cost |
 |---|---|---|---|
@@ -86,17 +126,60 @@ Worked example: 5 billion rows across all tables, $d=128$, FP32 weights with row
 | Table-row-wise (TWRW) | Row-wise within one node only | Big tables; exploit NVLink, avoid inter-node traffic | Node-level imbalance |
 | Data-parallel (DP) | Replicate on every device | Small hot tables | Memory duplication; all-reduce of table gradients |
 
-Two subtleties interviewers like. First, row-wise sharding with output pooling has a choice: each shard returns **partial sums** for every bag (reduce-scatter style: a sample's bag may have rows on many shards, so partial pooled vectors are summed after the exchange) rather than raw rows; that keeps the output volume at $B \times d$ per shard instead of $B \times L \times d$. Second, data-parallel tables convert sparse gradients into a dense all-reduce of the entire table; that is only cheaper than the all-to-all for tables of a few MB at most.
+The diagram is a quick decision guide that follows the table.
 
-### Planners and cost models
+```mermaid
+flowchart TD
+    A[Embedding table] --> B[Fits on one GPU]
+    B -->|no| C[Row-wise or table-row-wise]
+    B -->|yes| D[Tiny and hot]
+    D -->|yes| E[Data-parallel replicate]
+    D -->|no| F[Very wide or causes imbalance]
+    F -->|yes| G[Column-wise]
+    F -->|no| H[Table-wise]
+```
 
-A **planner** assigns each table a sharding type and device placement to minimise step time subject to memory. TorchRec's planner illustrates the pattern: enumerate candidate shardings per table, estimate each candidate's memory (HBM and host) and its compute and communication time from a cost model (lookup bytes, pooling factor, bandwidths of HBM, NVLink, network), then search (greedy or heuristic partitioning, bin-packing variants) for a placement that minimises the **maximum** per-device cost, because a synchronous step runs at the speed of the slowest device. Research systems (RecShard, Sethi et al., 2022; AutoShard and DreamShard, Zha et al., 2022) use profiled access statistics or learned cost models.
+**Subtlety one: partial sums in row-wise sharding.** A sample's bag may have rows on many shards. Rather than ship raw rows back, each shard returns **partial sums** for every bag, and the partial pooled vectors are summed after the exchange (reduce-scatter style). That keeps output volume at $B \times d$ per shard instead of $B \times L \times d$, where $B$ is the batch size and $L$ is the number of IDs per bag. With $L = 20$, that is 20 times less data.
 
-The inputs that matter, in order: table size, **pooling factor** (average IDs per bag, which sets lookup bytes), access skew (which sets cache hit rates), embedding dim, and topology. Planners that use only table size produce memory-feasible but slow plans. The thing nobody tells you is that pooling factors drift: a feature that had length 20 when the plan was made has length 80 after the product team extended the history window, and the plan silently becomes imbalanced. Re-plan on every material model or data change and monitor per-rank step time.
+**Subtlety two: data-parallel tables are not free.** Replication converts sparse gradients into a dense all-reduce of the entire table. A 4 MB table costs about 8 MB of ring all-reduce traffic per GPU per step regardless of how few rows were touched. That is only cheaper than the all-to-all for tables of a few MB at most.
 
-### All-to-all communication math
+### 4. Planners and cost models
 
-Let $W$ devices, local batch $B_\ell$, $F$ sparse features, average pooling factor $L$, embedding dim $d$, $b_e$ bytes per embedding element, $b_i$ bytes per index. With features spread across devices, each device sends a fraction $(W-1)/W$ of its data to others.
+**The idea in one sentence.** A planner is an optimiser that picks a sharding type and a device for every table so the slowest GPU is as fast as possible, while everything still fits in memory.
+
+**Building intuition.** In a synchronous step, every GPU waits for the last one to finish, like a relay team that can only start the next lap when the slowest runner arrives. Suppose four GPUs have step costs of 10, 10, 10 and 16 ms. The step takes 16 ms, not the average of 11.5 ms. Moving one table from GPU 4 to GPU 1 so costs become 13, 10, 10, 13 cuts the step to 13 ms, a 19% speed-up without any new hardware. So planners minimise the **maximum** per-device cost.
+
+**How TorchRec's planner works.** It illustrates the general pattern, shown in the diagram below.
+
+```mermaid
+flowchart LR
+    A[Tables and stats] --> B[Enumerate candidate shardings per table]
+    B --> C[Estimate memory: HBM and host]
+    B --> D[Estimate compute and comms time from cost model]
+    C --> E[Search placement: greedy or bin-packing]
+    D --> E
+    E --> F[Plan minimising max per-device cost]
+```
+
+The cost model uses lookup bytes, pooling factor, and the bandwidths of HBM, NVLink and the network. The search is greedy or heuristic partitioning, often a bin-packing variant. Research systems go further: RecShard (Sethi et al., 2022) and AutoShard and DreamShard (Zha et al., 2022) use profiled access statistics or learned cost models.
+
+**The inputs that matter, in order.**
+
+1. Table size.
+2. **Pooling factor**: the average number of IDs per bag, which sets lookup bytes.
+3. Access skew, which sets cache hit rates.
+4. Embedding dim.
+5. Topology.
+
+Planners that use only table size produce memory-feasible but slow plans.
+
+**A common trap.** Pooling factors drift. A feature that had length 20 when the plan was made has length 80 after the product team extended the history window. That table's lookup cost just quadrupled, and the plan silently becomes imbalanced. Re-plan on every material model or data change and monitor per-rank step time.
+
+### 5. All-to-all communication math
+
+**The idea in one sentence.** You can estimate the network traffic of every step from batch size, feature count, bag length and embedding size, and that estimate often shows the step is communication-bound.
+
+**Building intuition.** Use these symbols: $W$ devices, local batch $B_\ell$, $F$ sparse features, average pooling factor $L$, embedding dim $d$, $b_e$ bytes per embedding element and $b_i$ bytes per index. With features spread across devices, each device keeps $1/W$ of its data and sends the remaining fraction $(W-1)/W$ to others.
 
 **Input all-to-all (IDs)** per device:
 
@@ -104,36 +187,67 @@ $$
 V_{\text{in}} \approx B_\ell \, F \, L \, b_i \cdot \frac{W-1}{W}.
 $$
 
+Each of $B_\ell$ examples has $F$ features with $L$ IDs each, and each ID takes $b_i$ bytes.
+
 **Output all-to-all (pooled vectors)** per device, forward, and the same again for gradients in backward:
 
 $$
 V_{\text{out}} \approx B_\ell \, F \, d \, b_e \cdot \frac{W-1}{W}.
 $$
 
-Numbers: $B_\ell = 4096$, $F = 300$, $L = 20$, $d = 128$, FP16 embeddings ($b_e = 2$), int32 indices ($b_i = 4$), $W = 64$. Then $V_{\text{in}} \approx 4096 \cdot 300 \cdot 20 \cdot 4 \approx 98$ MB and $V_{\text{out}} \approx 4096 \cdot 300 \cdot 128 \cdot 2 \approx 315$ MB, each per direction per step. With 64 GPUs over 8 nodes, about $7/8$ of the traffic crosses the network. At 50 GB/s per GPU (one 400 Gb/s NIC per GPU, achievable perhaps 40 GB/s), forward output alone is about 7-8 ms; forward plus backward plus IDs is about 640 MB on the network, 16 ms at 40 GB/s and closer to 20 ms at realistic all-to-all efficiency. If dense compute is 15 ms, the step is communication-bound unless overlapped.
+After pooling, each example-feature pair is one vector of $d$ elements, each of $b_e$ bytes.
 
-Observations that separate strong candidates:
+**Worked example.** Take $B_\ell = 4096$, $F = 300$, $L = 20$, $d = 128$, FP16 embeddings ($b_e = 2$), int32 indices ($b_i = 4$), $W = 64$.
 
-- **IDs are not free.** With long sequences ($L$ in the hundreds for user history features), the input all-to-all can exceed the output all-to-all. Int64 indices double it. Deduplicating IDs per batch before sending (a hot item appears thousands of times in a batch) can cut volume by 2-10x on skewed features.
-- **All-to-all is bisection-bound.** Unlike ring all-reduce, whose per-device volume is about $2P$ independent of $W$, all-to-all sends traffic between all pairs. On a non-blocking fat tree it scales; on an oversubscribed network it degrades badly as $W$ grows. Topology-aware sharding (TWRW, hierarchical all-to-all: intra-node over NVLink first, then inter-node) is the standard remedy.
-- **Weak scaling keeps per-device volume roughly constant**, but the fraction crossing nodes rises toward 1 and latency per message grows with $W$ because message sizes per pair shrink as $1/W$. At very large $W$, all-to-all becomes latency-bound with many tiny messages.
-- **Dense all-reduce** of $P$ dense parameters costs $2P b \, (W-1)/W$ per device for a ring. For $P = 200$M in BF16 that is about 800 MB per step, comparable to the sparse traffic, but it overlaps nicely with backward. Gradient compression or less frequent dense synchronisation are levers when it does not.
+- $V_{\text{in}} \approx 4096 \cdot 300 \cdot 20 \cdot 4 \approx 98$ MB.
+- $V_{\text{out}} \approx 4096 \cdot 300 \cdot 128 \cdot 2 \approx 315$ MB, each per direction per step.
 
-### Why MFU is low and what to measure instead
+With 64 GPUs over 8 nodes, about $7/8$ of the traffic crosses the network (only peers in the same node are reachable over NVLink). Assume 50 GB/s per GPU (one 400 Gb/s NIC per GPU), achievable perhaps 40 GB/s.
 
-Model FLOPs utilisation (achieved model FLOPs divided by peak) is the LLM headline metric. For recsys it is typically 1-10%, and that is mostly structural:
+- Forward output alone: $315 \times 7/8 \approx 275$ MB, about 7-8 ms.
+- Forward output plus backward gradient plus IDs: about 640 MB on the network, 16 ms at 40 GB/s, and closer to 20 ms at realistic all-to-all efficiency.
 
-- Embedding pooling has arithmetic intensity near zero: one add per 2 bytes read in FP16. It is bound by HBM bandwidth (about 3.35 TB/s on H100) and random-access efficiency, not FLOPs.
+If dense compute is 15 ms, the step is communication-bound unless overlapped.
+
+**Observations that separate strong candidates.**
+
+- **IDs are not free.** With long sequences ($L$ in the hundreds for user history features), the input all-to-all can exceed the output all-to-all; at $L = 200$ and int32, IDs would be about 983 MB against 315 MB of pooled vectors. Int64 indices double it. Deduplicating IDs per batch before sending (a hot item appears thousands of times in a batch) can cut volume by 2-10x on skewed features.
+- **All-to-all is bisection-bound.** Ring all-reduce has a per-device volume of about $2P$ independent of $W$, where $P$ is the payload size. All-to-all sends traffic between all pairs, so it stresses the **bisection bandwidth** (the capacity across the cut that splits the cluster in half). On a non-blocking fat tree it scales; on an oversubscribed network it degrades badly as $W$ grows. Topology-aware sharding (TWRW, hierarchical all-to-all: intra-node over NVLink first, then inter-node) is the standard remedy.
+- **Weak scaling keeps per-device volume roughly constant**, but the fraction crossing nodes rises toward 1, and latency per message grows with $W$ because message sizes per pair shrink as $1/W$. At very large $W$, all-to-all becomes latency-bound with many tiny messages. For example, 315 MB split over 1,024 peers is about 300 KB per message.
+- **Dense all-reduce** of $P$ dense parameters costs $2P b \, (W-1)/W$ per device for a ring, where $b$ is bytes per parameter. For $P = 200$M in BF16 that is about 800 MB per step, comparable to the sparse traffic, but it overlaps nicely with backward. Gradient compression or less frequent dense synchronisation are levers when it does not.
+
+### 6. Why MFU is low and what to measure instead
+
+**The idea in one sentence.** Recsys training is limited by memory bandwidth, network and data loading, none of which produce FLOPs, so a low FLOPs utilisation is normal and the wrong thing to optimise.
+
+**Building intuition.** **Model FLOPs utilisation (MFU)** is achieved model FLOPs divided by the hardware's peak FLOPs. It is the headline metric for LLM training. For recsys it is typically 1-10%, and that is mostly structural:
+
+- Embedding pooling has **arithmetic intensity** (FLOPs per byte moved) near zero: one add per 2 bytes read in FP16. It is bound by HBM bandwidth (about 3.35 TB/s on H100) and random-access efficiency, not FLOPs.
 - All-to-all and data loading time contributes zero FLOPs.
 - Dense networks are small and shaped awkwardly (many narrow MLPs, element-wise feature interaction ops), giving poor tensor-core occupancy.
 
-Example: dense forward of 50 MFLOP per example, times 3 for forward plus backward, is 150 MFLOP. At 120k examples/s per H100 that is 18 TFLOP/s against a BF16 dense peak near 990 TFLOP/s: under 2% MFU, while the GPU may be fully saturated on HBM bandwidth and the NIC at 80% of line rate.
+**Worked example.** Dense forward is 50 MFLOP per example. Forward plus backward is about 3 times that, so 150 MFLOP. At 120k examples/s per H100:
 
-The right metrics are **examples per second per dollar** (or per watt), **step time breakdown** (input, all-to-all, lookup, dense, all-reduce, optimiser, exposed versus overlapped), **HBM bandwidth utilisation** in embedding kernels, and **network utilisation**. MFU becomes meaningful again as rankers adopt large sequence transformers (generative recommenders), which is exactly why those architectures change the hardware conversation.
+$$
+150 \times 10^6 \times 1.2 \times 10^5 = 1.8 \times 10^{13} \text{ FLOP/s} = 18 \text{ TFLOP/s}
+$$
 
-### Embedding caching and memory tiers
+Against a BF16 dense peak near 990 TFLOP/s, that is under 2% MFU, while the GPU may be fully saturated on HBM bandwidth and the NIC at 80% of line rate. The hardware is busy; it is just busy moving bytes.
 
-When tables exceed aggregate HBM, a tiered store holds rows:
+**What to measure instead.**
+
+- **Examples per second per dollar** (or per watt).
+- **Step time breakdown**: input, all-to-all, lookup, dense, all-reduce, optimiser, each split into exposed versus overlapped time.
+- **HBM bandwidth utilisation** in embedding kernels.
+- **Network utilisation**.
+
+**Why it matters in practice.** MFU becomes meaningful again as rankers adopt large sequence transformers (generative recommenders), which is exactly why those architectures change the hardware conversation. See [Transformers and LLM internals](./17_transformers_and_llm_internals.md) for the compute side.
+
+### 7. Embedding caching and memory tiers
+
+**The idea in one sentence.** When tables exceed total GPU memory, keep the popular rows in fast HBM and the rest in slower, bigger tiers, relying on skewed popularity to make most lookups hit the fast tier.
+
+**Building intuition.** It is like a kitchen: the spices you use daily sit on the counter, the rest are in the pantry, and bulk stock is in the basement. When tables exceed aggregate HBM, a tiered store holds rows:
 
 | Tier | Typical capacity per node | Bandwidth to GPU | Role |
 |---|---|---|---|
@@ -142,86 +256,197 @@ When tables exceed aggregate HBM, a tiered store holds rows:
 | CPU memory via NVLink-C2C (Grace Hopper) | up to 480 GB per superchip | about 900 GB/s total | Warm rows with better bandwidth |
 | NVMe SSD | 10-60 TB | a few GB/s, high latency | Cold rows, needs prefetch |
 
-**UVM** (unified virtual memory) lets kernels dereference host memory directly; simple but slow at page-fault granularity. **Software-managed caches** (FBGEMM's split table-batched embeddings with an LRU or LFU cache in HBM) are better: before the lookup, a prefetch kernel identifies missing rows, fetches them in bulk, evicts victims and writes dirty rows back. Because recsys access is heavy-tailed, a small cache absorbs most traffic.
+**Two ways to reach host memory.** **UVM** (unified virtual memory) lets kernels dereference host memory directly. It is simple but slow at page-fault granularity. **Software-managed caches**, such as FBGEMM's split table-batched embeddings with an LRU (least recently used) or LFU (least frequently used) cache in HBM, are better. The flow is shown below.
 
-**Hit-rate derivation under Zipf.** If row popularity follows $p_k \propto k^{-s}$ over $N$ rows and the cache holds the top $C$ rows, the hit rate is
+```mermaid
+flowchart LR
+    A[Next batch IDs] --> B[Prefetch kernel finds missing rows]
+    B --> C[Bulk fetch from host DRAM]
+    C --> D[Evict victim rows from HBM cache]
+    D --> E[Write dirty victims back to host]
+    C --> F[Insert rows into HBM cache]
+    F --> G[Lookup runs fully from HBM]
+```
+
+Because recsys access is heavy-tailed, a small cache absorbs most traffic.
+
+**Hit-rate derivation under Zipf.** Assume row popularity follows a **Zipf law** $p_k \propto k^{-s}$ over $N$ rows. Here $k$ is a row's popularity rank, $p_k$ its access probability, and $s$ the skew (larger $s$ means more concentrated). If the cache holds the top $C$ rows, the hit rate is the share of probability mass in those rows:
 
 $$
 h(C) = \frac{\sum_{k=1}^{C} k^{-s}}{\sum_{k=1}^{N} k^{-s}}.
 $$
 
-For $s = 1$, $h \approx \ln C / \ln N$. With $N = 10^9$ and $C = 10^7$ (1% of rows), $h \approx 16.1/20.7 \approx 0.78$. For $s = 1.2$ the hit rate is well above 0.9. Real caches do worse than this ideal because popularity shifts and LRU is not an oracle, but the shape is right: the effective bandwidth is
+For $s = 1$, each sum is a harmonic number, roughly a natural log, so $h \approx \ln C / \ln N$. With $N = 10^9$ and $C = 10^7$ (1% of rows), $h \approx 16.1/20.7 \approx 0.78$. For $s = 1.2$ the hit rate is well above 0.9. Real caches do worse than this ideal because popularity shifts and LRU is not an oracle, but the shape is right.
+
+**Effective bandwidth.** Time per byte is a weighted average of the two tiers:
 
 $$
 \frac{1}{BW_{\text{eff}}} = \frac{h}{BW_{\text{HBM}}} + \frac{1-h}{BW_{\text{host}}},
 $$
 
-and with a 60x bandwidth gap, the miss path dominates as soon as $1-h$ exceeds a couple of percent. Each 1% of misses costs roughly as much as 60% of hits. That is why prefetching the **next** batch's misses during the current step is essential, and why skewed features are cached while uniform ones (some hashed cross features) are poor candidates for tiering.
+Here $BW_{\text{HBM}}$ and $BW_{\text{host}}$ are the two tiers' bandwidths and $BW_{\text{eff}}$ is what the lookup actually sees.
 
-### Fused embedding kernels and sparse optimisers
+Worked example with a 60x bandwidth gap: set $BW_{\text{host}} = 1$ and $BW_{\text{HBM}} = 60$, and take $h = 0.98$. Then $1/BW_{\text{eff}} = 0.98/60 + 0.02/1 \approx 0.0163 + 0.0200 = 0.0363$, so $BW_{\text{eff}} \approx 27.5$, less than half of HBM speed. The 2% of misses take 55% of the time. In general, the miss path dominates as soon as $1-h$ exceeds a couple of percent: each 1% of misses costs roughly as much as 60% of hits.
 
-A naive implementation launches one `EmbeddingBag` per table (hundreds of kernel launches), materialises a dense or sparse gradient tensor for each table, then runs an optimiser that reads and writes the touched rows again. Production systems (FBGEMM table-batched embeddings, HugeCTR) instead:
+**Why it matters in practice.** This is why prefetching the **next** batch's misses during the current step is essential, and why skewed features are cached while uniform ones (some hashed cross features) are poor candidates for tiering.
+
+### 8. Fused embedding kernels and sparse optimisers
+
+**The idea in one sentence.** Because embedding work is bandwidth-bound, the big wins come from doing all tables in one kernel and applying the optimiser inside the backward pass so each touched row is read and written only once.
+
+**Building intuition.** A naive implementation launches one `EmbeddingBag` per table (hundreds of kernel launches), materialises a dense or sparse gradient tensor for each table, then runs an optimiser that reads and writes the touched rows again. That is like a delivery driver making a separate trip for every parcel and then coming back to collect signatures. Production systems (FBGEMM table-batched embeddings, HugeCTR) instead:
 
 1. **Batch all tables into one kernel** with offset arrays: a single launch handles every local table and feature.
-2. **Fuse the optimiser into backward.** The backward kernel sorts or segments indices by row, sums the gradient contributions for each unique row, then immediately applies the update (for row-wise Adagrad: $G_i \leftarrow G_i + \frac{1}{d}\lVert g_i\rVert^2$, $w_i \leftarrow w_i - \eta\, g_i / (\sqrt{G_i} + \epsilon)$). The row gradient is never written to HBM.
+2. **Fuse the optimiser into backward.** The backward kernel sorts or segments indices by row, sums the gradient contributions for each unique row, then immediately applies the update. The row gradient is never written to HBM.
 
-Savings: the update touches each unique row once (read weights, read state, write both), instead of materialising a gradient and running a second pass. For bandwidth-bound work, removing a full read-write pass is close to a 2x win on the backward embedding phase. The cost: the optimiser becomes part of the kernel, so swapping optimisers or adding gradient clipping per row requires kernel support, and the "gradient" is not available for debugging or for gradient accumulation across micro-batches. Note the semantics: duplicate IDs within a batch must be aggregated **before** the update (sum of gradients, one Adagrad step), otherwise the update is order-dependent and racy.
+For row-wise Adagrad the update for row $i$ is:
 
-### Mixed precision and quantised embeddings
+$$
+G_i \leftarrow G_i + \frac{1}{d}\lVert g_i\rVert^2, \qquad w_i \leftarrow w_i - \eta\, \frac{g_i}{\sqrt{G_i} + \epsilon}
+$$
 
-Embeddings tolerate low precision well because each row is updated rarely and contributes additively. Common choices:
+Here $w_i$ is the row's embedding vector, $g_i$ its summed gradient for this batch, $G_i$ the single per-row accumulator, $d$ the dimension, $\eta$ the learning rate and $\epsilon$ a small constant for numerical safety.
 
-- **FP16 or BF16 weights for training**, often with FP32 optimiser state. BF16 has only 8 bits of mantissa, so small updates to large weights round away; **stochastic rounding** (round up with probability proportional to the remainder) makes the update unbiased in expectation and is the standard fix. FP16 has more mantissa but less range; embedding values are bounded so range is rarely a problem.
+**Worked example.** Let $d = 4$, $G_i = 0$, $\eta = 0.1$. Row $i$ appears twice in the batch with gradients $(0.1, -0.1, 0.2, 0)$ and $(0.1, -0.1, 0.2, 0)$. First aggregate: $g_i = (0.2, -0.2, 0.4, 0)$. Then $\lVert g_i\rVert^2 = 0.04 + 0.04 + 0.16 = 0.24$, so $G_i = 0.24/4 = 0.06$ and $\sqrt{G_i} \approx 0.245$. The step is $0.1 \times g_i / 0.245 \approx (0.082, -0.082, 0.163, 0)$, subtracted from $w_i$. If instead the two copies were applied as two separate Adagrad steps, the result would differ (the accumulator grows between them), and if two threads did it concurrently the outcome would depend on timing.
+
+**Savings.** The update touches each unique row once (read weights, read state, write both), instead of materialising a gradient and running a second pass. For bandwidth-bound work, removing a full read-write pass is close to a 2x win on the backward embedding phase.
+
+**Trade-offs.** The optimiser becomes part of the kernel, so swapping optimisers or adding gradient clipping per row requires kernel support. The "gradient" is not available for debugging or for gradient accumulation across micro-batches.
+
+**A common confusion.** Duplicate IDs within a batch must be aggregated **before** the update (sum of gradients, one Adagrad step), as in the example above. Otherwise the update is order-dependent and racy.
+
+### 9. Mixed precision and quantised embeddings
+
+**The idea in one sentence.** Embeddings tolerate low precision well because each row is updated rarely and contributes additively, and every byte saved per row pays off in memory, bandwidth, network and checkpoints at once.
+
+**Building intuition.** Common choices:
+
+- **FP16 or BF16 weights for training**, often with FP32 optimiser state. BF16 has only 8 bits of mantissa (7 stored plus 1 implicit), so small updates to large weights round away. **Stochastic rounding** (round up with probability proportional to the remainder) makes the update unbiased in expectation and is the standard fix. FP16 has more mantissa but less range; embedding values are bounded so range is rarely a problem.
 - **Mixed-precision cache**: FP32 or FP16 master in host memory, lower precision in HBM (Yang et al., 2020, mixed-precision embedding with a cache).
-- **INT8 row-wise quantisation** (a scale and bias per row) is standard for inference and increasingly used for storing cold tiers in training; training directly in INT8 needs stochastic rounding and care with the per-row scale updates.
+- **INT8 row-wise quantisation** (a scale and bias per row) is standard for inference and increasingly used for storing cold tiers in training. Training directly in INT8 needs stochastic rounding and care with the per-row scale updates.
 - Dense layers use BF16 autocast as usual.
 
-Rule of thumb: halving bytes per row halves lookup bandwidth, all-to-all volume and checkpoint size, so the gain compounds across the system. Always validate with a normalised-entropy or calibration check on tail rows, which are where precision loss shows first.
+**Worked example: why stochastic rounding matters.** In BF16, numbers between 1 and 2 are spaced $2^{-7} = 0.0078125$ apart. Take a weight of 1.5 and an update of $-0.001$. The exact result 1.499 lies between the neighbours 1.4921875 and 1.5. Round-to-nearest always returns 1.5, so the update vanishes, and it will vanish every time: the row never learns. Stochastic rounding returns 1.4921875 with probability $0.001 / 0.0078125 = 0.128$ and 1.5 otherwise. The expected value is $1.5 - 0.128 \times 0.0078125 = 1.499$, exactly the intended result on average.
 
-### Pipelining and relaxed synchrony
+**Rule of thumb.** Halving bytes per row halves lookup bandwidth, all-to-all volume and checkpoint size, so the gain compounds across the system. In Section 2's example, FP16 cut the minimum cluster from 6-8 nodes to 3-4.
 
-A naive step serialises input transfer, input all-to-all, lookup, output all-to-all, dense compute, backward all-to-all and update. Pipelining overlaps them across batches:
+**A common confusion.** Average metrics can hide precision damage. Always validate with a normalised-entropy or calibration check on tail rows, which are where precision loss shows first (see [CTR prediction](./11_ctr_prediction.md) for normalised entropy).
 
-- **Train pipeline with prefetch.** While batch $t$ runs dense compute, batch $t+1$ is copied host-to-device and its input all-to-all is issued; with a cache, batch $t+1$'s missing rows are fetched from host. TorchRec's sparse-data-distribution pipeline is the canonical three-stage version (copy, input dist, compute).
+### 10. Pipelining and relaxed synchrony
+
+**The idea in one sentence.** Overlap the stages of consecutive batches so the GPU never waits, and accept a tiny, controlled amount of staleness in embeddings to make that possible.
+
+**Building intuition.** A naive step serialises input transfer, input all-to-all, lookup, output all-to-all, dense compute, backward all-to-all and update. Pipelining works like a laundry: while one load dries, the next one washes. Suppose host-to-device copy takes 3 ms, input all-to-all 5 ms, and the rest of the step 15 ms. Run serially, each step costs 23 ms. Pipelined, the copy and input distribution for batch $t+1$ hide under batch $t$'s 15 ms of compute, so the steady-state step is about 15 ms, a 35% speed-up.
+
+**The mechanisms.**
+
+- **Train pipeline with prefetch.** While batch $t$ runs dense compute, batch $t+1$ is copied host-to-device and its input all-to-all is issued; with a cache, batch $t+1$'s missing rows are fetched from host. TorchRec's sparse-data-distribution pipeline is the canonical three-stage version (copy, input dist, compute), shown below.
+
+```mermaid
+flowchart TD
+    subgraph StepNow
+        A3[Batch t: compute and update]
+        B2[Batch t plus 1: input dist all-to-all]
+        C1[Batch t plus 2: host to device copy]
+    end
+    subgraph StepNext
+        B3[Batch t plus 1: compute and update]
+        C2[Batch t plus 2: input dist all-to-all]
+        D1[Batch t plus 3: host to device copy]
+    end
+    A3 --> B3
+    B2 --> B3
+    C1 --> C2
+```
+
 - **The read-after-write hazard.** If batch $t+1$'s lookup is issued before batch $t$'s sparse update finishes, rows shared by both batches are read stale. Options: accept one step of staleness (empirically harmless for most features because a given row is updated rarely), or detect overlapping rows and patch them. Cache prefetch has the same hazard: a row prefetched for $t+1$ must not be evicted, and must observe $t$'s update.
 - **Semi-synchronous training.** Keep dense parameters synchronous (all-reduce every step) but let embeddings update asynchronously or with bounded staleness. Persia (Lian et al., 2022) made this argument explicitly: embedding updates are sparse and individually small, so staleness is tolerable, while dense parameters are touched by every example and need synchrony. This decouples the slow embedding path from the dense critical path.
 
-What staleness does to quality is empirical. For most CTR models, one to a few steps of embedding staleness are statistically invisible. For dense layers, asynchronous SGD with hundreds of workers measurably hurts convergence, which is one reason the industry moved off fully asynchronous parameter servers.
+**What staleness does to quality.** This is empirical. For most CTR models, one to a few steps of embedding staleness are statistically invisible. For dense layers, asynchronous SGD with hundreds of workers measurably hurts convergence, which is one reason the industry moved off fully asynchronous parameter servers (Section 15).
 
-### The input pipeline
+### 11. The input pipeline
 
-Recsys training is frequently **input-bound**, a fact that surprises people from vision and LLM backgrounds. Each example carries hundreds of features, many variable-length; raw rows are stored in columnar formats (Parquet, ORC, internal equivalents), and the trainer needs them decoded, filtered, transformed (bucketise, hash, normalise, truncate sequences, compute derived features) and packed into jagged tensors.
+**The idea in one sentence.** Recsys training is frequently **input-bound**: the CPUs that read, decode and transform examples cannot keep up with the GPUs, which surprises people from vision and LLM backgrounds.
 
-The arithmetic: a node with 8 GPUs consuming 1M examples/s at 2 KB per example compressed needs 2 GB/s of storage read and a CPU budget to decode and transform 1M examples/s. At 5-20 microseconds of CPU per example, that is 5-20 cores-seconds per second at best, and in practice transformations push it to 50-100 cores. Trainer hosts often have fewer spare cores than that, and Python data loaders with per-example logic fall over long before.
+**Building intuition.** Each example carries hundreds of features, many variable-length. Raw rows are stored in columnar formats (Parquet, ORC, internal equivalents), and the trainer needs them decoded, filtered, transformed (bucketise, hash, normalise, truncate sequences, compute derived features) and packed into jagged tensors.
 
-Remedies, roughly in order of maturity:
+**The arithmetic.** A node with 8 GPUs consuming 1M examples/s at 2 KB per example compressed needs:
+
+- storage read: $10^6 \times 2$ KB $= 2$ GB/s;
+- CPU to decode and transform 1M examples/s: at 5-20 microseconds of CPU per example, that is 5-20 core-seconds per second (5-20 fully busy cores) at best, and in practice transformations push it to 50-100 cores.
+
+Trainer hosts often have fewer spare cores than that, and Python data loaders with per-example logic fall over long before.
+
+**Remedies, roughly in order of maturity.**
 
 1. **Push transforms offline**: materialise preprocessed features in the training table so the loader only decodes. Cheaper per epoch, but every feature change requires a backfill.
 2. **Vectorised, columnar loaders** in C++ that operate on batches, not examples.
 3. **GPU preprocessing** for hashing and bucketising (cheap on GPU, but steals HBM bandwidth).
 4. **Disaggregated preprocessing**: a separate, elastically sized fleet of CPU workers reads storage, transforms and streams ready tensors to trainers over the network. Meta's Data PreProcessing Service (DPP) is the published example (Zhao et al., 2022, *Understanding Data Storage and Ingestion for Large-Scale Deep Recommendation Model Training*), which reported that data storage and preprocessing can consume power comparable to or exceeding the trainers themselves. The point: preprocessing must scale independently of GPUs.
 
-Other high-leverage details: **filter pushdown** (read only the features the model uses; typical training tables have 2-10x more columns than any given model consumes), **feature deduplication** across examples from the same request (user features repeat across the 50 impressions in one request; send them once with an index), and **sequence truncation** at the source.
+The diagram shows the disaggregated layout.
 
-### Checkpointing huge tables
+```mermaid
+flowchart LR
+    A[Columnar training tables] -->|filter pushdown| B[Preprocessing worker fleet]
+    B --> C[Decode, hash, bucketise, truncate]
+    C --> D[Pack jagged tensors]
+    D -->|network stream| E[GPU trainer node 1]
+    D -->|network stream| F[GPU trainer node 2]
+    G[Autoscaler] --> B
+```
 
-A checkpoint of a multi-terabyte model must be **sharded** (each rank writes its own shards in parallel), **asynchronous** (snapshot to host memory, then upload in the background while training continues), and ideally **incremental**. Check-N-Run (Eisenman et al., 2022) described the two key ideas for recsys: write only rows modified since the last checkpoint (with Zipf access, an hour of training touches a small fraction of rows), and quantise checkpoint rows to reduce bytes, accepting a small, bounded precision loss on restore.
+**Other high-leverage details.**
 
-Write bandwidth sets the floor. A 4 TB model written to a distributed store at an aggregate 40 GB/s takes 100 s; at 4 GB/s, 1,000 s. The training stall is only the snapshot time (device to host copy) if upload is asynchronous, but host memory must hold the snapshot.
+- **Filter pushdown**: read only the features the model uses. Typical training tables have 2-10x more columns than any given model consumes.
+- **Feature deduplication** across examples from the same request: user features repeat across the 50 impressions in one request, so send them once with an index. That cuts user-feature bytes for those examples by up to 50x.
+- **Sequence truncation** at the source, so long histories are not read and shipped only to be cut later.
 
-**Optimal interval.** With checkpoint cost $C$ (time lost per checkpoint) and mean time between failures $M$, the Young/Daly approximation gives
+### 12. Checkpointing huge tables
+
+**The idea in one sentence.** A multi-terabyte checkpoint must be written in parallel, in the background, preferably only for what changed, and in a layout that can be restored onto a different cluster shape.
+
+**Building intuition.** A checkpoint of a multi-terabyte model must be:
+
+- **sharded**: each rank writes its own shards in parallel;
+- **asynchronous**: snapshot to host memory, then upload in the background while training continues;
+- ideally **incremental**.
+
+Check-N-Run (Eisenman et al., 2022) described the two key ideas for recsys. First, write only rows modified since the last checkpoint: with Zipf access, an hour of training touches a small fraction of rows. Second, quantise checkpoint rows to reduce bytes, accepting a small, bounded precision loss on restore.
+
+**Write bandwidth sets the floor.** A 4 TB model written to a distributed store at an aggregate 40 GB/s takes 100 s; at 4 GB/s, 1,000 s. The training stall is only the snapshot time (device-to-host copy) if upload is asynchronous, but host memory must hold the snapshot.
+
+**Optimal interval.** Let $C$ be the checkpoint cost (time lost per checkpoint) and $M$ the mean time between failures (MTBF). The Young/Daly approximation gives the best interval $T^\star$ between checkpoints:
 
 $$
 T^\star \approx \sqrt{2 C M}.
 $$
 
-Derivation sketch: wasted fraction per unit time is $C/T$ (checkpointing) plus $T/(2M)$ (expected recomputation after a failure lands uniformly in an interval); minimise over $T$. With $C = 2$ min and $M = 6$ h, $T^\star \approx \sqrt{2 \cdot 2 \cdot 360} \approx 38$ min, and the waste is about $\sqrt{2C/M} \approx 11\%$. Halving $C$ via async snapshots cuts waste by $\sqrt{2}$.
+Derivation, step by step:
 
-**Resharding on restore.** Checkpoints must be stored in a **logical** layout (table, row range, column range) rather than as rank-indexed blobs, so that a restore onto a different world size or a different sharding plan works. Distributed checkpoint libraries (PyTorch DCP and equivalents) store metadata mapping logical shards to files and let each new rank read exactly the slices it owns. Without this, every planner change or capacity shrink forces a full gather-and-redistribute.
+1. Checkpointing every $T$ wastes $C$ per interval, a fraction $C/T$ of time.
+2. A failure lands uniformly inside an interval, so on average half an interval, $T/2$, of work is recomputed. Failures occur at rate $1/M$, so this wastes a fraction $T/(2M)$.
+3. Total waste is $f(T) = C/T + T/(2M)$. Setting $f'(T) = -C/T^2 + 1/(2M) = 0$ gives $T^2 = 2CM$.
+4. At the optimum the two terms are equal, so the waste is $2 \cdot C/T^\star = \sqrt{2C/M}$.
 
-### Continuous and online training
+**Worked example.** With $C = 2$ min and $M = 6$ h $= 360$ min, $T^\star \approx \sqrt{2 \cdot 2 \cdot 360} = \sqrt{1440} \approx 38$ min, and the waste is about $\sqrt{2C/M} = \sqrt{4/360} \approx 11\%$. Halving $C$ via async snapshots cuts waste by $\sqrt{2}$, to about 7.5%.
 
-Recommendation and ads models decay within hours (new items, new campaigns, shifting intent), so many systems train continuously: either frequent incremental batch jobs (every hour, warm-started) or true streaming training with minute-level freshness (Monolith, Liu et al., 2022, is the published example from ByteDance). See [Production ML systems](./22_production_ml_systems.md) for the lifecycle view; the internals are below.
+**Resharding on restore.** Checkpoints must be stored in a **logical** layout (table, row range, column range) rather than as rank-indexed blobs, so that a restore onto a different world size or a different sharding plan works. Distributed checkpoint libraries (PyTorch DCP and equivalents) store metadata mapping logical shards to files and let each new rank read exactly the slices it owns. Without this, every planner change or capacity shrink forces a full gather-and-redistribute. The diagram shows the save and restore path.
+
+```mermaid
+flowchart LR
+    A[GPU shards] -->|short stall| B[Snapshot to host memory]
+    B -->|background upload| C[Distributed store]
+    C --> D[Metadata: table, row range, column range to file]
+    D --> E[New plan or new world size]
+    E --> F[Each new rank reads only its slices]
+```
+
+### 13. Continuous and online training
+
+**The idea in one sentence.** Recommendation and ads models go stale within hours, so many systems train continuously on a stream that joins what was shown with what the user later did.
+
+**Building intuition.** Models decay within hours because of new items, new campaigns and shifting intent. Teams respond in one of two ways: frequent incremental batch jobs (every hour, warm-started from the last model), or true streaming training with minute-level freshness (Monolith, Liu et al., 2022, is the published example from ByteDance). See [Production ML systems](./22_production_ml_systems.md) for the lifecycle view; the internals are below.
 
 ```mermaid
 flowchart LR
@@ -234,47 +459,166 @@ flowchart LR
   T --> P[Parameter sync to serving]
 ```
 
-**Join semantics.** Each impression waits in keyed state for its labels. A click typically arrives within seconds to minutes; a conversion within hours to days. The join must decide when to emit: emit a negative after a **window** (say 15 minutes for clicks) and then either drop late positives (biased labels), emit a correction (a later positive for the same impression; the trainer must handle duplicate keys, see delayed feedback in [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md)), or emit immediately and correct with importance weighting. Window length is a direct trade between freshness and label completeness.
+**Join semantics.** Each impression waits in keyed state for its labels. A click typically arrives within seconds to minutes; a conversion within hours to days. The join must decide when to emit. It emits a negative after a **window** (say 15 minutes for clicks) and then does one of three things:
 
-**Exactly-once.** Duplicates double-count examples and bias CTR upward; losses bias it downward. Kafka-style transactional producers plus Flink-style checkpointed operator state and two-phase-commit sinks give end-to-end exactly-once for the join output. The trainer then needs to commit its consumed offsets **atomically with** its model checkpoint, otherwise a restart replays or skips data. In practice many teams accept at-least-once plus idempotent dedup on (request id, item id, label type), which is simpler and almost as good.
+| Policy | What happens to a late positive | Consequence |
+|---|---|---|
+| Drop late positives | Ignored | Biased labels |
+| Emit a correction | A later positive for the same impression | Trainer must handle duplicate keys |
+| Emit immediately, correct with importance weighting | Reweighted | Unbiased in expectation, more complex |
 
-**Logging features at serve time** ("log and wait") avoids point-in-time reconstruction for streaming training entirely: the features used at serving are exactly what the trainer sees, eliminating one class of skew. The cost is log volume (hundreds of features per impression, billions of impressions per day) and the inability to train on a new feature until it has been logged long enough.
+Delayed feedback is treated in depth in [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md). Window length is a direct trade between freshness and label completeness. For example, if 90% of clicks arrive within 15 minutes, a 15-minute window labels about 10% of eventual positives as negatives at first emission.
 
-### Feature store internals for training
+**Exactly-once.** Duplicates double-count examples and bias CTR upward; losses bias it downward. Kafka-style transactional producers plus Flink-style checkpointed operator state and two-phase-commit sinks give end-to-end exactly-once for the join output. The trainer then needs to commit its consumed offsets **atomically with** its model checkpoint, otherwise a restart replays or skips data. In practice many teams accept at-least-once delivery plus idempotent dedup on (request id, item id, label type), which is simpler and almost as good.
 
-The online store is a low-latency KV store (entity key to feature vector, often with TTL) optimised for point reads at p99 under a few ms. The offline store is a columnar, time-partitioned log of feature values with event timestamps. The training-specific hard part is the **point-in-time (as-of) join**: for each training example at time $t$, fetch each feature's latest value with timestamp at most $t$ (minus any serving propagation delay).
+**Logging features at serve time** ("log and wait") avoids point-in-time reconstruction for streaming training entirely: the features used at serving are exactly what the trainer sees, eliminating one class of training-serving skew. The cost is log volume (hundreds of features per impression, billions of impressions per day) and the inability to train on a new feature until it has been logged long enough.
 
-At scale this is a distributed sort-merge: partition both the label table and each feature table by entity key, sort by timestamp within partitions, then merge-scan, picking the latest feature row not after each label row. Cost is dominated by shuffles. Practical tricks: bucket feature tables by entity key at write time so the join is co-partitioned, snapshot features daily and join on (key, day) plus an intraday delta, and **broadcast** small dimension tables. Backfilling a new feature over 90 days of training data is a full pass over the label log and the new feature history; it is often the single largest cost of launching a feature, which is one reason "log at serving time" wins for high-velocity teams.
+### 14. Feature store internals for training
 
-### Parameter servers versus collectives
+**The idea in one sentence.** Training must see each feature exactly as it was at the moment of the prediction, and computing that "as-of" view at scale is a large distributed join.
 
-The previous generation (Li et al., 2014, *Scaling Distributed Machine Learning with the Parameter Server*) put embeddings on CPU server shards; workers pull rows, compute, push gradients, often asynchronously. Strengths: elastic, fault tolerant (a dead worker is irrelevant), capacity scales with cheap DRAM, works on CPU fleets. Weaknesses: pull and push over TCP or RPC are slow, asynchrony hurts dense convergence, and CPU compute is too slow for modern dense towers.
+**Building intuition.** A feature store has two halves:
 
-The GPU generation uses **collectives**: model-parallel embeddings in HBM with all-to-all, synchronous data-parallel dense layers with all-reduce. Much higher throughput per dollar when the model fits, but rigid (fixed world size, a single failure stops the job).
+- The **online store** is a low-latency key-value store (entity key to feature vector, often with a TTL, a time-to-live after which values expire) optimised for point reads at p99 under a few ms.
+- The **offline store** is a columnar, time-partitioned log of feature values with event timestamps.
 
-Hybrids are common and often correct: hierarchical PS with HBM cache, host DRAM and SSD tiers (Zhao et al., 2020, Baidu's distributed hierarchical GPU parameter server); Persia's asynchronous embedding PS with synchronous dense all-reduce; HugeCTR's embedding cache. The design question is not "which is modern" but where each row lives, how it moves, and what consistency the model needs.
+The training-specific hard part is the **point-in-time (as-of) join**: for each training example at time $t$, fetch each feature's latest value with timestamp at most $t$ (minus any serving propagation delay).
 
-### Reliability at scale
+**Worked example.** A user's "clicks in last 7 days" feature was written at 09:00 with value 12 and at 11:00 with value 15. An impression at 10:30 must get 12, not 15. Using 15 would leak future information (the 15 may include the very click being predicted). If serving lags writes by 5 minutes, an impression at 11:03 should still get 12, because at 11:03 the server had not yet seen the 11:00 value.
 
-Large synchronous jobs fail often. Public reports from large GPU training runs put interruption rates in the range of several per day for jobs of ten thousand-plus GPUs, dominated by GPU, HBM, NIC and host failures, which extrapolates to roughly a few tenths to one interruption per day per thousand GPUs. If a single component's MTBF is $m$ and a job has $n$ independent components, the job MTBF is about $m/n$: 1,000 GPUs whose individual MTBF is 3 years give a job MTBF near one day before counting network and software.
+**How it runs at scale.** It is a distributed sort-merge:
 
-Mitigations: fast detection (health checks, NCCL watchdog timeouts tuned so a hang becomes a crash in minutes, not hours), hot spares and automatic rescheduling, **elastic training** (continue at a reduced world size by resharding from the last checkpoint, which requires the logical checkpoint layout above), and **straggler** handling. Stragglers in a synchronous job cost the whole cluster: if each of $W$ ranks independently has a slow step with probability $q$, the step is slow with probability $1-(1-q)^W$; for $q = 0.001$ and $W = 1024$ that is 64%. Root causes are usually thermal throttling, a degraded NIC or link, a noisy neighbour on a host, or data skew (one rank's batch has much longer sequences). Planners also cause "systematic stragglers": one rank with a heavy table is slow every step.
+1. Partition both the label table and each feature table by entity key.
+2. Sort by timestamp within partitions.
+3. Merge-scan, picking the latest feature row not after each label row.
 
-### Hardware co-design
+Cost is dominated by shuffles (moving data between machines to co-locate keys). Practical tricks:
 
-The hardware questions for recsys differ from those for LLMs:
+- bucket feature tables by entity key at write time so the join is co-partitioned and needs no shuffle;
+- snapshot features daily and join on (key, day) plus an intraday delta;
+- **broadcast** small dimension tables to every worker.
 
-- **HBM capacity per dollar** sets the minimum cluster size (80 GB on H100, 141 GB on H200, 192 GB on B200-class parts).
-- **HBM bandwidth** sets lookup speed.
-- **Network bisection bandwidth and all-to-all efficiency** set the scaling ceiling. NVLink domains (900 GB/s per GPU on H100, larger domains in rack-scale NVLink systems) make intra-domain all-to-all cheap; scale-out networks at 400-800 Gb/s per GPU are 10-20x slower.
-- **CPU-GPU coherent memory** (Grace Hopper's NVLink-C2C) turns host DRAM into a fast warm tier.
-- Purpose-built units: Google's TPU v4 includes SparseCores dedicated to embedding lookups (Jouppi et al., 2023), an explicit acknowledgement that embeddings are a different workload.
+**Why it matters in practice.** Backfilling a new feature over 90 days of training data is a full pass over the label log and the new feature history. It is often the single largest cost of launching a feature, which is one reason "log at serving time" (Section 13) wins for high-velocity teams.
 
-Co-design runs both ways: model designers trade embedding rows for dense compute (hashing, compositional embeddings, smaller $d$ on tail features), and infrastructure designers pick hardware for the model mix forecast two to three years out.
+### 15. Parameter servers versus collectives
 
-### Cost attribution
+**The idea in one sentence.** The older design keeps embeddings on CPU servers that workers pull from and push to; the newer design keeps them in GPU memory and moves data with collective operations; the right answer is often a hybrid.
 
-Shared training clusters and shared foundation rankers need a cost model. The standard approach charges **GPU-hours reserved** (not used: idle reservations are the main waste), plus storage for checkpoints and training data, plus preprocessing CPU, plus amortised network. For shared models (a common user tower or a multi-task ranker serving several surfaces), allocate by a driver: traffic share, examples contributed, or marginal cost (the cost increase caused by adding a team's task). Marginal-cost allocation is economically right but unstable and contentious; most organisations settle on a simple, published formula reviewed annually. Governance ideas in [Production ML systems](./22_production_ml_systems.md) apply.
+**Building intuition.** The previous generation (Li et al., 2014, *Scaling Distributed Machine Learning with the Parameter Server*) put embeddings on CPU server shards. Workers pull rows, compute, and push gradients, often asynchronously. The GPU generation uses **collectives**: model-parallel embeddings in HBM with all-to-all, synchronous data-parallel dense layers with all-reduce.
+
+```mermaid
+flowchart LR
+    subgraph ParameterServer
+        W1[Worker] -->|pull rows| PS[CPU server shards]
+        PS -->|rows| W1
+        W1 -->|push gradients| PS
+    end
+    subgraph Collectives
+        G1[GPU with table shard] -->|all-to-all both ways| G2[GPU with table shard]
+        G1 -->|all-reduce dense| G2
+    end
+```
+
+| Aspect | Parameter server | Collectives |
+|---|---|---|
+| Elasticity and fault tolerance | Elastic; a dead worker is irrelevant | Rigid: fixed world size, a single failure stops the job |
+| Capacity | Scales with cheap DRAM | Limited by HBM |
+| Hardware | Works on CPU fleets | GPUs |
+| Speed | Pull and push over TCP or RPC are slow; CPU compute is too slow for modern dense towers | Much higher throughput per dollar when the model fits |
+| Consistency | Asynchrony hurts dense convergence | Synchronous |
+
+**Hybrids are common and often correct.** Examples: a hierarchical PS with HBM cache, host DRAM and SSD tiers (Zhao et al., 2020, Baidu's distributed hierarchical GPU parameter server); Persia's asynchronous embedding PS with synchronous dense all-reduce; HugeCTR's embedding cache.
+
+**Why it matters in practice.** The design question is not "which is modern" but where each row lives, how it moves, and what consistency the model needs.
+
+### 16. Reliability at scale
+
+**The idea in one sentence.** In a large synchronous job, rare per-machine problems become frequent job-level problems, so failures and slow ranks must be detected and handled automatically.
+
+**Building intuition.** Large synchronous jobs fail often. Public reports from large GPU training runs put interruption rates in the range of several per day for jobs of ten thousand-plus GPUs, dominated by GPU, HBM, NIC and host failures. That extrapolates to roughly a few tenths to one interruption per day per thousand GPUs.
+
+If a single component's MTBF is $m$ and a job has $n$ independent components, the job MTBF is about
+
+$$
+M_{\text{job}} \approx \frac{m}{n}.
+$$
+
+Here $m$ is the mean time between failures of one component and $n$ is the number of components the job depends on. Example: 1,000 GPUs whose individual MTBF is 3 years (about 26,000 hours) give a job MTBF near $26{,}000 / 1{,}000 = 26$ hours, about one day, before counting network and software.
+
+**Mitigations.**
+
+- **Fast detection**: health checks, and NCCL watchdog timeouts tuned so a hang becomes a crash in minutes, not hours.
+- **Hot spares and automatic rescheduling.**
+- **Elastic training**: continue at a reduced world size by resharding from the last checkpoint, which requires the logical checkpoint layout of Section 12.
+- **Straggler handling.**
+
+**Stragglers.** A straggler is a rank that is slow on a given step; in a synchronous job it costs the whole cluster. If each of $W$ ranks independently has a slow step with probability $q$, the step is slow with probability
+
+$$
+P(\text{slow step}) = 1-(1-q)^W.
+$$
+
+For $q = 0.001$ and $W = 1024$ that is $1 - 0.999^{1024} \approx 1 - 0.36 = 64\%$. A one-in-a-thousand event per GPU becomes the common case for the job.
+
+Root causes are usually thermal throttling, a degraded NIC or link, a noisy neighbour on a host, or data skew (one rank's batch has much longer sequences). Planners also cause "systematic stragglers": one rank with a heavy table is slow every step (Section 4).
+
+```mermaid
+flowchart TD
+    A[Rank is slow] --> B[Random: thermal throttling, noisy neighbour]
+    A --> C[Hardware: degraded NIC or link]
+    A --> D[Data skew: long sequences on one rank]
+    A --> E[Systematic: heavy table from planner]
+    B --> F[Whole synchronous step waits]
+    C --> F
+    D --> F
+    E --> F
+```
+
+### 17. Hardware co-design
+
+**The idea in one sentence.** Recsys asks different questions of hardware than LLMs do: memory capacity, memory bandwidth and all-to-all network performance matter more than peak FLOPs.
+
+**Building intuition.** Map each bottleneck from earlier sections to a hardware property:
+
+- **HBM capacity per dollar** sets the minimum cluster size (80 GB on H100, 141 GB on H200, 192 GB on B200-class parts). Section 2's FP16 example needing about 1.28 TB of usable memory would need fewer GPUs as capacity rises.
+- **HBM bandwidth** sets lookup speed (Section 6).
+- **Network bisection bandwidth and all-to-all efficiency** set the scaling ceiling (Section 5). NVLink domains (900 GB/s per GPU on H100, larger domains in rack-scale NVLink systems) make intra-domain all-to-all cheap; scale-out networks at 400-800 Gb/s per GPU are 10-20x slower.
+- **CPU-GPU coherent memory** (Grace Hopper's NVLink-C2C) turns host DRAM into a fast warm tier (Section 7).
+- **Purpose-built units**: Google's TPU v4 includes SparseCores dedicated to embedding lookups (Jouppi et al., 2023), an explicit acknowledgement that embeddings are a different workload.
+
+**Co-design runs both ways.** Model designers trade embedding rows for dense compute (hashing, compositional embeddings, smaller $d$ on tail features). Infrastructure designers pick hardware for the model mix forecast two to three years out.
+
+### 18. Cost attribution
+
+**The idea in one sentence.** Shared clusters and shared models need a simple, published rule for who pays for what, charged on what teams reserve rather than what they use.
+
+**Building intuition.** Shared training clusters and shared foundation rankers need a cost model. The standard approach charges:
+
+- **GPU-hours reserved**, not used, because idle reservations are the main waste;
+- storage for checkpoints and training data;
+- preprocessing CPU;
+- amortised network.
+
+**Shared models.** For a common user tower or a multi-task ranker serving several surfaces, allocate by a driver:
+
+| Driver | Example split for a 100-unit model shared by teams A and B |
+|---|---|
+| Traffic share | A serves 70% of requests, pays 70 |
+| Examples contributed | A contributes 40% of training examples, pays 40 |
+| Marginal cost | Model costs 80 with only A's task, 100 with both; B pays the marginal 20 |
+
+Marginal-cost allocation (the cost increase caused by adding a team's task) is economically right but unstable and contentious: the answer depends on which team is counted as "added" first. Most organisations settle on a simple, published formula reviewed annually. Governance ideas in [Production ML systems](./22_production_ml_systems.md) apply.
+
+### Key takeaways
+
+- A recsys model is a huge, memory-bound embedding layer plus a small, compute-bound dense network, so embeddings are model-parallel (all-to-all) and the dense part is data-parallel (all-reduce); there is no all-reduce of embedding gradients.
+- Memory capacity, not compute, sets the minimum cluster size; row-wise Adagrad and FP16 or BF16 weights (with stochastic rounding) keep that footprint down.
+- Planners must minimise the slowest device's cost using pooling factors and skew, not just table size, and must re-plan when features drift.
+- All-to-all volume can be estimated from $B_\ell F L b_i$ and $B_\ell F d b_e$; IDs, topology and bisection bandwidth often make the step communication-bound.
+- Low MFU is structural; measure examples per second per dollar, step-time breakdown, HBM bandwidth and network utilisation instead.
+- Zipf skew makes HBM caching work, but misses dominate time once they exceed a few percent, so prefetch the next batch and fuse the optimiser into backward.
+- The input pipeline, streaming joins and point-in-time feature joins are often the real bottlenecks; disaggregate preprocessing and consider logging features at serve time.
+- At scale, failures and stragglers are routine: checkpoint asynchronously at roughly $\sqrt{2CM}$ intervals in a logical, reshardable layout, and detect hangs fast.
 
 ## Question bank
 

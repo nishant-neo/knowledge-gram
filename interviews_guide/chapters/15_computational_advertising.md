@@ -29,7 +29,15 @@ The best ads interviews alternate between a whiteboard derivation and a business
 
 ## Primer: what you must own
 
-### The ecosystem
+This primer covers the economics and machine learning behind online advertising: who buys and sells, how ads are scored and priced in auctions, how platforms bid and pace budgets on behalf of advertisers, and how anyone can tell whether ads actually work. It moves from the marketplace itself, to auction theory, to bidding and pacing, to the user-facing side (ad load, blending, retrieval, creatives), and ends with measurement, experiments and fraud. Each section starts with the idea in one sentence, builds intuition with a small numeric example, and only then introduces the formulas, with every symbol defined where it appears. If you already know recommender ranking, the key mental shift is that in ads a score is not just an ordering signal: it is multiplied by money and turned into a price.
+
+### 1. The ecosystem: who buys, who sells, who runs the auction
+
+**The idea in one sentence.** Advertisers pay to reach users, publishers sell the attention of their users, and an auction in the middle decides which ad is shown and what it costs.
+
+**Building intuition.** Think of a farmers' market. Farmers (publishers) have stalls with space to sell (inventory: the slots on their pages and apps where an ad can appear). Shoppers with a budget (advertisers) want that space. Agents represent each side, and an auctioneer matches them in real time. In ads the "real time" is literal: an auction runs in tens of milliseconds while a page or feed is loading.
+
+The diagram below shows the open-web version of this flow, including the feedback loop from user events back to the buyer.
 
 ```mermaid
 flowchart LR
@@ -43,137 +51,579 @@ flowchart LR
   G --> H[Measurement and attribution]
 ```
 
-**Advertisers** buy outcomes (impressions, clicks, conversions, app installs, value). **Publishers** sell attention (inventory). **Exchanges** run auctions between them; SSPs represent publishers, DSPs represent advertisers. Large walled gardens (search engines, social apps, marketplaces) collapse all roles into one company: they own inventory, run the auction, provide the autobidder, and measure outcomes. The conflict of interest is real and is why measurement credibility is a Principal-level concern.
+**The roles.**
 
-Pricing models: CPM (per thousand impressions), CPC (per click), CPA/oCPM (optimize for conversions, often charged per impression or click). Under all of them, the platform needs an **expected value per impression** to rank ads against each other and against organic content.
+- **Advertisers** buy outcomes: impressions (the ad was shown), clicks, conversions (a purchase, sign-up or other goal action), app installs, or value (for example, revenue from purchases).
+- **Publishers** sell attention, called **inventory**.
+- **Exchanges** run auctions between them.
+- **SSPs** (supply-side platforms) represent publishers and try to get them the best price.
+- **DSPs** (demand-side platforms) represent advertisers and decide how much to bid.
 
-### eCPM and why calibration matters more in ads
+Large **walled gardens** (search engines, social apps, marketplaces) collapse all of these roles into one company. They own the inventory, run the auction, provide the autobidder that bids for the advertiser, and measure the outcomes. The conflict of interest is real: the same company that sells the ads also grades how well they worked. This is why measurement credibility is a Principal-level concern, not a reporting detail.
 
-For a CPC campaign with bid $b$ per click: $\mathrm{eCPM} = 1000 \cdot b \cdot \widehat{\mathrm{pCTR}}$. For a conversion-optimized campaign with bid $b$ per conversion: $\mathrm{eCPM} = 1000 \cdot b \cdot \widehat{\mathrm{pCTR}} \cdot \widehat{\mathrm{pCVR}}$. Ranking is by eCPM, often plus a quality or user-experience term.
+**Pricing models.** Advertisers can pay in different units:
 
-In organic ranking, any strictly monotone transformation of scores gives the same ranking; only ordering matters. In ads, predictions multiply bids **across different advertisers** and determine **prices**. Consider second-price-per-click: winner $1$ pays per click $p_1 = \frac{b_2 \,\widehat{\mathrm{ctr}}_2}{\widehat{\mathrm{ctr}}_1}$ (just enough eCPM to tie the runner-up). If $\widehat{\mathrm{ctr}}_1 = k \cdot \mathrm{ctr}_1$ (over-predicted by factor $k$), expected revenue per impression is
+| Model | Advertiser pays per | Typical goal |
+| --- | --- | --- |
+| CPM | thousand impressions | reach, awareness |
+| CPC | click | traffic |
+| CPA or oCPM | conversion is optimised; often charged per impression or click | sales, installs |
+
+Here oCPM means "optimised CPM": the advertiser is billed per thousand impressions, but the platform chooses which impressions to buy so as to maximise conversions.
+
+**A small example.** One ad slot, two campaigns. Campaign X pays CPM 5 dollars, so one impression is worth 5 / 1000 = 0.005 dollars. Campaign Y pays 1 dollar per click, and the predicted click probability for this user is 1 percent, so one impression is worth 1 × 0.01 = 0.01 dollars in expectation. Y is worth twice as much per impression, even though the two advertisers quoted prices in different units.
+
+**Why it matters in practice.** Under every pricing model, the platform needs an **expected value per impression** to rank ads against each other and against organic content. That single common currency is the subject of the next section.
+
+### 2. eCPM and why calibration matters more in ads
+
+**The idea in one sentence.** Ads are ranked by expected revenue per thousand impressions (eCPM), which multiplies a bid by a predicted probability, so a prediction that is wrong in absolute terms directly distorts who wins and what they pay.
+
+**Building intuition.** In organic ranking, a model that says "item A: 0.9, item B: 0.3" and one that says "item A: 0.09, item B: 0.03" produce the same list. Only the order matters. In ads, the predicted click probability is multiplied by a bid in dollars, compared against other advertisers' bids times *their* predictions, and then used to compute a price. If the prediction is twice too high, the ad looks twice as valuable as it really is. A well-calibrated model is one whose predicted probabilities match observed frequencies: among impressions predicted at 2 percent, about 2 percent are clicked.
+
+**The formulas.** For a CPC campaign with bid $b$ per click:
+
+$$
+\mathrm{eCPM} = 1000 \cdot b \cdot \widehat{\mathrm{pCTR}}
+$$
+
+Here $b$ is the advertiser's bid per click, $\widehat{\mathrm{pCTR}}$ is the model's predicted click-through probability for this impression, and the factor 1000 expresses the value per thousand impressions. For a conversion-optimised campaign with bid $b$ per conversion:
+
+$$
+\mathrm{eCPM} = 1000 \cdot b \cdot \widehat{\mathrm{pCTR}} \cdot \widehat{\mathrm{pCVR}}
+$$
+
+Here $\widehat{\mathrm{pCVR}}$ is the predicted probability of a conversion given a click (see [Chapter 12](./12_cvr_and_multi_task_learning.md) for how it is modelled). Ranking is by eCPM, often plus a quality or user-experience term (Section 9).
+
+**What over-prediction does to revenue.** Consider a second-price-per-click auction. The winner, advertiser 1, pays per click just enough to tie the runner-up's eCPM:
+
+$$
+p_1 = \frac{b_2 \,\widehat{\mathrm{ctr}}_2}{\widehat{\mathrm{ctr}}_1}
+$$
+
+Here $b_2$ is the runner-up's bid per click, $\widehat{\mathrm{ctr}}_2$ is its predicted click rate, and $\widehat{\mathrm{ctr}}_1$ is the winner's predicted click rate. Now suppose the winner's prediction is too high by a factor $k$, so $\widehat{\mathrm{ctr}}_1 = k \cdot \mathrm{ctr}_1$ where $\mathrm{ctr}_1$ is the true click rate. The platform is paid only when a click actually happens, so expected revenue per impression is the true click rate times the price:
 
 $$
 \mathrm{ctr}_1 \cdot p_1 = \mathrm{ctr}_1 \cdot \frac{b_2\,\widehat{\mathrm{ctr}}_2}{k\,\mathrm{ctr}_1} = \frac{b_2\,\widehat{\mathrm{ctr}}_2}{k}
 $$
 
-So over-prediction for the winner lowers revenue by factor $k$ and lets it win auctions it should lose (misallocation). Under-prediction for an advertiser overcharges it per click and starves its delivery. For conversion-optimized campaigns, autobidders consume pCVR directly to compute bids, so miscalibration distorts bids, pacing, and reported cost-per-acquisition. Calibration must hold **per segment that the auction compares** (per advertiser, per campaign objective, per placement), not only globally. A model with better AUC but worse per-advertiser calibration can lose revenue and advertiser trust.
+The true click rate cancels, and what remains is the runner-up's eCPM divided by $k$.
 
-### Auctions
+**A worked example.** Advertiser 1 bids 1.50 dollars per click; its true CTR is 4 percent but the model predicts 8 percent, so $k = 2$. Advertiser 2 bids 2 dollars per click with a correct prediction of 5 percent.
 
-**Second-price (Vickrey), single item.** Bidder with value $v$ bidding $b$, highest competing bid $p$. Utility $u(b) = (v - p)\mathbb{1}[b > p]$. Truthful bidding is weakly dominant:
+- Predicted eCPMs: advertiser 1 has $1000 \times 1.5 \times 0.08 = 120$; advertiser 2 has $1000 \times 2 \times 0.05 = 100$. Advertiser 1 wins.
+- Price per click: $p_1 = 2 \times 0.05 / 0.08 = 1.25$ dollars.
+- Expected revenue per impression: $0.04 \times 1.25 = 0.05$ dollars, which equals $b_2 \widehat{\mathrm{ctr}}_2 / k = 0.1 / 2$.
+- With a calibrated model, advertiser 1's eCPM would be $1000 \times 1.5 \times 0.04 = 60$, below advertiser 2's 100. Advertiser 2 should have won.
 
-- If $p < v$: bidding $v$ wins with utility $v - p > 0$. Any $b > p$ gives the same utility (price does not depend on own bid); any $b < p$ loses and gets 0. Cannot do better than $v$.
-- If $p > v$: bidding $v$ loses, utility 0. Winning requires $b > p$ and yields $v - p < 0$. Cannot do better.
-- Ties are measure-zero. Hence $b = v$ is optimal for every $p$, regardless of beliefs about others.
+So over-prediction for the winner does two kinds of damage: it **lowers revenue by a factor $k$**, and it **lets the ad win auctions it should lose** (misallocation). Under-prediction does the opposite harm: the advertiser is **overcharged per click** (the price divides by a too-small number) and its **delivery is starved** because it loses auctions it deserved.
 
-**GSP (generalized second price)** for $K$ slots with position click-through factors $\alpha_1 > \alpha_2 > \dots$: rank by bid (times quality), slot $k$ pays per click the next bid. GSP is **not** truthful. Example: $\alpha = (1.0, 0.4)$, values 10, 8, 2. Truthful bids: bidder 1 takes slot 1 at price 8, utility $1.0\,(10 - 8) = 2$. If bidder 1 bids 7, it takes slot 2 at price 2, utility $0.4\,(10-2) = 3.2 > 2$. Underbidding pays.
+The chain of consequences looks like this.
 
-**VCG** charges each winner its externality. With slots sorted, the bidder in slot $k$ pays in total
+```mermaid
+flowchart LR
+  A[Miscalibrated pCTR or pCVR] --> B[Wrong eCPM]
+  B --> C[Wrong auction winner]
+  B --> D[Wrong price per click]
+  A --> E[Autobidder computes wrong bids]
+  E --> F[Distorted pacing and reported CPA]
+  C --> G[Lost revenue and advertiser trust]
+  D --> G
+  F --> G
+```
+
+**Conversion campaigns make it worse.** For conversion-optimised campaigns, autobidders (Section 6) consume pCVR directly to compute bids, so miscalibration distorts bids, pacing, and the reported cost per acquisition (CPA) that the advertiser sees.
+
+**A common confusion.** Global calibration is not enough. Calibration must hold **per segment that the auction compares**: per advertiser, per campaign objective, per placement. A model that is calibrated on average can still over-predict for one advertiser and under-predict for another, and the auction compares exactly those two. A model with better AUC (a ranking metric) but worse per-advertiser calibration can lose revenue and advertiser trust. [Chapter 11](./11_ctr_prediction.md) covers calibration methods.
+
+### 3. Auctions, part 1: second price and GSP
+
+**The idea in one sentence.** In a single-item second-price auction, bidding your true value is always optimal, but the multi-slot version used for search ads (GSP) loses that property.
+
+**Building intuition.** In a second-price (Vickrey) auction, the highest bidder wins but pays the second-highest bid. Your own bid decides *whether* you win, but not *what* you pay. That separation is what makes honesty safe. Suppose an ad click is worth 10 dollars to you. If the best competing bid is 7, bidding 10 wins and you pay 7, gaining 3. Bidding 12 also wins at 7, no better. Bidding 6 loses and gains 0. If instead the competing bid is 12, bidding 10 loses (gain 0), and the only way to win, bidding above 12, means paying 12 for something worth 10, a loss of 2. In both cases, bidding 10 is as good as anything else.
+
+**Second-price, single item: the proof.** A bidder has value $v$, bids $b$, and faces highest competing bid $p$. Its utility is
+
+$$
+u(b) = (v - p)\,\mathbb{1}[b > p]
+$$
+
+Here $\mathbb{1}[b > p]$ is 1 if the bidder wins and 0 otherwise; if it wins, it gains its value minus the price $p$. Truthful bidding ($b = v$) is **weakly dominant**, meaning it is never worse than any other bid, whatever the others do:
+
+- If $p < v$: bidding $v$ wins with utility $v - p > 0$. Any $b > p$ gives the same utility, because the price does not depend on the bidder's own bid; any $b < p$ loses and gets 0. The bidder cannot do better than bidding $v$.
+- If $p > v$: bidding $v$ loses, with utility 0. Winning requires $b > p$ and yields $v - p < 0$. The bidder cannot do better.
+- Ties ($p = v$) are measure-zero, meaning they happen with probability zero for continuous bids. Hence $b = v$ is optimal for every $p$, regardless of beliefs about others.
+
+**GSP (generalized second price).** Search result pages have several ad slots, and higher slots get more clicks. Let $\alpha_1 > \alpha_2 > \dots$ be the **position click-through factors**: the relative click rate of slot 1, slot 2, and so on. GSP ranks bidders by bid (times a quality score), and the bidder in slot $k$ pays per click the next bid down. It looks like a natural extension of second price, but GSP is **not** truthful.
+
+**A worked example.** Two slots with $\alpha = (1.0, 0.4)$ and three bidders with per-click values 10, 8 and 2.
+
+| Strategy of bidder 1 | Slot won | Price per click | Utility |
+| --- | --- | --- | --- |
+| Truthful: bids 10 | 1 | 8 | $1.0 \times (10 - 8) = 2$ |
+| Underbids: bids 7 | 2 | 2 | $0.4 \times (10 - 2) = 3.2$ |
+
+By bidding 7, bidder 1 drops to slot 2, where it gets fewer clicks but pays far less per click. Its utility rises from 2 to 3.2 > 2. **Underbidding pays.** In a multi-slot auction, a bidder trades click volume against price, and truthful bidding ignores that trade.
+
+### 4. Auctions, part 2: VCG and first price
+
+**The idea in one sentence.** VCG restores truthfulness in multi-slot auctions by charging each winner exactly the harm it does to everyone else, while first-price auctions give up truthfulness for simplicity and auditability.
+
+**Building intuition for VCG.** Imagine you join a queue for a limited number of seats. Your presence pushes every person behind you back by one seat. VCG (Vickrey-Clarke-Groves) says: pay for exactly the value those people lose because of you, which is your **externality**. Because your payment depends only on others' bids, not your own, you have no reason to misreport, just as in single-item second price.
+
+**The VCG payment.** With slots sorted by bid, the bidder in slot $k$ pays in total
 
 $$
 P_k = \sum_{j=k+1}^{K+1} (\alpha_{j-1} - \alpha_j)\, v_j, \quad \alpha_{K+1} = 0
 $$
 
-(where $v_j$ is the reported value of the bidder ranked $j$). In the example: bidder 1 pays $0.6 \cdot 8 + 0.4 \cdot 2 = 5.6$ total (5.6 per click), bidder 2 pays $0.4 \cdot 2 = 0.8$ total (2 per click). VCG is truthful; GSP with truthful bids would have collected $8 + 0.8 = 8.8$ versus VCG's $6.4$. Edelman, Ostrovsky, Schwarz (2007) and Varian (2007) show GSP has a locally envy-free equilibrium whose payments equal VCG's, so in equilibrium revenue is not obviously higher; GSP survived for simplicity and historical reasons. Practical systems add quality scores, reserve prices, and squashing ($\mathrm{bid} \cdot \mathrm{pCTR}^{s}$, $s<1$) to trade revenue against efficiency.
+Here $K$ is the number of slots, $v_j$ is the reported value of the bidder ranked $j$, and $\alpha_j$ is the click factor of slot $j$, with a fictitious slot $K+1$ that gets no clicks. Each term says: if bidder $k$ were absent, the bidder ranked $j$ would move up from slot $j$ to slot $j-1$ and gain $(\alpha_{j-1} - \alpha_j)$ extra clicks, each worth $v_j$ to it.
 
-**First-price.** Winner pays own bid; not truthful; bidders must shade. Display exchanges moved to first price around 2019 largely because header bidding made "second price" opaque and multi-layered; first price is simpler to audit. With autobidders on both sides, the platform often offers **bid shading** as a service.
+**Same example as before.** Slots $\alpha = (1.0, 0.4)$, values 10, 8, 2.
 
-**Reserve prices and Myerson.** For i.i.d. values with CDF $F$ and density $f$, define the virtual value $\phi(v) = v - \frac{1 - F(v)}{f(v)}$. Expected revenue of any truthful mechanism equals expected virtual surplus of the winner. For regular distributions ($\phi$ increasing), the optimal auction is second price with reserve $r^*$ solving $\phi(r^*) = 0$ — independent of the number of bidders. Uniform $[0,1]$: $\phi(v) = 2v - 1$, $r^* = 0.5$. Two uniform bidders: no reserve revenue $\mathbb{E}[\min] = 1/3$; with $r^* = 0.5$ revenue rises to $5/12$. In practice reserves are learned per segment from bid landscapes, and over-aggressive reserves reduce fill and push advertisers to other channels — a long-term effect a short A/B test underestimates.
+- Bidder 1 (slot 1): without it, bidder 2 moves up and gains $0.6$ clicks worth 8, and bidder 3 moves into slot 2 and gains $0.4$ clicks worth 2. Total $0.6 \cdot 8 + 0.4 \cdot 2 = 5.6$, which is 5.6 per click since slot 1 has $\alpha_1 = 1.0$.
+- Bidder 2 (slot 2): without it, bidder 3 gains $0.4$ clicks worth 2. Total $0.4 \cdot 2 = 0.8$, or 2 per click.
 
-### Autobidding: bidding as optimization
+VCG is truthful. Compare revenues:
 
-Advertisers state goals ("spend 10k per day, maximize conversions", "target CPA 20", "target ROAS 4"); the platform's autobidder chooses per-auction bids. Model: auctions $i = 1..n$, value $v_i$ to the advertiser (e.g. $v_i = \mathrm{pCVR}_i \cdot$ conversion value), cost $c_i$ if won (in second price, the highest competing bid). Choose $x_i \in [0,1]$:
+| Mechanism, truthful bids | Bidder 1 pays | Bidder 2 pays | Total revenue |
+| --- | --- | --- | --- |
+| GSP | 8 | 0.8 | 8.8 |
+| VCG | 5.6 | 0.8 | 6.4 |
+
+It is tempting to conclude GSP earns more, but bidders do not bid truthfully in GSP. Edelman, Ostrovsky, Schwarz (2007) and Varian (2007) show GSP has a **locally envy-free equilibrium** (no bidder wants to swap with the bidder just above or below) whose payments equal VCG's. So in equilibrium, GSP revenue is not obviously higher; GSP survived for simplicity and historical reasons.
+
+**Practical knobs.** Real systems add **quality scores**, **reserve prices** (Section 5), and **squashing**, which ranks by $\mathrm{bid} \cdot \mathrm{pCTR}^{s}$ with $s<1$. Here $s$ is the squashing exponent: with $s = 1$ ranking is by pure eCPM, and smaller $s$ reduces the weight of predicted CTR so that bids matter relatively more. These knobs trade revenue against efficiency (allocating slots to the ads that create the most value).
+
+**First-price auctions.** The winner pays its own bid. This is not truthful: bidding your value guarantees zero gain, so bidders must **shade** (bid below value; Section 8). Display exchanges moved to first price around 2019, largely because **header bidding** (publishers sending each request to several exchanges at once, then comparing their winners) made "second price" opaque and multi-layered: the "second price" at one layer was not the true second price overall. First price is simpler to audit: you pay what you bid. With autobidders on both sides, the platform often offers **bid shading** as a service.
+
+The diagram below summarises the three main auction formats.
+
+```mermaid
+flowchart TD
+  A[Auction format] --> B[Second price, single item]
+  A --> C[GSP, multiple slots]
+  A --> D[VCG, multiple slots]
+  A --> E[First price]
+  B --> F[Truthful: bid your value]
+  D --> F
+  C --> G[Not truthful: underbid to trade clicks for price]
+  E --> H[Not truthful: shade below value]
+  H --> I[Simple to audit, used by display exchanges since about 2019]
+```
+
+### 5. Reserve prices and Myerson's optimal auction
+
+**The idea in one sentence.** A reserve price is a minimum price that sometimes leaves the item unsold but raises revenue on average, and Myerson's theory says exactly where to set it.
+
+**Building intuition.** With two bidders whose values are uniform on 0 to 1, a second-price auction earns the lower of the two values. Often the lower value is tiny, so revenue is low. A reserve of 0.5 forces a winner who would otherwise pay, say, 0.1 to pay 0.5 instead. The cost is that if both bidders value the item below 0.5, nothing sells.
+
+**Virtual value.** For i.i.d. values (independent, identically distributed across bidders) with CDF $F$ and density $f$, define the virtual value
+
+$$
+\phi(v) = v - \frac{1 - F(v)}{f(v)}
+$$
+
+Here $F(v)$ is the probability a bidder's value is at most $v$, and $f(v)$ is its density. The subtracted term is the "information rent": what the seller must leave on the table because it does not know the bidder's value. Myerson's key result: **expected revenue of any truthful mechanism equals the expected virtual surplus of the winner**. For **regular** distributions ($\phi$ increasing), the optimal auction is second price with reserve $r^*$ solving
+
+$$
+\phi(r^*) = 0
+$$
+
+and this reserve is **independent of the number of bidders**.
+
+**A worked example.** For uniform $[0,1]$, $F(v) = v$ and $f(v) = 1$, so $\phi(v) = v - (1 - v) = 2v - 1$, and $r^* = 0.5$. With two uniform bidders:
+
+- No reserve: revenue is the expected lower value, $\mathbb{E}[\min] = 1/3$.
+- Reserve 0.5: both values exceed 0.5 with probability $1/4$, and then the price is the lower value, which averages $2/3$, contributing $1/6$. Exactly one exceeds 0.5 with probability $1/2$, and then the price is the reserve 0.5, contributing $1/4$. Total $1/6 + 1/4 = 5/12 \approx 0.417$.
+
+Revenue rises from about 0.333 to about 0.417.
+
+**Why it matters in practice.** In practice reserves are learned per segment from **bid landscapes** (the observed distribution of bids). Over-aggressive reserves reduce **fill** (the fraction of requests that show an ad) and push advertisers to other channels. That is a long-term effect a short A/B test underestimates: the test sees the immediate price increase, not the slow departure of advertisers.
+
+### 6. Autobidding: bidding as optimization
+
+**The idea in one sentence.** When an advertiser states a goal and a budget, the best bidding policy turns out to be a single multiplier applied to the predicted value of each impression.
+
+**Building intuition.** Advertisers do not want to set a bid for every auction. They state goals such as "spend 10k per day, maximize conversions", "target CPA 20" (average cost per conversion at most 20) or "target ROAS 4" (return on ad spend: 4 dollars of conversion value per dollar spent). The platform's **autobidder** then chooses a bid in every auction. With a fixed budget, the sensible strategy is to buy the auctions with the best value-for-money first, like a shopper with fixed cash buying the items with the best value per dollar. A single threshold on "value per unit cost" captures this, and that threshold becomes a bid multiplier.
+
+**The budget-constrained problem.** Auctions are indexed $i = 1..n$. Auction $i$ has value $v_i$ to the advertiser (for example $v_i = \mathrm{pCVR}_i \cdot$ conversion value) and cost $c_i$ if won (in second price, the highest competing bid). Choose $x_i \in [0,1]$, the fraction of auction $i$ to win:
 
 $$
 \max_x \sum_i x_i v_i \quad \text{s.t.} \quad \sum_i x_i c_i \le B
 $$
 
-Lagrangian with $\lambda \ge 0$: $\mathcal{L} = \sum_i x_i (v_i - \lambda c_i) + \lambda B$. For fixed $\lambda$, set $x_i = 1$ iff $v_i \ge \lambda c_i$, i.e. $c_i \le v_i / \lambda$. In a second-price auction, bidding $b_i = v_i/\lambda$ wins exactly when $c_i \le v_i/\lambda$. So **the optimal policy is a single multiplier on value**: $b_i = v_i / \lambda^*$, with $\lambda^*$ the dual price that exactly exhausts the budget (or $\lambda^* = 0$, bid infinite in theory, capped in practice, if the budget does not bind). This is the LP-dual argument and is why production budget pacers control one scalar per campaign.
+Here $B$ is the budget. This is a linear program (LP).
 
-**Target CPA** (maximize conversions with average cost per conversion at most $T$), with values $p_i = \mathrm{pCVR}_i$:
+**Step-by-step derivation.**
+
+1. Attach a price $\lambda \ge 0$ to the budget constraint (a Lagrange multiplier, also called the dual price). The Lagrangian is $\mathcal{L} = \sum_i x_i (v_i - \lambda c_i) + \lambda B$.
+2. For fixed $\lambda$, each auction contributes $x_i (v_i - \lambda c_i)$ independently, so set $x_i = 1$ if and only if $v_i \ge \lambda c_i$, that is, $c_i \le v_i / \lambda$.
+3. In a second-price auction, bidding $b_i = v_i/\lambda$ wins exactly when $c_i \le v_i/\lambda$, which is exactly the rule from step 2.
+4. So **the optimal policy is a single multiplier on value**: $b_i = v_i / \lambda^*$, where $\lambda^*$ is the dual price that exactly exhausts the budget. If the budget does not bind, $\lambda^* = 0$ and the bid is infinite in theory, capped in practice.
+
+This is the LP-dual argument, and it is why production budget pacers control **one scalar per campaign**.
+
+**A worked example.** Budget $B = 4$ and three auctions:
+
+| Auction | Value $v_i$ | Cost $c_i$ | $v_i / c_i$ | Bid $v_i / 1.5$ | Won? |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 6 | 2 | 3 | 4 | yes |
+| 2 | 4 | 2 | 2 | 2.67 | yes |
+| 3 | 3 | 3 | 1 | 2 | no |
+
+With $\lambda = 1.5$, the advertiser wins auctions 1 and 2, spending exactly 4 for value 10, which is the best achievable with this budget. Any $\lambda$ between 1 and 2 selects the same set.
+
+**Target CPA.** Maximize conversions while keeping average cost per conversion at most $T$. With values $p_i = \mathrm{pCVR}_i$:
 
 $$
 \max_x \sum_i x_i p_i \quad \text{s.t.} \quad \sum_i x_i c_i \le B, \quad \sum_i x_i c_i \le T\sum_i x_i p_i
 $$
 
-Duals $\lambda, \mu \ge 0$: win iff $p_i - \lambda c_i - \mu(c_i - T p_i) \ge 0$, i.e. $c_i \le p_i\frac{1 + \mu T}{\lambda + \mu}$. Optimal bid $b_i = p_i \frac{1 + \mu T}{\lambda + \mu}$. With no binding budget ($\lambda = 0$): $b_i = p_i (T + 1/\mu) \ge T p_i$. Counterintuitive and interview-worthy: **the CPA-optimal uniform bid exceeds $T \cdot \mathrm{pCVR}$**, because cheap conversions won below $T$ subsidize expensive ones above $T$ while the *average* stays at $T$. Target ROAS is identical with $p_i$ replaced by predicted conversion value. (Aggarwal, Badanidiyuru, Mehta, 2019, *Autobidding with Constraints*, generalizes this: uniform bidding is optimal for truthful auctions.)
+The second constraint says total spend is at most $T$ times total expected conversions. With duals $\lambda, \mu \ge 0$ for the two constraints, the advertiser wins auction $i$ if and only if $p_i - \lambda c_i - \mu(c_i - T p_i) \ge 0$. Rearranging, this is $c_i \le p_i\frac{1 + \mu T}{\lambda + \mu}$, so the optimal bid is
 
-### Budget pacing
+$$
+b_i = p_i \frac{1 + \mu T}{\lambda + \mu}
+$$
 
-A daily budget spent by 9am misses evening users and buys expensive morning inventory. Two mechanisms:
+With no binding budget ($\lambda = 0$): $b_i = p_i (T + 1/\mu) \ge T p_i$.
 
-- **Throttling (probabilistic participation):** enter each auction with probability $\rho_t$; bid unchanged. Easy to reason about, preserves bids for reporting, but drops high-value and low-value opportunities alike — inefficient relative to the LP solution.
-- **Bid modification (multiplier):** $b_i = v_i / \lambda_t$, adjust $\lambda_t$ over the day. Matches the dual solution, so it is more efficient; it changes the price level and is the standard for autobidding.
+**The counterintuitive result, and an interview favourite.** **The CPA-optimal uniform bid exceeds $T \cdot \mathrm{pCVR}$.** Cheap conversions won below $T$ subsidize expensive ones above $T$, while the *average* stays at $T$. Example with $T = 20$ and two auctions, each with $\mathrm{pCVR} = 0.1$, costing 1 and 2.5. Bidding $T \cdot \mathrm{pCVR} = 2$ wins only the first: 0.1 expected conversions. Bidding 2.5 (that is, $25 \times \mathrm{pCVR}$) wins both: cost 3.5 for 0.2 conversions, an average CPA of 17.5, still under 20, with twice the conversions.
 
-A PID controller on spend rate: error $e_t = \text{target spend}_t - \text{actual spend}_t$ (target from a forecasted traffic curve, not uniform over clock time),
+Target ROAS is identical with $p_i$ replaced by predicted conversion value. Aggarwal, Badanidiyuru, Mehta (2019), *Autobidding with Constraints*, generalizes this: uniform bidding is optimal for truthful auctions.
+
+### 7. Budget pacing
+
+**The idea in one sentence.** Pacing spreads a campaign's budget across the day so it reaches users at all hours and avoids overpaying for the first traffic that arrives.
+
+**Building intuition.** A daily budget spent by 9am misses evening users and buys expensive morning inventory. It is like a traveller who spends a week's food money on the first day's airport meals. The fix is to watch spending against a plan and adjust continuously.
+
+**Two mechanisms.**
+
+| Mechanism | How it works | Strengths | Weaknesses |
+| --- | --- | --- | --- |
+| Throttling, or probabilistic participation | Enter each auction with probability $\rho_t$; bid unchanged | Easy to reason about; preserves bids for reporting | Drops high-value and low-value opportunities alike, so inefficient relative to the LP solution |
+| Bid modification, or multiplier | $b_i = v_i / \lambda_t$; adjust $\lambda_t$ over the day | Matches the dual solution from Section 6, so more efficient; the standard for autobidding | Changes the price level |
+
+Here $\rho_t$ is the participation probability at time $t$, and $\lambda_t$ is the current bid multiplier's denominator.
+
+**A PID controller on spend rate.** A PID controller (proportional, integral, derivative) is the standard feedback controller from engineering. Define the error at step $t$:
+
+$$
+e_t = \text{target spend}_t - \text{actual spend}_t
+$$
+
+The target comes from a **forecasted traffic curve**, not uniform over clock time, because traffic is uneven: few users at 4am, many at 8pm. The update is
 
 $$
 \log \lambda_{t+1} = \log \lambda_t - \big(k_p e_t + k_i \textstyle\sum_{s \le t} e_s + k_d (e_t - e_{t-1})\big)
 $$
 
-Controlling $\log\lambda$ keeps the multiplier positive and makes steps relative. Practical issues: conversion delay (spend is observed instantly, conversions hours later, so CPA controllers need delayed-feedback correction), integral windup at day boundaries, oscillation when many campaigns pace simultaneously in the same auctions (a multi-agent feedback system), and noisy low-volume campaigns needing slower gains.
+Here $k_p$, $k_i$ and $k_d$ are the proportional, integral and derivative gains. The proportional term reacts to the current error, the integral term to accumulated error, and the derivative term to how fast the error is changing. Controlling $\log\lambda$ keeps the multiplier positive and makes steps relative (a percentage change, not an absolute one).
 
-### Bid shading in first-price auctions
+**A worked example.** At noon the plan says 500 dollars should have been spent, but the campaign has spent 600, so $e_t = -100$. With only a proportional gain $k_p = 0.001$, $\log \lambda$ increases by $0.1$, so $\lambda$ is multiplied by $e^{0.1} \approx 1.105$. Going from $\lambda = 2$ to about $2.21$ lowers every bid by about 10 percent, slowing spend.
 
-Bidder with value $v$ facing highest-competing-bid CDF $G$ maximizes $(v - b)\,G(b)$. First-order condition:
+The diagram shows the feedback loop that runs for every campaign.
+
+```mermaid
+flowchart LR
+  A[Forecasted traffic curve] --> B[Target spend so far]
+  B --> C[Error: target minus actual]
+  D[Actual spend] --> C
+  C --> E[PID update of log multiplier]
+  E --> F[Bid equals value divided by multiplier]
+  F --> G[Auctions won]
+  G --> D
+```
+
+**Practical issues.**
+
+- **Conversion delay.** Spend is observed instantly, but conversions arrive hours later, so CPA controllers need delayed-feedback correction.
+- **Integral windup at day boundaries.** The integral term accumulates error that is no longer relevant when a new day's budget starts.
+- **Oscillation** when many campaigns pace simultaneously in the same auctions. Each campaign's bids change the others' costs, making this a multi-agent feedback system.
+- **Noisy low-volume campaigns** need slower gains, or they chase noise.
+
+### 8. Bid shading in first-price auctions
+
+**The idea in one sentence.** In a first-price auction, the best bid is below your value, chosen to balance the chance of winning against the surplus you keep when you win.
+
+**Building intuition.** If you bid your full value in a first-price auction, you win but gain nothing. If you bid very low, you keep a lot when you win but rarely win. The best bid sits in between. Suppose your value is 0.8 and the highest competing bid is uniform on 0 to 1, so a bid of $b$ wins with probability $b$:
+
+| Bid | Win probability | Surplus if won | Expected surplus |
+| --- | --- | --- | --- |
+| 0.3 | 0.3 | 0.5 | 0.15 |
+| 0.4 | 0.4 | 0.4 | 0.16 |
+| 0.6 | 0.6 | 0.2 | 0.12 |
+| 0.8 | 0.8 | 0 | 0 |
+
+The best bid is 0.4, half the value.
+
+**The formula.** A bidder with value $v$ faces a highest-competing-bid CDF $G$ (so $G(b)$ is the probability of winning with bid $b$) and maximizes expected surplus $(v - b)\,G(b)$. Setting the derivative to zero gives the first-order condition:
 
 $$
 G(b) - (v - b)\,g(b) = 0 \;\Rightarrow\; b^* = v - \frac{G(b^*)}{g(b^*)}
 $$
 
-If $G$ is uniform on $[0,1]$, $b^* = v/2$. In a symmetric equilibrium with $n$ bidders and uniform values, $b(v) = \frac{n-1}{n} v$. In practice $G$ is learned per context from win/loss data, which is censored (you see only win or loss, unless the exchange returns a minimum-bid-to-win signal). Shading models are classifiers of win probability as a function of bid, $\hat G(b \mid x)$, and the shaded bid maximizes surplus over a grid. Errors are asymmetric: over-shading loses volume (silently); under-shading wastes money (visibly). Under budget constraints, combine: $b = \arg\max_b (v/\lambda - b)\,\hat G(b \mid x)$.
+Here $g$ is the density of $G$. The term $G/g$ is how much to shade. If $G$ is uniform on $[0,1]$, then $G(b) = b$ and $g(b) = 1$, so $b^* = v - b^*$, giving $b^* = v/2$, matching the table. In a symmetric equilibrium with $n$ bidders and uniform values, $b(v) = \frac{n-1}{n} v$: with 2 bidders you bid half your value, with 5 bidders 80 percent. More competition means less shading.
 
-### Ad load and user experience
+**In practice.** $G$ is learned per context from win/loss data. That data is **censored**: you see only whether you won or lost, not the winning price, unless the exchange returns a minimum-bid-to-win signal. Shading models are therefore classifiers of win probability as a function of bid, $\hat G(b \mid x)$, where $x$ is the auction context, and the shaded bid maximizes surplus over a grid of candidate bids.
 
-More ads raise short-term revenue and erode long-term engagement and ad effectiveness ("ad blindness"). Hohnhold, O'Brien, Tang (2015), *Focusing on the Long-term: It's Good for Users and Business*, showed long-run learned effects on ad clicks that short experiments miss, and used them to justify showing fewer, better ads. The operational version: model each ad's **user cost** (predicted negative engagement: hides, session end, reduced return) and include it in the auction score: $\mathrm{score} = \mathrm{eCPM} - \gamma \cdot \mathrm{userCost}$, with $\gamma$ the exchange rate between money and user value, set by long-term experiments.
+**Asymmetric errors.** Over-shading loses volume, and it does so **silently**: you never see the auctions you would have won. Under-shading wastes money, **visibly**, in the bill. Teams therefore tend to drift toward over-shading unless they monitor lost volume.
 
-### Blending ads with organic content
+**Combining with budgets.** Under budget constraints, replace the value by the paced value from Section 6:
 
-Feeds interleave ads and organic items. Approaches: fixed slots (simple, suboptimal), dynamic allocation where each position is assigned to an ad or organic item by comparing values in common currency. Let organic item value be $\gamma \cdot V_{\text{org}}$ (user value converted to money) and ad value $\mathrm{eCPM} + \gamma \cdot V_{\text{ad, user}}$; insert an ad at a position when its total value beats the displaced organic item's, subject to constraints (minimum spacing, maximum load per session). Spacing constraints matter because ad cost to user is superadditive when ads are adjacent.
+$$
+b = \arg\max_b (v/\lambda - b)\,\hat G(b \mid x)
+$$
 
-### Attribution and privacy
+Here $\lambda$ is the pacing multiplier, so the bidder shades relative to its budget-adjusted value.
 
-Attribution decides which ad gets credit for a conversion: last-click, last-touch, view-through windows, data-driven (Shapley-like or model-based) attribution. All are correlational; only experiments measure causal lift.
+### 9. Ad load and user experience
 
-Privacy changes have removed user-level cross-app and cross-site joins:
+**The idea in one sentence.** Every ad has a hidden cost to the user, and a platform that ignores it trades long-term engagement for short-term revenue.
 
-- **Apple ATT (2021):** apps must ask permission to track; opt-in rates were low, so the device identifier is unavailable for most iOS users.
-- **SKAdNetwork:** Apple's privacy-preserving install attribution: delayed postbacks, limited conversion values (originally a 6-bit fine value; later versions add coarse values and multiple postback windows), crowd-anonymity thresholds that hide detail for small campaigns.
-- **Privacy Sandbox (Chrome) and similar:** browser-mediated attribution with event-level reports carrying few bits with noise, and aggregatable reports summarized through an aggregation service with differential-privacy noise. The status and roadmap of specific browser APIs has shifted repeatedly; treat any specific API as a moving target and design for the general pattern (aggregate, noisy, delayed).
+**Building intuition.** Showing more ads raises revenue this week. But users who see too many ads, or bad ones, learn to ignore ads ("ad blindness"), click less, hide more, and return less often. These effects build up slowly, so a two-week experiment that adds ads will look like a clear win even when it is a long-run loss.
 
-Consequences for ML: labels become **aggregate, delayed, and noisy**. Techniques: conversion modeling to impute missing user-level conversions, training on aggregate labels (learning from label proportions; calibrating model outputs to match aggregate counts), delayed-feedback models, server-side conversion APIs with first-party data under consent, and on-device learning. Measurement shifts toward incrementality experiments and media-mix models.
+The diagram contrasts the short-term and long-term paths.
 
-### Lift measurement
+```mermaid
+flowchart LR
+  A[More ads per session] --> B[Short-term revenue up]
+  A --> C[More hides and earlier session ends]
+  C --> D[Users learn to ignore ads]
+  D --> E[Lower ad clicks over months]
+  C --> F[Lower return rate]
+  E --> G[Long-term revenue down]
+  F --> G
+```
 
-Correlational attribution overstates impact (ads target people who would convert anyway). Causal designs:
+**The evidence.** Hohnhold, O'Brien, Tang (2015), *Focusing on the Long-term: It's Good for Users and Business*, showed long-run **learned effects** on ad clicks that short experiments miss: users' behaviour toward ads changed with sustained exposure. They used these effects to justify showing fewer, better ads.
 
-- **Intent-to-treat holdout:** randomize users into exposed-eligible and holdout; compare conversions. Unbiased, but diluted because many eligible users never see the ad, making it expensive.
-- **PSA (public service announcement) control:** show a charity ad to control. Pays for control impressions and, critically, the PSA's delivery differs from the real ad's (the ad server optimizes differently), biasing the comparison.
-- **Ghost ads (Johnson, Lewis, Nubbemeyer, 2017):** in control, run the auction as if the advertiser's ad were eligible; log where it *would* have won ("ghost impression") but serve the next ad. Compare exposed treatment users with ghost-exposed control users. No cost for control impressions, and it fixes the dilution. Requires the auction to be deterministic or logged with the same randomness.
-- **Geo experiments (Vaver and Koehler, 2011):** randomize regions, compare regional outcomes with pre-period regression. Works without user identity — increasingly important post-ATT — at the cost of statistical power.
+**The operational version.** Model each ad's **user cost**: predicted negative engagement such as hides, session end, and reduced return. Include it in the auction score:
 
-### Ad retrieval
+$$
+\mathrm{score} = \mathrm{eCPM} - \gamma \cdot \mathrm{userCost}
+$$
 
-Ads retrieval must respect **hard eligibility** (targeting criteria, budgets, schedules, policy, frequency caps) and find **high-eCPM** candidates. Targeting is a reverse problem: each ad is a boolean expression over user attributes; the request is the "document". Indexing boolean expressions (e.g. conjunction-normal-form indexes) retrieves ads whose constraints the user satisfies. On top, embedding retrieval matches users or queries to ads; to retrieve by approximate eCPM rather than relevance, fold the bid into the inner product, e.g. retrieve by $u^\top a + \log \mathrm{bid}_a$ (augment ad vectors with a $\log\mathrm{bid}$ coordinate and the query with a 1), refreshing as bids change. Budget-exhausted or throttled ads must be removed from retrieval quickly to avoid wasted candidate slots.
+Here $\gamma$ is the **exchange rate between money and user value**, set by long-term experiments, and $\mathrm{userCost}$ is the predicted harm in user-value units.
 
-### Creative optimization
+**A worked example.** Two ads. Ad A has eCPM 10 and user cost 0.3; ad B has eCPM 8 and user cost 0.05. With $\gamma = 20$, A scores $10 - 6 = 4$ and B scores $8 - 1 = 7$. B wins despite lower immediate revenue, because A (perhaps an annoying or misleading creative) costs more in future engagement than it earns.
 
-Dynamic creative optimization assembles headlines, images, and calls to action. With combinatorial creatives, use factorized models (per-component effects plus interactions) and bandits (Thompson sampling) over components. Pitfalls: creative-level CTR estimates have high variance; optimizing CTR alone selects clickbait that converts poorly (optimize downstream value); and advertisers need explainable reporting of which assets work.
+### 10. Blending ads with organic content
 
-### Marketplace experiments
+**The idea in one sentence.** In a feed, each position should go to whichever candidate, ad or organic item, adds the most total value when user value and money are measured in a common currency.
 
-User-randomized A/B tests in ads are biased because treatment and control **share advertiser budgets and compete in the same auctions**. If a treatment model makes an advertiser win more in treatment, it spends budget there, leaving less for control: treatment looks better, control looks worse, and the measured difference exaggerates the effect (cannibalization). Fixes:
+**Building intuition.** A feed interleaves ads and organic posts. The simplest approach puts an ad in fixed slots, say every fifth position. That is easy but wasteful: sometimes position 5 holds a great organic post and a weak ad, and sometimes position 3 could hold an excellent, relevant ad.
 
-- **Budget-split design** (Liu et al., 2021, *Trustworthy Online Marketplace Experimentation with Budget-split Design*): split each advertiser's budget proportionally to traffic, so each arm is a self-contained marketplace with its own budget.
-- **Advertiser-side randomization** for advertiser-facing features (autobidder changes), with the caveat that advertisers compete with each other, so treated advertisers take share from control advertisers.
-- **Cluster or switchback designs** for supply-side changes.
+**Approaches.**
 
-Always report both platform revenue and advertiser outcomes (cost per conversion, conversion volume), since the platform can trivially raise revenue by raising prices.
+- **Fixed slots**: simple, suboptimal.
+- **Dynamic allocation**: each position is assigned to an ad or organic item by comparing values in a common currency.
 
-### Fraud and invalid traffic
+For dynamic allocation, let the organic item's value be $\gamma \cdot V_{\text{org}}$ (user value converted to money) and the ad's value be $\mathrm{eCPM} + \gamma \cdot V_{\text{ad, user}}$. Here $V_{\text{org}}$ is the predicted user value of the organic item, $V_{\text{ad, user}}$ is the user value of the ad (usually negative, the user cost from Section 9), and $\gamma$ is the same money-per-user-value exchange rate. Insert an ad at a position when its total value beats the displaced organic item's, subject to constraints such as **minimum spacing** between ads and **maximum load per session**.
 
-Invalid traffic (IVT) is divided by industry standards into general (known crawlers, data-center traffic, filterable with lists and rules) and sophisticated (bots mimicking humans, click farms, click injection on mobile, SDK spoofing, domain spoofing in programmatic). Defenses: rule and list filters, behavioral anomaly models (graph-based detection of coordinated accounts, timing distributions), supply-chain authentication standards (ads.txt, sellers.json), and refunds. ML specifics: adversarial drift (labels are scarce and adversaries adapt), extreme class imbalance, and the business conflict — filtering IVT lowers billable volume, so detection must be independent and auditable.
+**A worked example.** With $\gamma = 20$: an organic post with $V_{\text{org}} = 0.4$ is worth 8. An ad with eCPM 10 and $V_{\text{ad, user}} = -0.05$ is worth $10 - 1 = 9$. The ad takes the position, unless the previous position already holds an ad and the spacing rule forbids it.
+
+**Why spacing constraints matter.** Ad cost to the user is **superadditive** when ads are adjacent: two ads in a row annoy users more than twice as much as one ad. A per-position comparison that treats each ad's cost independently would underestimate this, so spacing rules encode it directly. [Chapter 14](./14_recommender_systems_end_to_end.md) discusses the organic ranking that produces $V_{\text{org}}$.
+
+### 11. Attribution and privacy
+
+**The idea in one sentence.** Attribution assigns credit for a conversion to the ads a user saw, but it is correlational, and privacy changes now make even that user-level data mostly unavailable.
+
+**Building intuition.** A user sees a video ad on Monday, a display ad on Wednesday, then clicks a search ad on Friday and buys. Which ad caused the purchase? **Last-click** gives 100 percent of the credit to the search ad. **Last-touch** gives it to the last ad seen or clicked. **View-through windows** credit an ad that was seen but not clicked if the conversion happened within, say, a day. **Data-driven attribution** (Shapley-like or model-based) splits credit using statistics over many users. All of these are **correlational**: they describe which ads preceded conversions, not which ads caused them. Only experiments measure causal lift (Section 12).
+
+**Privacy changes have removed user-level cross-app and cross-site joins.**
+
+- **Apple ATT (2021):** App Tracking Transparency requires apps to ask permission to track. Opt-in rates were low, so the device identifier is unavailable for most iOS users.
+- **SKAdNetwork:** Apple's privacy-preserving install attribution. It sends **delayed postbacks** (reports), carries **limited conversion values** (originally a 6-bit fine value, that is 64 possible values; later versions add coarse values and multiple postback windows), and applies **crowd-anonymity thresholds** that hide detail for small campaigns.
+- **Privacy Sandbox (Chrome) and similar:** browser-mediated attribution with **event-level reports** carrying few bits with noise, and **aggregatable reports** summarized through an aggregation service with **differential-privacy noise** (random noise calibrated so no individual can be identified). The status and roadmap of specific browser APIs has shifted repeatedly. Treat any specific API as a moving target and design for the general pattern: **aggregate, noisy, delayed**.
+
+The diagram shows how the signal reaching the model has changed.
+
+```mermaid
+flowchart LR
+  subgraph Before
+    A1[User-level click] --> B1[Joined with user-level conversion]
+    B1 --> C1[Exact per-impression label]
+  end
+  subgraph After
+    A2[Click or view] --> B2[Browser or OS mediates]
+    B2 --> C2[Delayed, noisy, aggregated report]
+    C2 --> D2[Imputed or aggregate labels]
+  end
+```
+
+**Consequences for ML.** Labels become **aggregate, delayed, and noisy**. Techniques that respond to this:
+
+- **Conversion modeling** to impute missing user-level conversions.
+- **Training on aggregate labels**: learning from label proportions (the model sees only the fraction of positives in a group), and calibrating model outputs to match aggregate counts.
+- **Delayed-feedback models** that account for conversions that have not arrived yet.
+- **Server-side conversion APIs** that send first-party data (data the advertiser collected directly) under consent.
+- **On-device learning**, so raw data never leaves the phone.
+
+Measurement shifts toward **incrementality experiments** and **media-mix models** (regressions of sales on spend by channel over time). [Chapter 30](./30_causal_inference_beyond_ab_tests.md) covers the causal tools behind these.
+
+### 12. Lift measurement
+
+**The idea in one sentence.** To know whether ads cause conversions, compare similar users who could and could not see the ad, because attribution credits ads for purchases that would have happened anyway.
+
+**Building intuition.** Correlational attribution overstates impact: ads target people who would convert anyway. A running-shoe ad shown to people who just searched for running shoes will be "followed" by many shoe purchases, most of which would have happened without it. Causal designs randomize who is eligible to see the ad.
+
+**Intent-to-treat holdout.** Randomize users into exposed-eligible and holdout groups, then compare conversions. This is unbiased, but **diluted**, because many eligible users never see the ad, which makes it expensive. For example, if only 20 percent of eligible users actually see the ad and the ad raises their conversion rate from 2.0 to 2.5 percent, the whole-group difference is only $0.2 \times 0.5 = 0.1$ percentage points. Because the required sample size grows with the inverse square of the effect, a 5 times smaller effect needs roughly 25 times as many users.
+
+**PSA control.** Show a PSA (public service announcement), such as a charity ad, to the control group. This pays for control impressions and, critically, the PSA's delivery differs from the real ad's: the ad server optimizes differently for it, so it reaches different users. That biases the comparison.
+
+**Ghost ads** (Johnson, Lewis, Nubbemeyer, 2017). In the control group, run the auction as if the advertiser's ad were eligible, log where it *would* have won (a "ghost impression"), but serve the next ad instead. Then compare exposed treatment users with ghost-exposed control users. There is no cost for control impressions, and it fixes the dilution because both groups are restricted to users who would actually have seen the ad. It requires the auction to be deterministic, or logged with the same randomness.
+
+```mermaid
+flowchart TD
+  A[User randomized] --> B[Treatment]
+  A --> C[Control]
+  B --> D[Auction: advertiser wins, ad shown]
+  C --> E[Auction simulated: advertiser would win]
+  E --> F[Log ghost impression, serve next ad]
+  D --> G[Compare conversions of exposed vs ghost exposed users]
+  F --> G
+```
+
+**Geo experiments** (Vaver and Koehler, 2011). Randomize regions, then compare regional outcomes using a regression on the pre-period (how each region behaved before the test). This works without user identity, which is increasingly important post-ATT, at the cost of statistical power, since there are far fewer regions than users.
+
+| Design | Bias | Cost | Needs user identity |
+| --- | --- | --- | --- |
+| Intent-to-treat holdout | Unbiased | High, because diluted | Yes |
+| PSA control | Biased by different delivery | Pays for control impressions | Yes |
+| Ghost ads | Unbiased if auction replayable | Low | Yes |
+| Geo experiments | Unbiased with good pre-period model | Low power | No |
+
+### 13. Ad retrieval
+
+**The idea in one sentence.** Ad retrieval must first find only the ads that are allowed to show to this user, and then, among those, the ads likely to have high eCPM rather than merely high relevance.
+
+**Building intuition.** In web search, documents are passive and the query does the selecting. In ads, each ad carries its own selection rules: "show me only to users aged 25 to 34 in Canada, on mobile, who are interested in hiking". Targeting is a **reverse problem**: each ad is a boolean expression over user attributes, and the request is the "document" that must satisfy it.
+
+**Hard eligibility.** Ads retrieval must respect **targeting criteria, budgets, schedules, policy, and frequency caps** (limits on how often one user sees the same ad). Indexing boolean expressions, for example with **conjunction-normal-form indexes**, retrieves ads whose constraints the user satisfies without scanning every ad.
+
+**Value-aware embedding retrieval.** On top of eligibility, embedding retrieval matches users or queries to ads (see [Chapter 6](./06_bi_encoders_and_contrastive_learning.md) and [Chapter 7](./07_ann_search_and_vector_indexing.md)). To retrieve by approximate eCPM rather than relevance, fold the bid into the inner product:
+
+$$
+\mathrm{score}(u, a) = u^\top a + \log \mathrm{bid}_a
+$$
+
+Here $u$ is the user or query embedding, $a$ is the ad embedding, and $\mathrm{bid}_a$ is the ad's bid. If $u^\top a$ behaves like a log click probability, then $\exp(\mathrm{score}) = \mathrm{bid}_a \cdot \exp(u^\top a)$ behaves like eCPM. Implement this by augmenting each ad vector with a $\log\mathrm{bid}$ coordinate and the query with a 1, so a standard inner-product index still works. Refresh the extra coordinate as bids change.
+
+**A worked example.** Let $u = (1, 0)$. Ad 1 has $a_1 = (0.8, 0)$ and bid 1; ad 2 has $a_2 = (0.6, 0)$ and bid 2. By relevance alone, ad 1 wins: 0.8 versus 0.6. With the bid folded in, ad 1 scores $0.8 + \log 1 = 0.8$ and ad 2 scores $0.6 + \log 2 \approx 1.29$, so ad 2 is retrieved first. The augmented vectors are $(0.8, 0, 0)$ and $(0.6, 0, 0.693)$, with query $(1, 0, 1)$.
+
+**Freshness.** Budget-exhausted or throttled ads must be removed from retrieval quickly, to avoid wasting candidate slots on ads that cannot be shown.
+
+The diagram shows the order of operations.
+
+```mermaid
+flowchart LR
+  A[Ad request with user attributes] --> B[Boolean targeting index]
+  B --> C[Filter: budget, schedule, policy, frequency cap]
+  C --> D[Embedding retrieval with log bid coordinate]
+  D --> E[Candidate ads]
+  E --> F[pCTR and pCVR ranking]
+  F --> G[Auction]
+```
+
+### 14. Creative optimization
+
+**The idea in one sentence.** Dynamic creative optimization (DCO) assembles each ad from interchangeable parts and learns which combinations work, using models that share information across parts.
+
+**Building intuition.** An advertiser uploads 5 headlines, 4 images, and 3 calls to action. That is $5 \times 4 \times 3 = 60$ possible creatives. Testing each one separately spreads traffic thin, and many combinations will get only a handful of impressions. But the parts repeat: every creative with image 2 tells you something about image 2.
+
+**Factorized models and bandits.** With combinatorial creatives, use **factorized models** (per-component effects plus interactions). In the example, main effects need only $5 + 4 + 3 = 12$ parameters instead of 60 independent estimates, with interaction terms added where they matter. Combine them with **bandits** (algorithms that balance trying options against exploiting the best one so far), such as **Thompson sampling** over components: sample a plausible effect for each component from its posterior and show the combination that looks best under that sample. [Chapter 26](./26_reinforcement_learning_for_recommendation.md) covers bandits in more depth.
+
+**Pitfalls.**
+
+- **Creative-level CTR estimates have high variance**, because each creative gets few impressions.
+- **Optimizing CTR alone selects clickbait** that converts poorly. Optimize downstream value, such as conversions or conversion value.
+- **Advertisers need explainable reporting** of which assets work, so the model's structure must support per-asset summaries.
+
+### 15. Marketplace experiments
+
+**The idea in one sentence.** Ordinary user-randomized A/B tests are biased in ads, because treatment and control share advertiser budgets and compete in the same auctions.
+
+**Building intuition.** Imagine one advertiser with a daily budget of 100 dollars, and traffic split 50/50 between control and treatment. Without any change, it would spend about 50 in each arm. Now the treatment model makes this advertiser win more auctions in treatment. It spends 70 there before its budget runs out, leaving only 30 for control. The experiment reports treatment revenue of 70 against control's 30, a huge apparent gain. But if the treatment is launched to everyone, the advertiser still has only 100 dollars to spend, so the true revenue gain from this advertiser is close to zero. Treatment looks better, control looks worse, and the measured difference exaggerates the effect. This is **cannibalization**: the arms are not independent, and a violation of SUTVA (the assumption that one unit's treatment does not affect another unit's outcome).
+
+The diagram contrasts the shared-budget setup with the budget-split fix.
+
+```mermaid
+flowchart TD
+  subgraph SharedBudget
+    A1[One advertiser budget] --> B1[Treatment arm wins more, spends more]
+    A1 --> C1[Control arm starved]
+    B1 --> D1[Difference exaggerated]
+    C1 --> D1
+  end
+  subgraph BudgetSplit
+    A2[Budget split by traffic share] --> B2[Treatment marketplace with own budget]
+    A2 --> C2[Control marketplace with own budget]
+    B2 --> D2[Fair comparison]
+    C2 --> D2
+  end
+```
+
+**Fixes.**
+
+- **Budget-split design** (Liu et al., 2021, *Trustworthy Online Marketplace Experimentation with Budget-split Design*): split each advertiser's budget proportionally to traffic, so each arm is a self-contained marketplace with its own budget. In the example, each arm gets 50 dollars, and neither arm can drain the other.
+- **Advertiser-side randomization** for advertiser-facing features, such as autobidder changes. The caveat: advertisers compete with each other, so treated advertisers take share from control advertisers, which again inflates the measured effect.
+- **Cluster or switchback designs** for supply-side changes. Cluster designs randomize groups of interacting units together; switchback designs alternate the whole marketplace between treatment and control over time periods.
+
+**Why it matters in practice.** Always report both **platform revenue** and **advertiser outcomes** (cost per conversion, conversion volume), since the platform can trivially raise revenue by raising prices. A change that raises revenue while raising advertisers' cost per conversion is a transfer, not value creation, and advertisers will eventually notice. [Chapter 1](./01_probability_statistics_and_experimentation.md) covers the underlying experimentation statistics.
+
+### 16. Fraud and invalid traffic
+
+**The idea in one sentence.** Some ad traffic is not from real, interested humans, and detecting it is an adversarial, label-poor problem in which the platform has a financial incentive not to look too hard.
+
+**Building intuition.** If an advertiser pays per click, anyone who earns money from clicks, such as a dishonest publisher, has a reason to fake them. Some fakes are crude, like a known crawler hitting pages from a data centre. Others are clever, like a bot that moves the mouse and scrolls like a person.
+
+**Categories.** Invalid traffic (IVT) is divided by industry standards into:
+
+| Category | Examples | Typical defence |
+| --- | --- | --- |
+| General IVT | Known crawlers, data-center traffic | Lists and rules |
+| Sophisticated IVT | Bots mimicking humans, click farms, click injection on mobile, SDK spoofing, domain spoofing in programmatic | Behavioral models, supply-chain authentication |
+
+Here **click injection** means a malicious app fires a fake click just before another app's install completes, to steal attribution credit; **SDK spoofing** means faking the messages an app's measurement library would send; **domain spoofing** means selling low-quality inventory while claiming it is a premium site.
+
+**Defences.**
+
+- **Rule and list filters** for known bad sources.
+- **Behavioral anomaly models**: graph-based detection of coordinated accounts, and timing distributions (for example, clicks arriving at inhumanly regular intervals).
+- **Supply-chain authentication standards**: ads.txt (a publisher's public list of who may sell its inventory) and sellers.json (an exchange's public list of its sellers).
+- **Refunds** to advertisers for traffic later found invalid.
+
+The detection loop looks like this.
+
+```mermaid
+flowchart LR
+  A[Incoming traffic] --> B[Rule and list filters]
+  B --> C[Behavioral and graph models]
+  C --> D[Flag invalid traffic]
+  D --> E[Exclude from billing or refund]
+  D --> F[Investigate and label]
+  F --> C
+  G[Adversaries adapt] --> A
+```
+
+**ML specifics.**
+
+- **Adversarial drift**: labels are scarce and adversaries adapt as soon as a detector works.
+- **Extreme class imbalance**: invalid events are a small fraction of traffic, so precision at high recall is hard.
+- **The business conflict**: filtering IVT lowers billable volume, so detection must be **independent and auditable**. This connects back to Section 1: in a walled garden, the seller is also the referee.
+
+### Key takeaways
+
+- In ads, predictions are multiplied by bids and turned into prices, so **calibration per advertiser, objective and placement** matters as much as ranking quality; over-prediction by a factor $k$ cuts the winner's revenue by $k$ and misallocates slots.
+- Second-price single-item auctions are truthful; **GSP is not**, VCG is, and GSP's locally envy-free equilibrium matches VCG payments. Display moved to **first price** around 2019 for auditability, which created the need for **bid shading** ($b^* = v - G/g$).
+- **Myerson's reserve** solves $\phi(r^*) = 0$ and is independent of the number of bidders (0.5 for uniform values, lifting two-bidder revenue from 1/3 to 5/12), but aggressive reserves hurt fill and long-term advertiser retention.
+- **Autobidding reduces to one multiplier per campaign**: $b_i = v_i / \lambda^*$ from LP duality. Under target CPA, the optimal uniform bid **exceeds** $T \cdot \mathrm{pCVR}$.
+- **Pacing** adjusts that multiplier with feedback (often PID on $\log \lambda$ against a forecasted traffic curve), and must handle conversion delay, windup and multi-campaign oscillation.
+- **User cost** belongs in the auction score and in ad-organic blending, with the money-to-user-value rate $\gamma$ set by long-term experiments, because short tests miss ad blindness.
+- Attribution is correlational and privacy changes make labels **aggregate, noisy and delayed**; causal lift needs holdouts, **ghost ads** or **geo experiments**.
+- User-randomized A/B tests are biased by **shared budgets**; use budget-split, advertiser-side or switchback designs, and always report advertiser outcomes alongside revenue.
 
 ## Question bank
 

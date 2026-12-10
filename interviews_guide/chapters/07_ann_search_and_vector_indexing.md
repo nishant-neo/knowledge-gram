@@ -28,114 +28,509 @@ Where senior candidates plateau: they know "HNSW is good" and that "PQ compresse
 
 ## Primer: what you must own
 
-### Problem statement and why approximate
+This primer covers approximate nearest neighbour (ANN) search: how a system finds the closest vectors to a query among millions or billions of embeddings in a few milliseconds. It starts with why exact search is too slow and how different similarity measures relate to each other, then walks through the main index families (partitioning, quantisation, graphs, disk and GPU indexes). The later sections cover the production problems: filters, updates, memory budgets, sharding, benchmarking and drift. Each section opens with the idea in one sentence, builds intuition with a small example, and only then gives the formulas.
 
-Given a database $X = \{x_1, \dots, x_N\} \subset \mathbb{R}^d$ and a query $q$, return the $k$ items maximising similarity (inner product, cosine) or minimising L2 distance. Exact search is $O(Nd)$ per query. For $N = 10^9$, $d = 256$: $2.6 \times 10^{11}$ multiply-adds, about 0.1 to 0.5 seconds on a high-end GPU per query at memory bandwidth limits (the database is 1 TB in float32, so it does not even fit on one GPU). Exact search is right for small $N$ (up to roughly $10^5$ to $10^6$ on CPU with batched BLAS, more on GPU), for ground-truth generation, and for re-scoring a shortlist. Everything else is approximate.
+### 1. The problem, and why we accept approximate answers
 
-**Recall@k** of an ANN method is $|\text{ANN}_k(q) \cap \text{Exact}_k(q)| / k$, averaged over queries. Note it is measured against exact neighbours in the *embedding* space, not against relevance. A 95% recall@100 index loses 5 of the true top-100; whether that matters depends on how many of those were relevant and whether the reranker would have promoted them.
+**The idea in one sentence.** Finding the true top-$k$ closest vectors means comparing the query with every vector in the database, which is far too slow at large scale, so we accept an index that finds *most* of the true neighbours much faster.
 
-### Similarity reductions: MIPS, cosine, L2
+**Building intuition.** Imagine a library with a billion books and no catalogue. To find the ten books most similar to the one in your hand, you would have to open every single book. An index is a catalogue: it lets you walk to a few shelves and look only there. You might occasionally miss a good book sitting on the wrong shelf, but you finish in seconds rather than years.
 
-- **Cosine to inner product**: normalise all vectors; then $\cos(q,x) = q^\top x$.
-- **Cosine to L2**: for unit vectors, $\|q - x\|^2 = 2 - 2 q^\top x$, so nearest in L2 is maximal inner product.
-- **MIPS to L2** (Bachrach et al., 2014): inner product is not a metric (no triangle inequality; $x$ may not be its own nearest neighbour), which breaks many index assumptions. Let $M = \max_i \|x_i\|$. Augment
+Now the numbers. We have a database $X = \{x_1, \dots, x_N\} \subset \mathbb{R}^d$ and a query $q$. Here $N$ is the number of stored vectors, $d$ is their dimension, and each $x_i$ is one item embedding. We want the $k$ items that maximise similarity (inner product or cosine) or minimise L2 (Euclidean) distance to $q$.
+
+Exact search, often called brute force or "flat" search, computes the score of $q$ against all $N$ vectors. Each score costs about $d$ multiply-adds, so the cost per query is $O(Nd)$.
+
+Take $N = 10^9$ and $d = 256$:
+
+- Work per query: $10^9 \times 256 = 2.56 \times 10^{11}$, about $2.6 \times 10^{11}$ multiply-adds.
+- Storage: each float32 vector is $256 \times 4 = 1{,}024$ bytes, so the database is about 1 TB. That does not even fit on one GPU.
+- Time: about 0.1 to 0.5 seconds per query on a high-end GPU, because the search is limited by how fast memory can be read (memory bandwidth), not by arithmetic.
+
+Half a second per query is unacceptable for an online service handling thousands of queries per second.
+
+**When exact search is still the right tool.** Brute force is not obsolete. It is the right choice:
+
+- for small $N$, up to roughly $10^5$ to $10^6$ vectors on CPU with batched BLAS (optimised matrix-multiply libraries), and more on GPU;
+- for generating **ground truth**, the true neighbours used to measure an approximate index;
+- for **re-scoring a shortlist**, where an index returns, say, 1,000 candidates and you compute exact scores on just those.
+
+Everything else is approximate.
+
+The diagram below shows the decision in its simplest form.
+
+```mermaid
+flowchart TD
+    A[Need top-k nearest vectors] --> B[How large is the corpus]
+    B -->|up to about 1M on CPU| C[Exact brute force search]
+    B -->|much larger| D[Approximate index]
+    D --> E[Shortlist of candidates]
+    E --> F[Exact re-scoring of shortlist]
+    C --> G[Top-k results]
+    F --> G
+```
+
+**Measuring quality: recall@k.** An ANN index is judged by how many of the true neighbours it finds:
+
+$$
+\text{Recall@}k = \frac{|\text{ANN}_k(q) \cap \text{Exact}_k(q)|}{k}
+$$
+
+Here $\text{ANN}_k(q)$ is the set of $k$ results the index returns for query $q$, $\text{Exact}_k(q)$ is the set of the true $k$ nearest neighbours from brute force, and $|\cdot|$ counts the items in a set. The number is averaged over many queries.
+
+A worked example: with $k = 10$, the index returns 10 items, and 9 of them are in the exact top 10. Recall@10 for this query is $9/10 = 0.9$. If a second query scores $10/10$, the average over the two is 0.95.
+
+**A common confusion.** Recall@k here is measured against the exact neighbours *in the embedding space*, not against what is actually relevant to the user. A 95% recall@100 index loses 5 of the true top-100. Whether that matters depends on how many of those 5 were relevant, and whether the reranker downstream would have promoted them. An embedding model with mediocre quality makes perfect ANN recall pointless; a strong reranker may be very sensitive to missed items. Always connect ANN recall back to the downstream metric.
+
+### 2. Similarity reductions: MIPS, cosine and L2
+
+**The idea in one sentence.** Cosine similarity, inner product and Euclidean distance can be converted into one another with simple tricks, so one index type can serve several similarity measures.
+
+**Building intuition.** Many indexes were designed for one job: find the nearest point by Euclidean (L2) distance. Models, however, are trained with cosine similarity or with a raw dot product. Rather than building a separate index for each measure, we reshape the vectors so that "nearest by L2" gives the same ranking as "highest by our measure". Think of it as converting currencies before comparing prices.
+
+**Cosine to inner product.** Normalise every vector to length 1. Then
+
+$$
+\cos(q, x) = q^\top x
+$$
+
+Here $q^\top x$ is the inner (dot) product of the query and the item. Because both have length 1, the usual division by their lengths disappears.
+
+**Cosine to L2.** For unit vectors,
+
+$$
+\|q - x\|^2 = 2 - 2\, q^\top x
+$$
+
+Here $\|q - x\|^2$ is the squared Euclidean distance. It shrinks as $q^\top x$ grows, so the nearest item in L2 is exactly the item with maximal inner product. For example, if $q^\top x = 0.8$, the squared distance is $2 - 1.6 = 0.4$; if $q^\top x = 0.5$, it is $1.0$. Higher similarity, smaller distance.
+
+**MIPS to L2 (Bachrach et al., 2014).** MIPS means maximum inner product search: finding the item with the largest $q^\top x$ when vectors are *not* normalised. Inner product is not a metric. It has no triangle inequality, and a vector $x$ may not even be its own nearest neighbour (a longer vector pointing the same way scores higher against $x$ than $x$ does). This breaks assumptions many indexes rely on.
+
+The fix adds one coordinate. Let $M = \max_i \|x_i\|$ be the largest item norm. Augment each item and the query:
 
 $$
 \tilde x_i = \left[x_i;\ \sqrt{M^2 - \|x_i\|^2}\right], \qquad \tilde q = [q;\ 0].
 $$
 
-Then $\|\tilde q - \tilde x_i\|^2 = \|q\|^2 + M^2 - 2 q^\top x_i$, and since $\|q\|^2 + M^2$ is constant per query, minimising L2 equals maximising inner product. All augmented items have norm $M$. Caveat: if norms vary widely, most items get a large extra coordinate, and the effective geometry is dominated by it, hurting index quality; norm-range partitioning (group items by norm, index separately) helps.
+Here $[a; b]$ means "append $b$ as an extra coordinate to $a$", $\tilde x_i$ is the augmented item, and $\tilde q$ is the augmented query with a zero in the new slot.
 
-- **Folding a bias into MIPS**: to rank by $q^\top x + b(x)$, append $b(x)$ to $x$ and 1 to $q$.
+Step by step, the squared distance becomes:
 
-In practice: if the model is trained with cosine, normalise and use inner product. If trained with unnormalised dot product (common in recommendation, where norms encode popularity), use an index that supports MIPS natively (ScaNN, FAISS with inner-product metric) or the reduction, and test recall carefully, because graph indexes built for L2 can behave poorly on MIPS.
+1. $\|\tilde q - \tilde x_i\|^2 = \|q - x_i\|^2 + \left(0 - \sqrt{M^2 - \|x_i\|^2}\right)^2$.
+2. Expand the first term: $\|q\|^2 + \|x_i\|^2 - 2 q^\top x_i$. The second term is $M^2 - \|x_i\|^2$.
+3. Add them: the $\|x_i\|^2$ terms cancel, leaving
 
-### Partition-based: IVF
+$$
+\|\tilde q - \tilde x_i\|^2 = \|q\|^2 + M^2 - 2 q^\top x_i
+$$
 
-**Inverted file index (IVF)**: run k-means on (a sample of) the database to get $n_{\text{list}}$ centroids. Assign every vector to its nearest centroid's list. At query time, compute distances to all centroids, visit the $n_{\text{probe}}$ nearest lists, and scan their vectors.
+Since $\|q\|^2 + M^2$ is the same for every item for a given query, minimising L2 distance is the same as maximising inner product. All augmented items have norm exactly $M$.
 
-Cost per query: $n_{\text{list}} \cdot d$ (coarse) plus $n_{\text{probe}} \cdot (N / n_{\text{list}}) \cdot d$ (fine, if lists are balanced). Minimising over $n_{\text{list}}$ with $n_{\text{probe}}$ fixed gives $n_{\text{list}} \approx \sqrt{n_{\text{probe}} N}$; the common heuristic is $n_{\text{list}}$ between $\sqrt{N}$ and $16\sqrt{N}$ (FAISS guidance: 65k to 262k lists for 1B vectors), with the coarse search itself accelerated by a small HNSW over centroids.
+**A worked example.** Items $x_1 = (1, 0)$ with norm 1 and $x_2 = (2, 2)$ with norm $\sqrt{8} \approx 2.83$. So $M^2 = 8$. Augmented: $\tilde x_1 = (1, 0, \sqrt{7}) \approx (1, 0, 2.65)$ and $\tilde x_2 = (2, 2, 0)$. Query $q = (1, 1)$, so $\tilde q = (1, 1, 0)$ and $\|q\|^2 = 2$.
 
-Recall depends on $n_{\text{probe}}$: nearest neighbours near cluster boundaries fall in adjacent lists. Typical: probing 1% to 5% of lists gets 90 to 95% recall@10, data-dependent. List imbalance (k-means on skewed data gives a few giant lists) causes tail latency; balanced k-means or splitting large lists helps.
+| Item | Inner product $q^\top x$ | Squared distance after augmentation |
+|---|---|---|
+| $x_1$ | 1 | $2 + 8 - 2 = 8$ |
+| $x_2$ | 4 | $2 + 8 - 8 = 2$ |
 
-Strengths: simple, cheap to build, natural for GPUs and for sharding (each list is a contiguous block), easy insertion (assign to nearest centroid). Weaknesses: centroids go stale as the distribution drifts; boundary effects need many probes for high recall.
+Direct check for $x_2$: $(1-2)^2 + (1-2)^2 + 0 = 2$. The item with the highest inner product is now the nearest in L2.
 
-### Quantisation: PQ, OPQ, ScaNN
+**The caveat.** If norms vary widely, most items are much shorter than $M$ and get a large extra coordinate. The geometry is then dominated by that one coordinate, which hurts index quality. **Norm-range partitioning** helps: group items by norm, and index each group separately so that within a group $M$ is close to every item's norm.
 
-**Product quantisation** (Jégou et al., 2011). Split each vector into $m$ subvectors of dimension $d/m$; run k-means with $k^* = 256$ centroids in each subspace; encode each subvector as one byte (its centroid id). A vector costs $m$ bytes. For $d = 256$, $m = 32$: 32 bytes vs 1,024 bytes in float32, a 32x compression.
+**Folding a bias into MIPS.** To rank by $q^\top x + b(x)$, where $b(x)$ is a per-item bias such as a popularity score, append $b(x)$ to $x$ and append 1 to $q$. The inner product of the extended vectors is exactly $q^\top x + 1 \cdot b(x)$.
 
-**Asymmetric distance computation (ADC)**: the query stays uncompressed. Precompute a lookup table $T[j][c] = \|q^{(j)} - \mu_c^{(j)}\|^2$ (or $q^{(j)\top}\mu_c^{(j)}$ for inner product) for each subspace $j$ and centroid $c$: $m \times 256$ entries. The distance to an encoded vector is $\sum_{j=1}^m T[j][\text{code}_j]$: $m$ table lookups and adds. With 4-bit codes and SIMD register lookups (fast-scan, as in FAISS and ScaNN), scanning reaches billions of codes per second per core.
+The diagram below summarises which conversion to use.
 
-**IVF-PQ** encodes residuals $x - c(x)$ relative to the coarse centroid, which have smaller variance, so PQ error is lower. This is the classic billion-scale configuration (e.g., IVF262144, PQ32), typically followed by **re-ranking** the shortlist with full-precision vectors (or finer codes) to recover recall.
+```mermaid
+flowchart TD
+    A[How was the model trained] -->|cosine| B[Normalise all vectors]
+    B --> C[Inner product or L2 index]
+    A -->|raw dot product| D[Norms carry signal such as popularity]
+    D --> E[Native MIPS index: ScaNN, FAISS inner product]
+    D --> F[MIPS to L2 augmentation]
+    F --> G[Norm-range partitioning if norms vary widely]
+    E --> H[Test recall carefully]
+    G --> H
+```
 
-**OPQ** (Ge et al., 2013): learn a rotation $R$ before PQ to balance variance across subspaces and decorrelate them, reducing quantisation error, especially when the embedding has a few high-variance dimensions (common with learned embeddings).
+**In practice.** If the model is trained with cosine, normalise and use inner product. If it is trained with an unnormalised dot product (common in recommendation, where norms encode popularity, see [Chapter 2](./02_linear_algebra_optimization_and_information_theory.md)), use an index that supports MIPS natively (ScaNN, or FAISS with the inner-product metric) or the reduction above. Either way, test recall carefully, because graph indexes built for L2 can behave poorly on MIPS.
 
-**Quantisation error and inner product.** For MIPS, the error in $q^\top \hat x$ is $q^\top (x - \hat x)$. Error orthogonal to $x$ matters less for ranking among top candidates than error parallel to $x$, because for high-scoring pairs $q$ is roughly aligned with $x$. **ScaNN's anisotropic quantisation** (Guo et al., 2020) penalises the parallel component of the residual more heavily:
+### 3. Partition-based indexes: IVF
+
+**The idea in one sentence.** An inverted file index (IVF) groups vectors into clusters ahead of time, and at query time scans only the few clusters closest to the query.
+
+**Building intuition.** Think of a post office sorting letters into regional bins. To find letters addressed near a given street, you do not search every bin; you look in the bin for that region, plus a couple of neighbouring bins in case the street sits on a border. IVF does the same thing with vectors.
+
+**How it works.**
+
+1. **Build.** Run k-means on the database (or a sample of it) to get $n_{\text{list}}$ centroids. Each centroid is the centre of one cluster.
+2. **Assign.** Put every vector in the list (bin) of its nearest centroid. The lists are the "inverted file".
+3. **Query.** Compute the distance from the query to all centroids (the coarse step), pick the $n_{\text{probe}}$ nearest lists, and scan every vector in those lists (the fine step).
+
+```mermaid
+flowchart LR
+    Q[Query vector] --> C[Compare with all centroids]
+    C --> P[Pick nprobe nearest lists]
+    P --> S[Scan vectors in those lists]
+    S --> K[Keep best k]
+    subgraph Offline
+        KM[k-means on sample] --> L[Assign each vector to nearest centroid list]
+    end
+    L --> P
+```
+
+**The cost formula.** If lists are balanced, each holds $N / n_{\text{list}}$ vectors. The cost per query is
+
+$$
+\text{cost} = n_{\text{list}} \cdot d + n_{\text{probe}} \cdot \frac{N}{n_{\text{list}}} \cdot d
+$$
+
+Here the first term is the coarse step (one distance per centroid, each costing $d$ operations), and the second is the fine step ($n_{\text{probe}}$ lists, each of size $N / n_{\text{list}}$).
+
+**Choosing $n_{\text{list}}$.** More lists make the coarse step dearer but the fine step cheaper. To find the balance, hold $n_{\text{probe}}$ fixed, differentiate with respect to $n_{\text{list}}$, and set the result to zero:
+
+$$
+d - \frac{n_{\text{probe}} N d}{n_{\text{list}}^2} = 0 \quad \Rightarrow \quad n_{\text{list}} \approx \sqrt{n_{\text{probe}} N}
+$$
+
+At this point the two terms are equal. The common heuristic is $n_{\text{list}}$ between $\sqrt{N}$ and $16\sqrt{N}$. FAISS guidance is 65k to 262k lists for 1B vectors. With that many centroids, the coarse search itself becomes expensive, so it is often accelerated by a small HNSW graph (Section 6) over the centroids.
+
+**A worked example.** Take $N = 10^6$, $d = 128$ and $n_{\text{probe}} = 10$. Then $n_{\text{list}} \approx \sqrt{10 \times 10^6} \approx 3{,}162$, and each list holds about $10^6 / 3{,}162 \approx 316$ vectors.
+
+- Coarse: $3{,}162 \times 128 \approx 405{,}000$ operations.
+- Fine: $10 \times 316 \times 128 \approx 405{,}000$ operations.
+- Total: about $810{,}000$, compared with $10^6 \times 128 = 1.28 \times 10^8$ for brute force. That is roughly 160 times less work.
+
+**What controls recall.** Recall depends on $n_{\text{probe}}$. A true nearest neighbour that sits near a cluster boundary may have been assigned to an adjacent list, so probing only one list misses it. Typically, probing 1% to 5% of lists gives 90 to 95% recall@10, though this is data-dependent.
+
+**List imbalance.** k-means on skewed data produces a few giant lists. Any query that probes one of them scans far more vectors than average, which shows up as tail latency (slow p99). Balanced k-means, or splitting large lists, helps.
+
+**Strengths and weaknesses.**
+
+| Strengths | Weaknesses |
+|---|---|
+| Simple and cheap to build | Centroids go stale as the data distribution drifts |
+| Natural for GPUs and for sharding, since each list is a contiguous block of memory | Boundary effects mean many probes are needed for high recall |
+| Easy insertion: assign the new vector to its nearest centroid | Skewed data creates giant lists and tail latency |
+
+### 4. Product quantisation and fast distance tables
+
+**The idea in one sentence.** Product quantisation (PQ) compresses each vector into a few bytes by chopping it into pieces and replacing each piece with the id of its nearest "prototype", and distances to compressed vectors are then computed with table lookups.
+
+**Building intuition.** Imagine describing a person by four features: hair, eyes, height, build. Instead of storing exact measurements, you keep a catalogue of 256 typical hairstyles, 256 typical eye shapes, and so on, and store only four catalogue numbers. You lose some detail, but you can describe billions of people in four bytes each. Because the catalogues are independent, the four numbers can describe $256^4 \approx 4.3$ billion combinations.
+
+**Product quantisation (Jégou et al., 2011).**
+
+1. Split each vector into $m$ subvectors of dimension $d/m$.
+2. In each of the $m$ subspaces, run k-means with $k^* = 256$ centroids. Each subspace has its own small codebook.
+3. Encode each subvector as one byte: the id of its nearest centroid.
+
+A vector then costs $m$ bytes. For $d = 256$ and $m = 32$, each subvector has 8 dimensions and the code is 32 bytes, against $256 \times 4 = 1{,}024$ bytes in float32: a 32x compression.
+
+**Asymmetric distance computation (ADC).** The database is compressed, but the query stays uncompressed ("asymmetric"). For each subspace $j$ and centroid $c$, precompute a lookup table:
+
+$$
+T[j][c] = \|q^{(j)} - \mu_c^{(j)}\|^2
+$$
+
+Here $q^{(j)}$ is the $j$-th piece of the query, $\mu_c^{(j)}$ is centroid $c$ in subspace $j$, and $T$ has $m \times 256$ entries. For inner product, use $T[j][c] = q^{(j)\top}\mu_c^{(j)}$ instead. The distance to an encoded vector is then
+
+$$
+\hat d(q, x) = \sum_{j=1}^m T[j][\text{code}_j]
+$$
+
+Here $\text{code}_j$ is the byte stored for subspace $j$ of vector $x$. That is just $m$ table lookups and adds, with no floating-point work over the full dimension. For $m = 32$ the table has $32 \times 256 = 8{,}192$ entries, computed once per query and reused for every database vector.
+
+**A tiny worked example.** Let $d = 4$, $m = 2$ and, to keep it small, two centroids per subspace. Query $q = (1, 0, 2, 1)$, so $q^{(1)} = (1, 0)$ and $q^{(2)} = (2, 1)$.
+
+| Subspace | Centroid 0 | Distance to query piece | Centroid 1 | Distance to query piece |
+|---|---|---|---|---|
+| 1 | $(1, 0)$ | 0 | $(0, 1)$ | 2 |
+| 2 | $(2, 2)$ | 1 | $(0, 0)$ | 5 |
+
+A database vector with code $(0, 0)$ has approximate distance $0 + 1 = 1$. One with code $(1, 1)$ has $2 + 5 = 7$. No vector was decompressed.
+
+**Fast-scan.** With 4-bit codes (16 centroids per subspace), a whole table row fits in a SIMD register, and the lookups run as register shuffles (fast-scan, as in FAISS and ScaNN). Scanning then reaches billions of codes per second per core.
+
+**IVF-PQ.** IVF and PQ combine naturally. Instead of encoding $x$ itself, encode the residual $x - c(x)$, where $c(x)$ is the coarse IVF centroid of $x$. Residuals have smaller variance than raw vectors, so the same number of bytes gives lower PQ error. This is the classic billion-scale configuration (for example IVF262144, PQ32: 262,144 lists and 32-byte codes), typically followed by **re-ranking** the shortlist with full-precision vectors (or finer codes) to recover recall.
+
+The diagram below shows the IVF-PQ query path.
+
+```mermaid
+flowchart LR
+    Q[Query] --> C[Coarse search over centroids]
+    C --> L[Selected lists of PQ codes]
+    Q --> T[Build lookup tables per subspace]
+    T --> A[ADC scan: m lookups per code]
+    L --> A
+    A --> S[Shortlist, for example 1000]
+    S --> R[Re-rank with full precision vectors]
+    R --> K[Final top-k]
+```
+
+### 5. Better quantisers: OPQ, ScaNN and scalar quantisation
+
+**The idea in one sentence.** Plain PQ can be improved by rotating the data first (OPQ), by caring more about the errors that actually change rankings (ScaNN), or replaced by simpler per-dimension compression (scalar and binary quantisation).
+
+**OPQ (Ge et al., 2013).** PQ assumes each subspace deserves the same number of bits. Learned embeddings often have a few high-variance dimensions; if those all land in one subspace, that subspace is badly quantised while others waste their codebook. OPQ learns a rotation $R$, applied before PQ, that balances variance across subspaces and decorrelates them. Here $R$ is an orthogonal matrix, so it changes coordinates without changing distances. The result is lower quantisation error at the same code size.
+
+**Quantisation error and inner product.** For MIPS, the score error caused by quantising $x$ to $\hat x$ is
+
+$$
+q^\top x - q^\top \hat x = q^\top (x - \hat x)
+$$
+
+Here $\hat x$ is the reconstructed (quantised) vector. The key observation: for pairs that score highly, $q$ points roughly along $x$. So error *parallel* to $x$ shifts the score a lot, while error *orthogonal* to $x$ barely changes it.
+
+**Building intuition with numbers.** Let $x = (1, 0)$ and a high-scoring query $q = (1, 0)$. Consider two quantisations with the same reconstruction error of size 0.1:
+
+| Residual $r = x - \hat x$ | Direction | Score error $q^\top r$ |
+|---|---|---|
+| $(0.1, 0)$ | parallel to $x$ | 0.1 |
+| $(0, 0.1)$ | orthogonal to $x$ | 0 |
+
+Plain PQ treats these as equally bad. For ranking top candidates, the first is far worse.
+
+**ScaNN's anisotropic quantisation (Guo et al., 2020)** penalises the parallel component of the residual more heavily:
 
 $$
 \ell(x, \hat x) = h_{\parallel} \, \|r_{\parallel}\|^2 + h_{\perp} \, \|r_{\perp}\|^2, \qquad r = x - \hat x, \quad h_\parallel > h_\perp,
 $$
 
-where $r_\parallel$ is the component of $r$ along $x$. Minimising this loss instead of reconstruction error gives notably better MIPS recall at equal code size; ScaNN topped ann-benchmarks for inner-product datasets when published.
+Here $r_\parallel$ is the component of the residual $r$ along $x$, $r_\perp$ is the remaining component orthogonal to $x$, and $h_\parallel$ and $h_\perp$ are weights with $h_\parallel$ larger. Minimising this loss instead of plain reconstruction error gives notably better MIPS recall at equal code size. ScaNN topped ann-benchmarks for inner-product datasets when it was published.
 
-**Scalar quantisation**: int8 per dimension (4x compression vs float32, small recall loss with per-dimension ranges), and binary quantisation (1 bit per dimension, 32x, Hamming distance with popcount; poor alone but excellent as a first-pass filter with re-scoring, particularly for high-dimensional embeddings).
+**Scalar quantisation.** Instead of learned codebooks, compress each dimension independently.
 
-Rule of thumb: compare methods at equal bytes per vector, and always include a re-scoring step with higher-precision vectors kept in RAM or on SSD.
+- **int8**: store each dimension as an 8-bit integer using a per-dimension range (minimum and maximum). That is 4x compression against float32 with a small recall loss.
+- **Binary quantisation**: keep only the sign, 1 bit per dimension, for 32x compression. Distance becomes Hamming distance (count of differing bits), computed with the CPU popcount instruction. On its own, recall is poor, but it is excellent as a first-pass filter followed by re-scoring, particularly for high-dimensional embeddings. For $d = 256$, a binary code is just 32 bytes.
 
-### Graph-based: HNSW
+| Method | Bytes per 256-d vector | Learned? | Typical role |
+|---|---|---|---|
+| float32 | 1,024 | No | Ground truth, re-scoring |
+| int8 scalar | 256 | Per-dimension ranges | Main index with small loss |
+| PQ, m = 32 | 32 | Codebooks | Billion-scale in-RAM scan |
+| OPQ, m = 32 | 32 | Rotation plus codebooks | Same as PQ, lower error |
+| ScaNN anisotropic | similar to PQ | Score-aware codebooks | MIPS workloads |
+| Binary | 32 | No | First-pass filter, then re-score |
 
-**Navigable small world graphs** connect each vector to near neighbours plus some long-range links; greedy search moves from a starting point to whichever neighbour is closest to the query until no neighbour is closer. **HNSW** (Malkov and Yashunin, 2016/2018) adds a hierarchy: each element is assigned a maximum layer $l = \lfloor -\ln(U) \cdot m_L \rfloor$ with $U \sim \text{Uniform}(0,1)$ and $m_L = 1/\ln M$, so layer populations shrink exponentially. Upper layers are sparse "express lanes"; layer 0 contains everything.
+**Rule of thumb.** Compare methods at equal bytes per vector, never at different budgets. And always include a re-scoring step with higher-precision vectors kept in RAM or on SSD. Compression finds the right neighbourhood; re-scoring puts the final order right.
 
-**Search**: start at the entry point in the top layer, greedy search to the closest node, descend, repeat; at layer 0 run a best-first beam search with a dynamic candidate list of size $\text{efSearch}$, returning the best $k$ (requires $\text{efSearch} \ge k$).
+### 6. Graph-based indexes: HNSW
 
-**Construction**: insert elements one by one: search from the top to find $\text{efConstruction}$ candidates at each layer where the element lives, choose up to $M$ neighbours via a **heuristic** that favours diversity (a candidate is kept only if it is closer to the new element than to any already-selected neighbour, which preserves connectivity across clusters), connect bidirectionally, and prune neighbours' lists that exceed $M_{\max}$ ($2M$ at layer 0).
+**The idea in one sentence.** HNSW links every vector to a handful of nearby vectors and searches by repeatedly hopping to whichever neighbour is closer to the query, using sparse upper layers as express lanes to cover long distances quickly.
 
-**Parameters**:
+**Building intuition.** Think of travelling to a small village in another country. You take a flight to the nearest major airport, then a train to the nearest town, then a bus to the village. Each layer of transport covers shorter distances with more stops. HNSW layers work the same way: the top layer has a few nodes with long links, and the bottom layer contains every vector with short local links.
 
-- $M$ (typically 16 to 64): out-degree. Higher $M$ improves recall at high-recall regimes and for high intrinsic dimension, costs memory ($\approx 2M \times 4$ bytes per vector at layer 0 for int32 ids, plus upper layers ~ small) and slower construction.
-- $\text{efConstruction}$ (100 to 500): build-time beam width; higher gives better graph quality, slower build; beyond a point no gain.
-- $\text{efSearch}$ (k to several hundred): query-time beam; the main recall-latency knob, tunable per query.
+**Navigable small world graphs.** A navigable small world (NSW) graph connects each vector to near neighbours plus some long-range links. **Greedy search** starts at some node and moves to whichever neighbour is closest to the query, stopping when no neighbour is closer.
 
-**Complexity**: empirical search cost roughly $O(\log N)$ hops times $O(M \cdot \text{efSearch})$ distance computations; construction roughly $O(N \log N)$. Memory: full vectors plus graph. For 1B x 256-d float32 with $M = 32$: vectors 1,024 GB, graph ~256 GB. HNSW is the default in-memory index for up to ~100M to a few hundred million vectors per machine-class host; beyond that, memory forces quantisation, disk or sharding.
+**HNSW (Malkov and Yashunin, 2016/2018)** adds a hierarchy. Each element is assigned a maximum layer
 
-Weaknesses: memory-hungry (needs vectors in RAM for distance computation, though HNSW over PQ or SQ codes exists), random memory access (cache-unfriendly), slow construction at billion scale, deletes are awkward (mark-and-skip, then rebuild or repair), and degraded performance under restrictive filters (the graph traversal only visits nodes that pass if filtering in-loop, breaking connectivity).
+$$
+l = \lfloor -\ln(U) \cdot m_L \rfloor, \qquad U \sim \text{Uniform}(0,1), \quad m_L = 1/\ln M
+$$
 
-### Disk-based: DiskANN / Vamana
+Here $l$ is the highest layer the element appears in, $\lfloor \cdot \rfloor$ rounds down, $U$ is a uniform random number, $M$ is the target number of neighbours per node, and $m_L$ is a normalisation constant. Layer populations shrink exponentially. Upper layers are sparse "express lanes"; layer 0 contains everything.
 
-**DiskANN** (Subramanya et al., 2019) serves billion-scale indexes from SSD with a single machine. Components:
+**A worked example.** With $M = 16$, $m_L = 1/\ln 16 \approx 0.361$. An element reaches layer 1 or above when $-\ln(U) \cdot m_L \ge 1$, that is when $U \le e^{-1/m_L} = e^{-\ln 16} = 1/16$. So each layer holds about $1/16$ of the layer below. For $N = 10^6$: layer 0 has 1,000,000 nodes, layer 1 about 62,500, layer 2 about 3,900, layer 3 about 244, layer 4 about 15, and layer 5 about 1.
 
-- **Vamana graph**: a single-layer graph with out-degree bound $R$ (e.g., 64), built by iterative greedy search plus **robust pruning** with parameter $\alpha \ge 1$: a candidate $p'$ is removed if there is a selected neighbour $p^*$ with $\alpha \cdot d(p^*, p') \le d(p, p')$. $\alpha > 1$ (e.g., 1.2) keeps longer edges, which shortens search paths (fewer hops), crucial when each hop is an SSD read.
-- **In memory**: PQ-compressed vectors (e.g., 32 bytes) for approximate distances during traversal.
-- **On SSD**: full-precision vectors co-located with each node's neighbour list in a 4 KB-aligned block, so one random read gives both neighbours and the exact vector for re-ranking.
-- **Search**: beam search with beam width $W$ issuing parallel SSD reads per hop; typical 1B-point queries take a few milliseconds at 95%+ recall@10 with about 64 GB RAM.
+**Search.** Start at the entry point in the top layer and greedy-search to the closest node. Use it as the starting point one layer down, and repeat. At layer 0, run a best-first beam search with a dynamic candidate list of size $\text{efSearch}$, and return the best $k$. This requires $\text{efSearch} \ge k$.
 
-FreshDiskANN adds streaming inserts and deletes with a small in-memory index and periodic merges. Filtered-DiskANN builds label-aware graphs. DiskANN is the reference design when RAM cost dominates and latencies of a few ms are acceptable.
+```mermaid
+flowchart TD
+    E[Entry point in top layer] --> G2[Greedy hops in layer 2]
+    G2 --> G1[Greedy hops in layer 1]
+    G1 --> B0[Beam search in layer 0 with efSearch candidates]
+    B0 --> K[Return best k]
+```
 
-### GPU search
+**Construction.** Insert elements one by one:
 
-GPUs excel at brute force and IVF (dense, regular computation): FAISS GPU IVF-PQ and IVF-flat, and brute-force for millions of vectors with batched queries. Graph search on GPUs historically suffered from irregular access; **CAGRA** (Ootomo et al., 2023, in NVIDIA RAFT/cuVS) builds a fixed out-degree graph optimised for GPU parallelism (warp-level parallel traversal, no hierarchy) and reports large throughput gains over CPU HNSW at batch sizes from one to thousands. GPU indexes shine for high-throughput batch workloads (offline candidate generation for all users, embedding deduplication, ANCE-style negative mining) and for online serving when QPS is very high; constraints are GPU memory (80 GB HBM holds ~300M 256-d int8 vectors without overhead), cost per GPU, and batching latency for online traffic. A common pattern: build graphs on GPU (CAGRA build is much faster than HNSW build), serve on CPU (CAGRA graphs can be converted to HNSW format).
+1. Search from the top to find $\text{efConstruction}$ candidates at each layer where the new element lives.
+2. Choose up to $M$ neighbours with a **heuristic** that favours diversity: a candidate is kept only if it is closer to the new element than to any already-selected neighbour. This preserves connectivity across clusters, because it avoids spending all $M$ edges on one tight cluster.
+3. Connect bidirectionally.
+4. Prune neighbours' lists that now exceed $M_{\max}$ ($2M$ at layer 0).
 
-### Filtered search
+**Parameters.**
 
-Real queries carry constraints: language, region, in-stock, user permissions, tenant id, price range. Three strategies:
+| Parameter | Typical range | What it does | Cost of raising it |
+|---|---|---|---|
+| $M$ | 16 to 64 | Out-degree. Improves recall in high-recall regimes and for high intrinsic dimension | Memory, about $2M \times 4$ bytes per vector at layer 0 for int32 ids plus small upper layers; slower build |
+| $\text{efConstruction}$ | 100 to 500 | Build-time beam width; better graph quality | Slower build; beyond a point no gain |
+| $\text{efSearch}$ | $k$ to several hundred | Query-time beam; the main recall-latency knob, tunable per query | Higher latency |
 
-1. **Pre-filtering**: compute the set of items passing the filter, then exact search over them (or search a dedicated sub-index). Exact and efficient when the filter is very selective (passing set small, e.g., below ~0.1% to 1% of a large corpus), terrible when it is broad.
-2. **Post-filtering**: ANN search for $k' > k$ results, then drop failing items. Simple; works when selectivity $s$ (fraction passing) is high. Expected passing results $= k' s$, so you need $k' \approx k/s$; at $s = 0.01$, $k = 100$ requires $k' = 10{,}000$, and HNSW at that depth is slow and may not even find enough. Failure mode: empty or short result lists for restrictive filters.
-3. **In-filter (filtered traversal)**: traverse the graph or lists but only admit passing items to the result set, while possibly still routing through failing nodes. In IVF this works well (scan lists, skip failing). In graphs, routing through failing nodes preserves connectivity but wastes work; skipping them breaks connectivity at low selectivity. Solutions: ACORN (Patel et al., 2024) builds a denser graph and searches only on passing nodes with predicate-agnostic construction; Filtered-DiskANN builds label-aware edges; Qdrant-style payload indexes add extra edges per filter value.
+**Complexity.** Empirical search cost is roughly $O(\log N)$ hops times $O(M \cdot \text{efSearch})$ distance computations. Construction is roughly $O(N \log N)$.
 
-Pragmatic architecture: a query planner estimates selectivity (from attribute statistics) and picks pre-filter brute force for selective filters, in-filter graph search for moderate ones, and post-filter for broad ones. For a few high-cardinality hard partitions (tenant, language), shard or partition the index physically by attribute. The thing nobody tells you: filtered recall must be benchmarked separately per selectivity bucket; an index with 98% unfiltered recall can deliver 60% on 1%-selectivity filters.
+**Memory.** HNSW stores the full vectors plus the graph. For 1B vectors of 256 dimensions in float32 with $M = 32$: vectors take $10^9 \times 1{,}024$ bytes, about 1,024 GB, and the layer-0 graph takes $10^9 \times 64 \times 4$ bytes, about 256 GB. HNSW is the default in-memory index for up to about 100M to a few hundred million vectors per machine-class host. Beyond that, memory forces quantisation, disk or sharding.
 
-### Updates, deletes and freshness
+**Weaknesses.**
 
-- **IVF**: inserts append to the nearest list (cheap); deletes via tombstones and periodic compaction. Centroid drift: as new data arrives, lists become imbalanced and centroids unrepresentative; periodically retrain the coarse quantiser and rebuild.
-- **HNSW**: inserts are native (same as construction); deletes are mark-deleted (still traversed for routing, excluded from results); heavy deletion degrades graph quality and wastes traversal, so rebuild or repair after ~10 to 20% deletes. Updates are delete plus insert.
-- **DiskANN**: FreshDiskANN with an in-memory temporary index plus batched merge into the SSD index.
-- **Product pattern**: base index rebuilt periodically plus a small real-time delta index searched in parallel, merged by score (see [Retrieval system architecture](./04_retrieval_system_architecture.md)).
-- **PQ codebooks** trained on old data degrade on drifted data; monitor quantisation error on new inserts.
+- Memory-hungry: it needs vectors in RAM to compute distances (though HNSW over PQ or SQ codes exists).
+- Random memory access, which is cache-unfriendly.
+- Slow construction at billion scale.
+- Deletes are awkward: mark-and-skip, then rebuild or repair.
+- Degraded performance under restrictive filters: if filtering happens inside the loop, the traversal only visits nodes that pass, which breaks connectivity (Section 9).
 
-### Recall, latency and memory trade-offs with numbers
+### 7. Disk-based indexes: DiskANN and Vamana
 
-Reference corpus: $N = 10^9$, $d = 256$.
+**The idea in one sentence.** DiskANN serves a billion-vector index from one machine by keeping only compressed vectors in RAM and putting the graph and full vectors on SSD, laid out so that each hop costs a single disk read.
+
+**Building intuition.** RAM is fast and expensive; NVMe SSDs are slower but far cheaper per gigabyte. A random SSD read takes on the order of a hundred microseconds, against roughly a hundred nanoseconds for RAM. So a disk-based graph must reach the answer in as few hops as possible, and must get everything it needs from each hop in one read. DiskANN (Subramanya et al., 2019) is designed around exactly those two goals.
+
+**Components.**
+
+- **Vamana graph.** A single-layer graph (no hierarchy) with out-degree bound $R$ (for example 64), built by iterative greedy search plus **robust pruning** with a parameter $\alpha \ge 1$.
+- **In memory.** PQ-compressed vectors (for example 32 bytes each) used for approximate distances during traversal.
+- **On SSD.** Full-precision vectors co-located with each node's neighbour list in a 4 KB-aligned block, so one random read returns both the neighbours and the exact vector for re-ranking.
+- **Search.** Beam search with beam width $W$, issuing $W$ parallel SSD reads per hop. Typical 1B-point queries take a few milliseconds at 95%+ recall@10 with about 64 GB of RAM.
+
+**Robust pruning.** When choosing neighbours for node $p$, a candidate $p'$ is removed if there is an already-selected neighbour $p^*$ with
+
+$$
+\alpha \cdot d(p^*, p') \le d(p, p')
+$$
+
+Here $d(\cdot, \cdot)$ is the distance, $p$ is the node whose edges we are choosing, $p'$ is the candidate, and $p^*$ is a neighbour already kept. In words: drop $p'$ if some kept neighbour already "covers" it, being clearly closer to $p'$ than $p$ is. With $\alpha = 1$ this is the HNSW diversity heuristic. With $\alpha > 1$ (for example 1.2), the condition is harder to satisfy, so fewer candidates are pruned and more long edges survive. Longer edges shorten search paths (fewer hops), which is crucial when each hop is an SSD read.
+
+**A worked example.** Suppose $d(p, p') = 10$.
+
+| $d(p^*, p')$ | Test with $\alpha = 1$ | Test with $\alpha = 1.2$ |
+|---|---|---|
+| 7 | $7 \le 10$, prune | $8.4 \le 10$, prune |
+| 9 | $9 \le 10$, prune | $10.8 > 10$, keep |
+
+The edge to $p'$ survives only with the larger $\alpha$: it is a long edge that the stricter rule would have discarded.
+
+The diagram below shows where each piece lives and how one hop works.
+
+```mermaid
+flowchart LR
+    subgraph RAM
+        PQ[PQ codes, about 32 bytes per vector]
+    end
+    subgraph SSD
+        BLK[4 KB block per node: full vector plus neighbour list]
+    end
+    Q[Query] --> BEAM[Beam of W best candidates]
+    BEAM -->|W parallel reads| BLK
+    BLK -->|neighbour ids| PQ
+    PQ -->|approximate distances| BEAM
+    BLK -->|exact vector| RR[Re-rank final candidates]
+```
+
+**Variants.** FreshDiskANN adds streaming inserts and deletes with a small in-memory index and periodic merges. Filtered-DiskANN builds label-aware graphs for filtered search.
+
+**When to use it.** DiskANN is the reference design when RAM cost dominates and latencies of a few milliseconds are acceptable.
+
+### 8. GPU search
+
+**The idea in one sentence.** GPUs are superb at dense, regular computation such as brute force and IVF scans, and with GPU-specific graph designs like CAGRA they also handle graph search at very high throughput.
+
+**Building intuition.** A GPU is like a factory with thousands of workers who must all do the same step at the same time. Scanning a contiguous list of vectors suits them perfectly. Graph traversal, where each worker jumps to an unpredictable memory address, historically suited them poorly because the workers wait on scattered memory reads.
+
+**What runs well on GPUs.**
+
+- Brute force for millions of vectors with batched queries.
+- FAISS GPU IVF-PQ and IVF-flat.
+- **CAGRA** (Ootomo et al., 2023, in NVIDIA RAFT/cuVS). It builds a fixed out-degree graph optimised for GPU parallelism, with warp-level parallel traversal and no hierarchy. It reports large throughput gains over CPU HNSW at batch sizes from one to thousands.
+
+**Where GPU indexes shine.** High-throughput batch workloads, such as offline candidate generation for all users, embedding deduplication, and ANCE-style negative mining (see [Chapter 6](./06_bi_encoders_and_contrastive_learning.md)). Also online serving when QPS is very high.
+
+**Constraints.**
+
+- GPU memory: 80 GB of HBM holds about 300M 256-d int8 vectors without overhead ($80 \times 10^9 / 256 \approx 312$ million).
+- Cost per GPU.
+- Batching latency for online traffic: waiting to fill a batch adds delay.
+
+**A common pattern.** Build graphs on GPU, because CAGRA build is much faster than HNSW build, then serve on CPU, because CAGRA graphs can be converted to HNSW format.
+
+### 9. Filtered search
+
+**The idea in one sentence.** Real queries come with constraints, and the best way to apply a filter depends on its selectivity: the fraction of items that pass it.
+
+**Building intuition.** Real queries carry constraints: language, region, in-stock, user permissions, tenant id, price range. Picture searching for "running shoes" restricted to one small boutique's catalogue. If only 50 items pass the filter, just score those 50 directly. If 90% of the catalogue passes, search normally and throw away the few that fail. The hard case is in between.
+
+Define selectivity $s$ as the fraction of the corpus passing the filter. Three strategies exist.
+
+**1. Pre-filtering.** Compute the set of items passing the filter, then run exact search over them (or search a dedicated sub-index). This is exact and efficient when the filter is very selective (the passing set is small, for example below about 0.1% to 1% of a large corpus). It is terrible when the filter is broad, because you end up brute-forcing a huge set.
+
+**2. Post-filtering.** Run ANN search for $k' > k$ results, then drop the ones that fail. It is simple and works when $s$ is high. The expected number of passing results is
+
+$$
+\mathbb{E}[\text{passing}] = k' s \quad \Rightarrow \quad k' \approx k / s
+$$
+
+Here $k'$ is how many results you ask the index for, $k$ is how many you need, and $s$ is the selectivity. At $s = 0.01$ and $k = 100$, you need $k' = 100 / 0.01 = 10{,}000$. HNSW at that depth is slow and may not even find enough. The failure mode is empty or short result lists for restrictive filters.
+
+**3. In-filter (filtered traversal).** Traverse the graph or lists but admit only passing items to the result set, while possibly still routing through failing nodes.
+
+- In IVF this works well: scan the lists and skip failing items.
+- In graphs it is subtle. Routing through failing nodes preserves connectivity but wastes work. Skipping them breaks connectivity at low selectivity, because the passing nodes may form disconnected islands.
+- Solutions: **ACORN** (Patel et al., 2024) builds a denser graph and searches only on passing nodes, with predicate-agnostic construction (the graph does not need to know the filters in advance). **Filtered-DiskANN** builds label-aware edges. **Qdrant-style payload indexes** add extra edges per filter value.
+
+| Strategy | Works best when | Failure mode |
+|---|---|---|
+| Pre-filter plus brute force | Very selective, under about 0.1% to 1% | Slow when filter is broad |
+| In-filter traversal | Moderate selectivity | Graph connectivity breaks at low selectivity |
+| Post-filter | Broad filters, high $s$ | Short or empty results when $s$ is small |
+| Physical partition by attribute | A few hard, high-cardinality partitions such as tenant or language | Many small indexes to manage |
+
+**Pragmatic architecture.** A query planner estimates selectivity from attribute statistics and picks the strategy. For a few high-cardinality hard partitions (tenant, language), shard or partition the index physically by attribute.
+
+```mermaid
+flowchart TD
+    Q[Query with filter] --> P[Planner estimates selectivity from attribute statistics]
+    P -->|hard partition such as tenant| PART[Search the dedicated partition index]
+    P -->|very selective| PRE[Pre-filter then brute force]
+    P -->|moderate| IN[In-filter graph or IVF search]
+    P -->|broad| POST[ANN with larger k, then post-filter]
+    PRE --> R[Top-k results]
+    IN --> R
+    POST --> R
+    PART --> R
+```
+
+**The thing nobody tells you.** Filtered recall must be benchmarked separately per selectivity bucket. An index with 98% unfiltered recall can deliver 60% on 1%-selectivity filters.
+
+### 10. Updates, deletes and freshness
+
+**The idea in one sentence.** Indexes are built for a fixed snapshot of data, so every index family needs a plan for new items, removed items and gradual staleness, usually a periodic rebuild plus a small fresh index on the side.
+
+**Building intuition.** An index is like a printed map. You can pencil in a new road or cross one out, but after enough pencil marks the map becomes hard to read and you reprint it. The questions are how cheap each pencil mark is, and when to reprint.
+
+**By index family.**
+
+- **IVF.** Inserts append to the nearest list, which is cheap. Deletes use tombstones (a "deleted" marker) plus periodic compaction. The real problem is centroid drift: as new data arrives, lists become imbalanced and centroids unrepresentative. Periodically retrain the coarse quantiser and rebuild.
+- **HNSW.** Inserts are native, since they are the same operation as construction. Deletes are mark-deleted: the node is still traversed for routing but excluded from results. Heavy deletion degrades graph quality and wastes traversal, so rebuild or repair after about 10 to 20% deletes. An update is a delete plus an insert.
+- **DiskANN.** FreshDiskANN uses an in-memory temporary index plus a batched merge into the SSD index.
+- **PQ codebooks.** Codebooks trained on old data degrade on drifted data. Monitor quantisation error on new inserts.
+
+**A worked example.** An HNSW index of 50M items receives 1M deletes per week. After 10 weeks, 10M of the 50M nodes (20%) are tombstones: still traversed, never returned. Searches now do noticeably more work for the same recall, which is the signal to rebuild.
+
+**The product pattern.** A base index is rebuilt periodically, and a small real-time delta index holds items added since the last build. Both are searched in parallel and results are merged by score (see [Retrieval system architecture](./04_retrieval_system_architecture.md)).
+
+```mermaid
+flowchart LR
+    NEW[New and updated items] --> DELTA[Small real-time delta index]
+    SNAP[Periodic snapshot] --> BUILD[Rebuild base index]
+    BUILD --> BASE[Base index]
+    Q[Query] --> BASE
+    Q --> DELTA
+    BASE --> M[Merge by score, drop tombstones]
+    DELTA --> M
+    M --> K[Top-k]
+```
+
+| Index | Insert | Delete | Main staleness risk |
+|---|---|---|---|
+| IVF | Cheap: append to nearest list | Tombstone plus compaction | Centroid drift, list imbalance |
+| HNSW | Native | Mark-deleted, rebuild after 10 to 20% | Graph quality decay |
+| DiskANN | Via FreshDiskANN in-memory index | Via FreshDiskANN | Merge cost |
+| PQ codes | Encode with existing codebooks | Same as host index | Codebook drift |
+
+### 11. Recall, latency and memory trade-offs with numbers
+
+**The idea in one sentence.** Every index choice is a point in a three-way trade-off between recall, latency and memory, and you should know the rough numbers for a billion-vector corpus by heart.
+
+**Building intuition.** Start with memory, because it decides which designs are even possible. Reference corpus: $N = 10^9$, $d = 256$.
 
 | Representation | Bytes per vector | Total for 1B |
 |---|---|---|
@@ -146,50 +541,109 @@ Reference corpus: $N = 10^9$, $d = 256$.
 | PQ with m = 32 | 32 | 32 GB |
 | binary, 1 bit per dim | 32 | 32 GB |
 
-Add index structure: HNSW with $M = 32$ adds about 256 bytes per vector at layer 0 (64 int32 neighbour ids) plus ~5 to 10% for upper layers, i.e., ~270 GB for 1B; IVF adds 8 bytes per id (or 4 with 32-bit ids per list) plus negligible centroids; DiskANN keeps only PQ codes in RAM (32 to 64 GB) with ~1.3 to 1.5 TB on SSD for full vectors plus graph.
+Each row is simply bytes per vector times $10^9$. For example, int8 is $256 \times 10^9 = 256$ GB.
 
-Indicative operating points (hardware- and data-dependent, quote with care):
+**Add the index structure.**
 
-- HNSW in RAM, 100M x 128-d, $M = 32$, efSearch 100 to 200: recall@10 of 0.95 to 0.98 at about 1 ms per query single-threaded; ~1,000 QPS per core.
-- IVF-PQ in RAM, 1B, PQ32 with re-ranking of 1,000 candidates: recall@10 of 0.8 to 0.9, a few ms per query; 32 to 64 GB per index.
-- DiskANN, 1B on one machine with NVMe: recall@10 of 0.95 at 3 to 5 ms with ~64 GB RAM.
-- GPU IVF or CAGRA: tens of thousands to millions of QPS at batch sizes in the thousands; single-query latency sub-ms to a few ms.
+- **HNSW** with $M = 32$ adds about 256 bytes per vector at layer 0 (64 int32 neighbour ids) plus about 5 to 10% for upper layers, so about 270 GB for 1B.
+- **IVF** adds 8 bytes per id (or 4 with 32-bit ids per list) plus negligible centroids.
+- **DiskANN** keeps only PQ codes in RAM (32 to 64 GB), with about 1.3 to 1.5 TB on SSD for full vectors plus graph.
 
-The shape to remember: latency grows roughly linearly with efSearch or nprobe, while recall saturates; the last 1% of recall often costs 2 to 3x latency. Decide the recall target from the downstream reranker's sensitivity, not by aesthetics.
+Putting it together: HNSW over float32 for 1B vectors needs about $1{,}024 + 270 \approx 1{,}300$ GB of RAM, which means many machines. IVF-PQ32 needs about $32 + 8 = 40$ GB, one machine. DiskANN needs about 64 GB of RAM plus a large SSD.
 
-### Sharding and distribution
+**Indicative operating points** (hardware- and data-dependent, quote with care):
 
-When the index exceeds one machine's memory or QPS:
+| Setup | Recall@10 | Latency or throughput | Memory |
+|---|---|---|---|
+| HNSW in RAM, 100M x 128-d, $M = 32$, efSearch 100 to 200 | 0.95 to 0.98 | About 1 ms per query single-threaded; about 1,000 QPS per core | Full vectors plus graph |
+| IVF-PQ in RAM, 1B, PQ32, re-rank 1,000 candidates | 0.8 to 0.9 | A few ms per query | 32 to 64 GB per index |
+| DiskANN, 1B on one machine with NVMe | 0.95 | 3 to 5 ms | About 64 GB RAM |
+| GPU IVF or CAGRA | High | Tens of thousands to millions of QPS at batch sizes in the thousands; single-query latency sub-ms to a few ms | GPU HBM |
 
-- **Random sharding**: each shard holds $N/S$ vectors with its own index; scatter-gather every query to all shards; merge top-$k$. Recall is preserved (each shard returns its local top-$k'$), latency is governed by the slowest shard, and total compute grows with $S$ since each shard does a full graph search (search cost is logarithmic in shard size, so $S$ searches of $N/S$ each cost more than one of $N$).
-- **Partitioned (cluster) sharding**: shard by IVF cluster; route each query to the few shards owning the nearest centroids. Reduces fan-out and total compute dramatically, but load becomes skewed (popular regions get hot), and recall depends on routing.
-- **Replication** for QPS and availability.
+**The shape to remember.** Latency grows roughly linearly with efSearch or nprobe, while recall saturates. The last 1% of recall often costs 2 to 3x latency. For example, if efSearch 100 gives 0.97 recall at 1 ms, reaching 0.98 might need efSearch 250 and 2.5 ms.
 
-Per-shard depth math (Binomial argument) is in [Retrieval system architecture](./04_retrieval_system_architecture.md).
+**Why it matters in practice.** Decide the recall target from the downstream reranker's sensitivity, not by aesthetics.
 
-### Benchmarking methodology
+### 12. Sharding and distribution
 
-Honest ANN benchmarking:
+**The idea in one sentence.** When an index outgrows one machine's memory or QPS, you split it into shards, and the main choice is whether to split randomly (simple, every query hits every shard) or by cluster (less work per query, but uneven load).
 
-1. **Ground truth** by exact search on the same metric, on a sample of realistic queries (from logs, encoded with the production query tower). Do not use database vectors as queries; query embeddings often lie in a different region (out-of-distribution queries, notoriously in text-to-image retrieval), and indexes tuned on in-distribution queries degrade on OOD ones.
-2. **Report frontiers, not points**: recall@k vs QPS (or latency p50/p99) for a sweep of parameters, alongside memory and build time.
-3. **Fix the hardware and threading model**: single-query latency vs batched throughput are different regimes.
+**Building intuition.** Think of a supermarket chain. Random sharding is like stocking every store with a random tenth of the products: every shopping trip visits all ten stores, but each store is equally busy. Cluster sharding is like putting all dairy in one store and all produce in another: most trips visit one or two stores, but the dairy store is mobbed while the hardware store is empty.
+
+**The options.**
+
+- **Random sharding.** Each of $S$ shards holds $N/S$ vectors with its own index. Every query is scattered to all shards and the results are gathered, merging the top-$k$. Recall is preserved, since each shard returns its local top-$k'$. Latency is governed by the slowest shard. Total compute grows with $S$, since each shard does a full graph search. Search cost is logarithmic in shard size, so $S$ searches over $N/S$ each cost more than one search over $N$.
+- **Partitioned (cluster) sharding.** Shard by IVF cluster, and route each query only to the few shards owning the nearest centroids. This reduces fan-out and total compute dramatically, but load becomes skewed (popular regions get hot), and recall depends on routing.
+- **Replication** of shards, for QPS and availability.
+
+**A worked example of the compute cost.** With $N = 10^9$ and $S = 10$, a graph search costs roughly in proportion to $\log_2 N$. One search over $10^9$ costs about $\log_2 10^9 \approx 30$ units. Ten searches over $10^8$ each cost about $10 \times \log_2 10^8 \approx 10 \times 26.6 = 266$ units, roughly 9 times more total work, in exchange for fitting in memory and parallel latency.
+
+| Scheme | Fan-out per query | Recall | Load balance | Total compute |
+|---|---|---|---|---|
+| Random | All $S$ shards | Preserved | Even | Grows with $S$ |
+| Cluster | A few shards | Depends on routing | Skewed, hot regions | Much lower |
+| Replication | Unchanged | Unchanged | Spreads QPS | Unchanged per query |
+
+Per-shard depth math (how deep each shard must search, via a Binomial argument) is in [Retrieval system architecture](./04_retrieval_system_architecture.md).
+
+### 13. Benchmarking methodology
+
+**The idea in one sentence.** An honest ANN benchmark uses realistic queries, reports whole trade-off curves rather than single points, and checks that the numbers transfer to production conditions and downstream quality.
+
+**Building intuition.** Vendor benchmarks often show one impressive number: "99% recall at 1 ms". That number may come from database vectors used as queries, a tiny corpus, a warm cache, and no filters. Each of those choices flatters the index. The checklist below removes them.
+
+1. **Ground truth** by exact search on the same metric, on a sample of realistic queries (from logs, encoded with the production query tower). Do not use database vectors as queries. Query embeddings often lie in a different region of the space (out-of-distribution, or OOD, queries, notoriously in text-to-image retrieval), and indexes tuned on in-distribution queries degrade on OOD ones.
+2. **Report frontiers, not points.** Plot recall@k against QPS (or latency p50/p99) for a sweep of parameters, alongside memory and build time.
+3. **Fix the hardware and threading model.** Single-query latency and batched throughput are different regimes.
 4. **Include filters, updates and deletes** if production has them.
-5. **Measure at production scale** (recall and latency behave differently at 10M vs 1B), or at least extrapolate with care.
-6. **Downstream metric**: final recall against the reranker or end-to-end relevance at the chosen operating point, because 0.95 vs 0.98 embedding recall may or may not matter.
-7. **Warm vs cold cache**, especially for disk indexes.
+5. **Measure at production scale.** Recall and latency behave differently at 10M and at 1B, so at least extrapolate with care.
+6. **Measure the downstream metric**: final recall against the reranker, or end-to-end relevance at the chosen operating point, because 0.95 versus 0.98 embedding recall may or may not matter.
+7. **Warm versus cold cache**, especially for disk indexes.
 
-Public references: ann-benchmarks (Aumüller et al.) and big-ann-benchmarks (NeurIPS 2021 and 2023 competitions, including filtered, streaming and OOD tracks).
+**Public references.** ann-benchmarks (Aumüller et al.) and big-ann-benchmarks (the NeurIPS 2021 and 2023 competitions, including filtered, streaming and OOD tracks).
 
-### Embedding drift and re-indexing
+### 14. Embedding drift and re-indexing
 
-Three kinds of drift affect indexes:
+**The idea in one sentence.** Indexes silently lose recall as the data, the embedding model or the queries change, so production systems monitor recall continuously and rebuild on a schedule plus triggers.
 
-- **Data drift**: new items cluster in regions the coarse quantiser or PQ codebooks under-represent. Symptoms: growing list imbalance, rising quantisation error on new items, falling recall on fresh items. Remedy: periodic codebook retraining and rebuild.
-- **Model drift**: a new embedding model means a new space; the whole index must be rebuilt and the query tower switched atomically. With backward-compatible training, partial backfill is possible, but index structure (graph edges, centroids) built on old vectors may be suboptimal for new ones.
-- **Query drift**: new query patterns (a new surface or language) land in sparse regions; recall falls for them even if database recall probes look fine. Remedy: sample production queries continuously for recall monitoring.
+**Building intuition.** An index is fitted to the data it was built on: IVF centroids, PQ codebooks and graph edges all reflect yesterday's vectors. When the world moves, the index still runs and still returns results, so nothing crashes. It just quietly misses more true neighbours. That is why drift must be measured rather than noticed.
 
-Operational practice: keep a **recall probe** service that runs exact search for a small sample of production queries against the live index (offline, using a brute-force GPU job) and tracks recall daily; gate index publication on it; rebuild on a cadence plus triggers (recall drop, deletion fraction, insert fraction).
+**Three kinds of drift.**
+
+| Kind | What changes | Symptoms | Remedy |
+|---|---|---|---|
+| **Data drift** | New items cluster in regions the coarse quantiser or PQ codebooks under-represent | Growing list imbalance, rising quantisation error on new items, falling recall on fresh items | Periodic codebook retraining and rebuild |
+| **Model drift** | A new embedding model means a new space | Old index is incompatible with new query vectors | Rebuild the whole index and switch the query tower atomically |
+| **Query drift** | New query patterns, such as a new surface or language, land in sparse regions | Recall falls for those queries even if database recall probes look fine | Sample production queries continuously for recall monitoring |
+
+On model drift: with backward-compatible training, partial backfill is possible, but index structure (graph edges, centroids) built on old vectors may be suboptimal for new ones (see [Chapter 6](./06_bi_encoders_and_contrastive_learning.md)).
+
+**Operational practice.** Keep a **recall probe** service. It runs exact search for a small sample of production queries against the live index (offline, using a brute-force GPU job) and tracks recall daily. Gate index publication on it. Rebuild on a cadence plus triggers: a recall drop, the deletion fraction, or the insert fraction.
+
+**A worked example.** The probe samples 10,000 queries per day. Last month recall@100 averaged 0.96. This week it reads 0.91, and the fraction of items inserted since the last build has reached 25%. Either trigger alone justifies a rebuild; together they make it urgent.
+
+```mermaid
+flowchart LR
+    S[Sample production queries daily] --> E[Brute force GPU job for exact top-k]
+    S --> L[Query live index]
+    E --> C[Compute recall]
+    L --> C
+    C -->|recall drop| RB[Rebuild index]
+    T[Delete or insert fraction above threshold] --> RB
+    RB --> G[Gate: new index must pass recall probe]
+    G --> P[Publish]
+```
+
+### Key takeaways
+
+- Exact search costs $O(Nd)$ per query, about $2.6 \times 10^{11}$ operations and 1 TB for 1B 256-d float32 vectors; keep it for small corpora, ground truth and re-scoring shortlists.
+- Recall@k is measured against exact neighbours in embedding space, not relevance; set the target from the downstream reranker's sensitivity, since the last 1% of recall often costs 2 to 3x latency.
+- Cosine reduces to inner product by normalising; MIPS reduces to L2 by appending $\sqrt{M^2 - \|x\|^2}$, with norm-range partitioning when norms vary widely.
+- IVF scans the $n_{\text{probe}}$ nearest of $n_{\text{list}} \approx \sqrt{n_{\text{probe}} N}$ clusters; PQ compresses to $m$ bytes and scores with $m$ table lookups; OPQ and ScaNN's anisotropic loss reduce the errors that matter. Compare at equal bytes and always re-score.
+- HNSW is the default in-memory graph (knobs $M$, efConstruction, efSearch) up to a few hundred million vectors per host; DiskANN serves 1B from SSD with about 64 GB RAM using $\alpha > 1$ pruning for fewer hops; GPUs and CAGRA win on high-throughput batch work.
+- Filtered search needs a planner: pre-filter for very selective filters, in-filter for moderate, post-filter ($k' \approx k/s$) for broad, physical partitions for tenant or language; benchmark recall per selectivity bucket.
+- Plan for freshness and scale: base index plus delta index, rebuild after about 10 to 20% deletes, random versus cluster sharding trade fan-out against load skew.
+- Benchmark with real production queries, report frontiers, and run a recall probe that gates publication and triggers rebuilds on data, model or query drift.
 
 ## Question bank
 

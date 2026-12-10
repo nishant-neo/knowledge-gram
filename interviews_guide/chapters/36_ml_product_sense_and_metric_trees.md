@@ -32,21 +32,45 @@ This chapter assumes the experimentation statistics of [Probability, statistics 
 
 ## Primer: what you must own
 
-### What ML product sense actually is
+This primer covers ML product sense: the skill of connecting a model to a business outcome with numbers at every step. It starts with the five questions that structure any product answer, then builds the core tools (the goal-to-objective ladder, metric trees, metric roles, sizing and prioritisation). The middle sections cover framing, research, launch and trade-offs, and the last sections cover debugging metric movements, costing ML and working with partners. Each section opens with the idea in one sentence, builds intuition with a small worked example, and only then introduces formulas.
 
-Product sense for ML is the ability to answer five questions, in order, with numbers:
+### 1. What ML product sense actually is
+
+**The idea in one sentence.** Product sense for ML is the ability to trace, with numbers, how a model changes a decision, how that decision changes behaviour, and what that change is worth compared with everything else the team could do.
+
+**Building intuition.** Imagine a team proposes "a better click model for the home feed". A product-minded engineer does not ask "which architecture?" first. They ask: which items will now be shown differently? Will users click, buy or return more because of it? Which number on the company dashboard moves, and by how much? Is that worth three engineers for six months, or would those engineers create more value elsewhere?
+
+Product sense means answering five questions, in order, with numbers:
 
 1. **What decision changes?** A model is only valuable through a decision: which items to show, in which order, at which price, to whom to send a notification, which ad wins the auction. No decision change, no value.
 2. **Whose behaviour changes, and how?** The decision alters a user's (or advertiser's, or creator's) behaviour. Name the behaviour: clicks more, buys more, returns more often, churns less, bids higher.
-3. **Which metric captures that behaviour, and how does it roll up to the business?** This is the metric tree.
-4. **How much is the change worth at the limit?** Headroom: the value of a perfect model on this lever, discounted by what is realistically achievable.
+3. **Which metric captures that behaviour, and how does it roll up to the business?** This is the metric tree (Section 3).
+4. **How much is the change worth at the limit?** Headroom: the value of a perfect model on this lever, discounted by what is realistically achievable (Section 5).
 5. **What does it cost, and what else could we do with the same people?** Opportunity cost, which is the one everybody forgets.
 
-A Principal-level answer to any product question walks this chain explicitly, and the chain is falsifiable at every link: you can check whether decisions actually changed (logging), whether behaviour changed (experiment), whether the metric rolled up (tree), and whether value matched the sizing (post-launch review).
+The diagram below shows the chain and, under each link, the evidence that can confirm or refute it.
 
-### From business goal to ML objective: the ladder
+```mermaid
+flowchart LR
+    A[Decision changes] --> B[Behaviour changes]
+    B --> C[Metric rolls up to business]
+    C --> D[Value vs sizing]
+    D --> E[Worth it vs alternatives]
+    A -.->|check with| L[Logging]
+    B -.->|check with| X[Experiment]
+    C -.->|check with| T[Metric tree]
+    D -.->|check with| P[Post-launch review]
+```
 
-The canonical failure is to jump from "grow GMV" to "train a better CTR model". The ladder below forces the intermediate steps.
+**A tiny worked example.** A new ranker changes the top-3 items on 40% of home-feed requests (decision). In an experiment, users exposed to changed slates buy 2% more often (behaviour). If the home feed drives 25% of GMV (gross merchandise value, the total value of goods sold), and only the 40% of changed requests can be affected, the expected GMV lift is roughly $0.25 \times 0.40 \times 0.02 = 0.2\%$ (roll-up). Whether 0.2% is "big" depends on the size of the business and on what else the team could build (cost and opportunity cost).
+
+**Why it matters in practice.** A Principal-level answer to any product question walks this chain explicitly, and the chain is falsifiable at every link: you can check whether decisions actually changed (logging), whether behaviour changed (experiment), whether the metric rolled up (tree), and whether value matched the sizing (post-launch review). If a link fails, you know exactly where the story broke.
+
+### 2. From business goal to ML objective: the ladder
+
+**The idea in one sentence.** Between "grow the business" and "train a model" sit several distinct choices (driver, surface, lever, decision, target, label, metrics), and each one must be made explicitly.
+
+**Building intuition.** The canonical failure is to jump from "grow GMV" to "train a better CTR model". That skips every interesting question: is GMV limited by traffic, conversion or basket size? Which surface leaks the most value? Is ranking even the right lever? The ladder below forces the intermediate steps. Read it top to bottom: each rung narrows the one above it.
 
 ```mermaid
 flowchart TD
@@ -60,47 +84,83 @@ flowchart TD
     H --> I[Online metric - GMV per visitor, guardrails]
 ```
 
-Worked example: a marketplace wants GMV up. Decompose GMV per period:
+**Worked example: a marketplace wants GMV up.** First decompose GMV per period into a product of drivers:
 
 $$
 \text{GMV} = \text{Visitors} \times \frac{\text{Sessions}}{\text{Visitor}} \times P(\text{purchase} \mid \text{session}) \times \frac{\text{Orders}}{\text{purchasing session}} \times \text{AOV}.
 $$
 
-Funnel data say 60% of purchases start from search, 25% from the home feed, 15% from notifications and email. Search has a 20% null-or-poor-results rate on long-tail queries; the home feed is dominated by repeat purchasers. The lever candidates are then: search retrieval recall on the long tail (a bi-encoder plus query rewriting, see [Search: query understanding and relevance](./16_search_query_understanding_and_relevance.md)), home feed ranking for new users (cold start), and notification targeting (uplift modelling). Each implies a different model target and label:
+Here Visitors is the number of distinct users, Sessions/Visitor is how often each visits, $P(\text{purchase} \mid \text{session})$ is the share of sessions with a purchase, Orders per purchasing session counts multiple orders, and AOV is average order value. For example, 1,000,000 visitors $\times$ 3 sessions each $\times$ 0.05 purchase rate $\times$ 1.2 orders $\times$ 40 dollars AOV gives 7.2 million dollars of GMV.
 
-- **Search recall:** target is "relevant item retrieved in top-$K$", label from purchases and add-to-carts on reformulated queries; online metric is purchases per search and null-rate.
-- **Feed ranking:** target is expected GMV per impression, $P(\text{click}) \cdot P(\text{buy} \mid \text{click}) \cdot \text{price}$; online metric GMV per visitor with a diversity guardrail.
-- **Notifications:** target is incremental purchase probability (uplift, $P(y\mid \text{send}) - P(y \mid \text{no send})$), not raw purchase probability; online metric incremental GMV minus unsubscribe cost.
+Next, look at where value comes from. Funnel data say 60% of purchases start from search, 25% from the home feed, 15% from notifications and email. Search has a 20% null-or-poor-results rate on long-tail queries; the home feed is dominated by repeat purchasers. The lever candidates are then: search retrieval recall on the long tail (a bi-encoder plus query rewriting, see [Search: query understanding and relevance](./16_search_query_understanding_and_relevance.md)), home feed ranking for new users (cold start), and notification targeting (uplift modelling). Each implies a different model target and label:
 
-The notification example is the most instructive: training on $P(\text{buy} \mid \text{send})$ targets users who would have bought anyway, which looks fantastic in attributed metrics and produces close to zero incremental value. Choosing the target is the product decision; uplift estimators (two-model, transformed outcome, causal forests) are the right tool, and the causal inference chapter later in this book treats them in depth.
+| Lever | Model target | Label | Online metric |
+| --- | --- | --- | --- |
+| Search recall | Relevant item retrieved in top-$K$ | Purchases and add-to-carts on reformulated queries | Purchases per search and null-rate |
+| Feed ranking | Expected GMV per impression, $P(\text{click}) \cdot P(\text{buy} \mid \text{click}) \cdot \text{price}$ | Clicks, purchases, price | GMV per visitor with a diversity guardrail |
+| Notifications | Incremental purchase probability (uplift), $P(y\mid \text{send}) - P(y \mid \text{no send})$, not raw purchase probability | Purchases in treated and untreated groups | Incremental GMV minus unsubscribe cost |
 
-### Metric trees (driver trees)
+**The notification case is the most instructive.** Training on $P(\text{buy} \mid \text{send})$ targets users who would have bought anyway. Consider two user groups. Group A buys 30% of the time if notified and 28% if not. Group B buys 5% if notified and 1% if not. A raw purchase model ranks group A first (30% beats 5%). But the notification only adds 2 percentage points for A and 4 for B, so B is twice as valuable to notify. The raw model looks fantastic in attributed metrics (lots of "purchases after notification") and produces close to zero incremental value.
 
-A metric tree decomposes an outcome metric into drivers connected by arithmetic (product or sum) so that every leaf is something a team can move and measure. Two shapes recur.
+**Why it matters in practice.** Choosing the target is the product decision. For interventions, uplift estimators (two-model, transformed outcome, causal forests) are the right tool, and the causal inference chapter later in this book treats them in depth.
 
-**Multiplicative funnels.** E-commerce revenue:
+### 3. Metric trees (driver trees): the two shapes
+
+**The idea in one sentence.** A metric tree decomposes an outcome metric into drivers connected by arithmetic (product or sum) so that every leaf is something a team can move and measure.
+
+**Building intuition.** Think of a company dashboard as the trunk of a tree. "Revenue fell" is not actionable. "Revenue fell because conversion rate on mobile search fell" is. A metric tree is the map that lets you walk from the trunk to the leaf that actually moved. Two shapes recur.
+
+**Shape 1: multiplicative funnels.** E-commerce revenue:
 
 $$
 R = T \times \text{CTR} \times \text{CVR} \times \text{AOV},
 $$
 
-with $T$ traffic (impressions or sessions), CTR clicks per impression, CVR orders per click, AOV revenue per order. Cost-per-click ads revenue:
+Here $T$ is traffic (impressions or sessions), CTR is clicks per impression, CVR is orders per click, and AOV is revenue per order. Example: 1,000,000 impressions $\times$ 2% CTR $\times$ 5% CVR $\times$ 50 dollars AOV $= 20{,}000$ clicks, $1{,}000$ orders and 50,000 dollars of revenue.
+
+Cost-per-click ads revenue has the same shape:
 
 $$
 R_{\text{ads}} = I \times \text{CTR} \times \text{CPC} = I \times \text{CTR} \times \text{CVR}_{\text{ad}} \times \text{CPA}_{\text{implied}},
 $$
 
-and in an eCPM view $R_{\text{ads}} = I \cdot \text{eCPM}/1000$ with $\text{eCPM} = 1000 \cdot \text{CTR} \cdot \text{CPC}$. Under a second-price-like auction CPC is not a free lever: it is set by the runner-up's bid times predicted CTR ratio, so better calibrated pCTR changes allocation and price simultaneously (see [Computational advertising](./15_computational_advertising.md)).
+Here $I$ is ad impressions, CPC is cost per click, $\text{CVR}_{\text{ad}}$ is the advertiser's conversions per click, and $\text{CPA}_{\text{implied}}$ is the cost per acquisition the advertiser is effectively paying (so $\text{CPC} = \text{CVR}_{\text{ad}} \times \text{CPA}_{\text{implied}}$). In an eCPM view (effective cost per thousand impressions), $R_{\text{ads}} = I \cdot \text{eCPM}/1000$ with $\text{eCPM} = 1000 \cdot \text{CTR} \cdot \text{CPC}$. With CTR of 1% and CPC of 0.50 dollars, eCPM is $1000 \times 0.01 \times 0.5 = 5$ dollars.
 
-**Additive segment trees.** DAU:
+**A common confusion.** CPC looks like a free leaf, but it is not. Under a second-price-like auction, CPC is set by the runner-up's bid times the ratio of predicted CTRs, so better calibrated pCTR changes allocation and price simultaneously (see [Computational advertising](./15_computational_advertising.md)).
+
+**Shape 2: additive segment trees.** DAU (daily active users):
 
 $$
 \text{DAU}_t = \text{retained}_t + \text{resurrected}_t + \text{new}_t,
 $$
 
-with retained users being yesterday's (or last week's) actives who returned, resurrected being dormant users who came back and new being first-day users. Each term has its own drivers (retention rate, notification reach, acquisition volume).
+Here retained users are yesterday's (or last week's) actives who returned, resurrected users are dormant users who came back, and new users are on their first day. Each term has its own drivers (retention rate, notification reach, acquisition volume). The diagram shows one example: 800,000 retained plus 50,000 resurrected plus 150,000 new gives 1,000,000 DAU.
 
-**Log-linear attribution.** For a product of drivers, take logs:
+```mermaid
+flowchart TD
+    D[DAU 1,000,000] --> R[Retained 800,000]
+    D --> S[Resurrected 50,000]
+    D --> N[New 150,000]
+    R --> R1[Prior actives x retention rate]
+    S --> S1[Dormant pool x reactivation rate]
+    S1 --> S2[Notification reach]
+    N --> N1[Acquisition volume x activation rate]
+```
+
+### 4. Attributing change and the hidden coupling
+
+**The idea in one sentence.** Taking logs turns a product of drivers into a sum, which gives an order-independent answer to "which driver moved the metric", but drivers are coupled, so you must never optimise one leaf alone.
+
+**Building intuition.** Use the revenue example from Section 3. Next week CTR rises from 2.0% to 2.1% (+5%) while AOV falls from 50 to 46 dollars (−8%). Revenue becomes $1{,}000{,}000 \times 0.021 \times 0.05 \times 46 = 48{,}300$ dollars, a 3.4% drop. How much of the drop is "due to" each driver?
+
+Naive **sequential substitution** gives different answers depending on order:
+
+| Order | CTR contribution | AOV contribution |
+| --- | --- | --- |
+| CTR first, then AOV | +2,500 (50,000 to 52,500) | −4,200 (52,500 to 48,300) |
+| AOV first, then CTR | +2,300 (46,000 to 48,300) | −4,000 (50,000 to 46,000) |
+
+**Log-linear attribution** fixes this. For a product of drivers, take logs:
 
 $$
 \ln R = \ln T + \ln \text{CTR} + \ln \text{CVR} + \ln \text{AOV}
@@ -108,9 +168,9 @@ $$
 \frac{\Delta R}{R} \approx \frac{\Delta T}{T} + \frac{\Delta \text{CTR}}{\text{CTR}} + \frac{\Delta \text{CVR}}{\text{CVR}} + \frac{\Delta \text{AOV}}{\text{AOV}}.
 $$
 
-The approximation holds for small changes; exactly, $\ln(R_1/R_0) = \sum_i \ln(x_{i,1}/x_{i,0})$, which is an exact additive attribution in log space. That is the right tool for "revenue fell 4%, which driver did it" because it does not depend on the order in which drivers are attributed (unlike naive sequential substitution).
+Here $\Delta$ means the change between two periods, so each term on the right is a relative change. The approximation holds for small changes; exactly, $\ln(R_1/R_0) = \sum_i \ln(x_{i,1}/x_{i,0})$, where $x_i$ are the drivers and subscripts 0 and 1 are the before and after periods. That is an exact additive attribution in log space. In the example, $\ln(1.05) = +0.0488$ and $\ln(0.92) = -0.0834$, which sum to $-0.0346$, and $e^{-0.0346} = 0.966$, exactly the 3.4% drop. So CTR contributed +4.9 log-points and AOV −8.3, regardless of order. That is the right tool for "revenue fell 4%, which driver did it" because it does not depend on the order in which drivers are attributed (unlike naive sequential substitution).
 
-**The hidden coupling.** Drivers in a tree are not independent. A ranker that raises CTR by surfacing cheaper, clickier items can lower AOV; raising CTR by promoting curiosity clicks can lower CVR. This is why you never optimise a single leaf in isolation, and why the online metric for a ranking change must be at or above the level of the tree where coupling closes (revenue per visitor rather than CTR). A good tree is annotated with known couplings as dashed edges.
+**The hidden coupling.** The example above is not a coincidence. Drivers in a tree are not independent. A ranker that raises CTR by surfacing cheaper, clickier items can lower AOV; raising CTR by promoting curiosity clicks can lower CVR. This is why you never optimise a single leaf in isolation, and why the online metric for a ranking change must be at or above the level of the tree where coupling closes (revenue per visitor rather than CTR). A good tree is annotated with known couplings as dashed edges, as below: ranking quality is wired to CTR, but dashed edges show it also leaks into price mix and item quality.
 
 ```mermaid
 flowchart LR
@@ -130,65 +190,156 @@ flowchart LR
     C1 -.-> V2
 ```
 
-Rules for a useful tree:
+**Rules for a useful tree.**
 
 - **Every edge is arithmetic, not narrative.** If you cannot write the formula, it is a mind map, not a driver tree.
 - **Leaves are owned.** Each leaf has a team and a dashboard.
 - **Leaves are sensitive.** A leaf that moves 0.01% per quarter is not a useful input metric; pick something that responds within an experiment window.
-- **Denominators are explicit.** CTR per impression or per session? Per-impression CTR rises when you show fewer, better items even if total clicks fall.
+- **Denominators are explicit.** CTR per impression or per session? Per-impression CTR rises when you show fewer, better items even if total clicks fall. For instance, 10 impressions with 1 click is 10% CTR; cutting to 4 impressions with 0.8 clicks is 20% CTR, yet clicks fell 20%.
 
-### North star, input, guardrail and counter-metrics
+### 5. North star, input, guardrail and counter-metrics
 
-- **North star:** a single metric that best captures long-term value delivered to users and captured by the business, for example weekly active purchasers, or time spent with satisfied sessions. It moves slowly and is hard to experiment on directly.
-- **Input metrics:** leaves of the tree that teams can move in a two-week experiment and that are causally upstream of the north star (purchases per search, D1 retention of new users, add-to-cart rate).
-- **Guardrails:** metrics that must not degrade beyond a threshold (latency p99, crash rate, unsubscribe rate, advertiser ROI, policy violation rate). A guardrail is a constraint, not an objective.
-- **Counter-metrics:** metrics specifically chosen to detect gaming of the input metric (CTR paired with dwell time or bounce rate; notifications sent paired with disable rate).
+**The idea in one sentence.** Metrics play different roles: one north star to aim at, input metrics to move week to week, guardrails that must not break, and counter-metrics that catch gaming.
 
-The relationship between input metrics and the north star is an empirical claim that must be validated: the input metric should be a **surrogate** in the statistical sense, with experiment-level correlation between short-term effect on the input and long-term effect on the north star. Build the dataset: for every past experiment, (short-term input effect, long-term north-star effect from holdout). If the slope is weak or the sign flips for some class of changes (for example notification volume), that input metric is unsafe for that class. Detailed surrogate-index methodology is covered in [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md).
+**Building intuition.** On a road trip, the north star is the destination, input metrics are the speedometer and next turn, guardrails are the fuel and temperature lights (stop if they cross a line), and counter-metrics are a passenger checking you are not running red lights.
 
-### Sizing opportunities
+| Role | What it is | Examples | How it is used |
+| --- | --- | --- | --- |
+| North star | A single metric that best captures long-term value delivered to users and captured by the business | Weekly active purchasers; time spent with satisfied sessions | Moves slowly and is hard to experiment on directly |
+| Input metrics | Leaves of the tree that teams can move in a two-week experiment and that are causally upstream of the north star | Purchases per search; D1 retention of new users; add-to-cart rate | Primary metric for experiments |
+| Guardrails | Metrics that must not degrade beyond a threshold | Latency p99; crash rate; unsubscribe rate; advertiser ROI; policy violation rate | A constraint, not an objective |
+| Counter-metrics | Metrics specifically chosen to detect gaming of the input metric | CTR paired with dwell time or bounce rate; notifications sent paired with disable rate | Read next to the input metric |
 
-Sizing answers "how much is a perfect solution worth, and how much will we realistically get?" Four tools, from cheapest to most expensive.
+```mermaid
+flowchart TD
+    NS[North star - weekly active purchasers] --> I1[Input - purchases per search]
+    NS --> I2[Input - D1 retention of new users]
+    I1 --> CM1[Counter - bounce rate]
+    I2 --> CM2[Counter - notification disable rate]
+    G[Guardrails - latency p99, crash rate, unsubscribes] -.->|constrain| I1
+    G -.->|constrain| I2
+```
 
-**1. Funnel loss analysis.** Walk the funnel and count where value leaks. For search: of 100 searches, 12 return zero results, 18 return results but get no click, 70 get a click; of those, 20 add to cart, 8 purchase. The 12 null searches are a retrieval or catalogue problem; the 18 no-click searches split into "poor results" and "satisfied by the result page" (price checks); add-to-cart abandonment is often price or shipping, not ranking. Funnel loss tells you where the leakage is, not whether ML can recover it.
+**Input metrics must be validated surrogates.** The relationship between input metrics and the north star is an empirical claim that must be validated. The input metric should be a **surrogate** in the statistical sense, meaning there is an experiment-level correlation between the short-term effect on the input and the long-term effect on the north star.
 
-**2. Headroom via oracle experiments.** Replace the model with an oracle that knows the answer, using logged data. For a ranker, the "perfect ranker" upper bound is: for each logged session, re-rank the shown items so the eventually-clicked or purchased items are at the top, and compute the expected engagement under a position-bias model. With examination probabilities $\theta_k$ by position,
+To check this, build a dataset with one row per past experiment: (short-term input effect, long-term north-star effect from holdout). Then fit a line. Suppose 40 past ranking experiments show that each +1% in purchases per search goes with about +0.3% in weekly active purchasers, with a tight fit. That input is safe for ranking changes. If the slope is weak or the sign flips for some class of changes (for example notification volume, where more sends raise short-term sessions but lower long-term reach), that input metric is unsafe for that class. Detailed surrogate-index methodology is covered in [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md).
+
+### 6. Sizing opportunities: funnel loss and oracle headroom
+
+**The idea in one sentence.** Sizing answers "how much is a perfect solution worth, and how much will we realistically get?", and the cheapest tools look at where value leaks and at what a perfect model would achieve on logged data.
+
+**Building intuition.** Before building a dam, an engineer measures how much water flows and where it leaks. Sizing does the same for an ML project. There are four tools, from cheapest to most expensive; this section covers the first two and Section 7 the other two.
+
+```mermaid
+flowchart LR
+    A[1. Funnel loss analysis] --> B[2. Oracle headroom]
+    B --> C[3. Counterfactual estimates]
+    C --> D[4. Painted-door and Wizard-of-Oz tests]
+    D --> E[Expected impact range]
+```
+
+**Tool 1: funnel loss analysis.** Walk the funnel and count where value leaks. For search: of 100 searches, 12 return zero results, 18 return results but get no click, 70 get a click; of those, 20 add to cart, 8 purchase.
+
+```mermaid
+flowchart TD
+    S[100 searches] --> Z[12 zero results - retrieval or catalogue problem]
+    S --> NC[18 no click - poor results or satisfied by page]
+    S --> CL[70 clicked]
+    CL --> AC[20 add to cart]
+    AC --> P[8 purchase]
+    AC --> AB[12 abandon - often price or shipping]
+```
+
+Read the leaks one by one. The 12 null searches are a retrieval or catalogue problem. The 18 no-click searches split into "poor results" and "satisfied by the result page" (price checks), so not all of them are failures. Add-to-cart abandonment is often price or shipping, not ranking. Funnel loss tells you where the leakage is, not whether ML can recover it.
+
+**Tool 2: headroom via oracle experiments.** Replace the model with an oracle that knows the answer, using logged data. For a ranker, the "perfect ranker" upper bound is computed like this: for each logged session, re-rank the shown items so the eventually-clicked or purchased items are at the top, and compute the expected engagement under a position-bias model. With examination probabilities $\theta_k$ by position,
 
 $$
 \mathbb{E}[\text{clicks}] = \sum_{k=1}^{K} \theta_k \, r_{\pi(k)},
 $$
 
-where $r_i$ is the probability item $i$ is clicked if examined and $\pi$ the ranking. The oracle sorts by $r_i$; the current system achieves some fraction of it. If the current ranker already achieves 92% of the oracle on the shown slate, ranking headroom on that slate is at most 8.7% relative ($1/0.92 - 1$), and realistically a third to a half of that is reachable. The caveat: the oracle only re-orders what was retrieved, so it bounds ranking, not retrieval. A separate oracle for retrieval asks "if the purchased item had been retrieved for every session where the user later bought it via another path, what fraction of sessions would gain?"
+Here $K$ is the number of slots, $\theta_k$ is the probability that a user looks at position $k$, $r_i$ is the probability item $i$ is clicked if examined, and $\pi$ is the ranking, so $\pi(k)$ is the item placed in position $k$. The oracle sorts by $r_i$; the current system achieves some fraction of it.
 
-**3. Counterfactual estimates with logged propensities.** If logging has exploration (randomised top slots, or known propensities), inverse propensity scoring estimates the value of a new policy without launching it:
+*Worked example.* Three slots with $\theta = (1.0, 0.6, 0.4)$. The current ranker shows items with $r = (0.1, 0.3, 0.2)$ in that order: expected clicks $= 1.0 \times 0.1 + 0.6 \times 0.3 + 0.4 \times 0.2 = 0.36$. The oracle orders them $(0.3, 0.2, 0.1)$: $0.3 + 0.12 + 0.04 = 0.46$. The current ranker achieves $0.36 / 0.46 = 78\%$ of the oracle, so ranking headroom on this slate is $0.46/0.36 - 1 = 28\%$ relative.
+
+In a mature system the numbers are usually much tighter. If the current ranker already achieves 92% of the oracle on the shown slate, ranking headroom on that slate is at most 8.7% relative ($1/0.92 - 1$), and realistically a third to a half of that is reachable.
+
+**The caveat.** The oracle only re-orders what was retrieved, so it bounds ranking, not retrieval. A separate oracle for retrieval asks "if the purchased item had been retrieved for every session where the user later bought it via another path, what fraction of sessions would gain?"
+
+### 7. Sizing opportunities: counterfactual estimates, demand tests and expected impact
+
+**The idea in one sentence.** When logs contain randomness you can estimate a new policy's value without launching it, when the product does not exist yet you can fake it to measure demand, and in every case you multiply a chain of fractions to get an expected impact range.
+
+**Tool 3: counterfactual estimates with logged propensities.** If logging has exploration (randomised top slots, or known propensities, meaning the recorded probability that the old system chose each action), inverse propensity scoring (IPS) estimates the value of a new policy without launching it:
 
 $$
 \hat{V}(\pi_{\text{new}}) = \frac{1}{n} \sum_{i=1}^{n} \frac{\pi_{\text{new}}(a_i \mid x_i)}{\pi_0(a_i \mid x_i)} \, r_i.
 $$
 
-High variance when policies diverge; use self-normalised or doubly robust variants (see [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md)).
+Here $n$ is the number of logged events, $x_i$ is the context (user, query), $a_i$ is the action the logging policy took, $r_i$ is the observed reward (for example a click), $\pi_0$ is the logging policy and $\pi_{\text{new}}$ is the policy we want to evaluate. The ratio reweights each logged event by how much more (or less) often the new policy would have taken the same action.
 
-**4. Painted-door and Wizard-of-Oz tests.** For a new product, fake the feature (a button that leads to "coming soon", or humans behind an assistant) to measure demand before building. Cheap, fast, and a check against the most expensive error: building something nobody uses.
+*Worked example.* The old policy shows item A with probability 0.8 and item B with 0.2. Over 1,000 impressions, A is shown 800 times and clicked 16 times (2%); B is shown 200 times and clicked 10 times (5%). The new policy would show A with probability 0.1 and B with 0.9. A-events get weight $0.1/0.8 = 0.125$; B-events get weight $0.9/0.2 = 4.5$. So $\hat{V} = (16 \times 0.125 + 10 \times 4.5)/1000 = 47/1000 = 4.7\%$, which matches the true value $0.1 \times 2\% + 0.9 \times 5\% = 4.7\%$. Notice the weight of 4.5 on B: when policies diverge, a few events carry huge weight. IPS has high variance when policies diverge; use self-normalised or doubly robust variants (see [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md)).
 
-**From headroom to expected impact.** Multiply through: (affected traffic share) $\times$ (headroom on that traffic) $\times$ (realisable fraction) $\times$ (translation to the north star). Example: long-tail search is 30% of searches; oracle retrieval would raise purchases on those by 15%; a realistic model captures 30% of that; search is 60% of GMV. GMV impact $\approx 0.6 \times 0.3 \times 0.15 \times 0.3 = 0.81\%$. Report as a range (0.4% to 1.2%) and state which factor is most uncertain.
+**Tool 4: painted-door and Wizard-of-Oz tests.** For a new product, fake the feature to measure demand before building: a button that leads to "coming soon" (painted door), or humans behind an assistant (Wizard of Oz). Cheap, fast, and a check against the most expensive error: building something nobody uses.
 
-### Prioritisation: expected value, not RICE scores
+| Tool | Cost | What it tells you | Main limitation |
+| --- | --- | --- | --- |
+| Funnel loss | Very low | Where value leaks | Not whether ML can recover it |
+| Oracle headroom | Low | Upper bound for a lever | Bounds ranking, not retrieval, unless built separately |
+| Counterfactual IPS | Medium, needs exploration logging | Estimated value of a specific new policy | High variance when policies diverge |
+| Painted door, Wizard of Oz | Medium | Real demand for something new | Measures interest, not model quality |
 
-A defensible prioritisation is
+**From headroom to expected impact.** Multiply through:
+
+$$
+\text{Impact} = \text{affected traffic share} \times \text{headroom on that traffic} \times \text{realisable fraction} \times \text{translation to the north star}.
+$$
+
+Each factor is a fraction between 0 and 1 (or a relative lift). Example: long-tail search is 30% of searches; oracle retrieval would raise purchases on those by 15%; a realistic model captures 30% of that; search is 60% of GMV. GMV impact $\approx 0.6 \times 0.3 \times 0.15 \times 0.3 = 0.81\%$.
+
+**Why it matters in practice.** Every factor is uncertain, so a point estimate is false precision. Report as a range (0.4% to 1.2%) and state which factor is most uncertain. Here the realisable fraction (30%) is usually the softest number; doubling or halving it moves the answer between roughly 0.4% and 1.6%.
+
+### 8. Prioritisation: expected value, not RICE scores
+
+**The idea in one sentence.** Rank projects by probability-weighted, durability-adjusted impact per unit of cost, and manage the set of projects as a portfolio rather than scoring each in isolation.
+
+**Building intuition.** A defensible prioritisation is
 
 $$
 \text{Priority} = \frac{P(\text{success}) \times \text{Impact} \times \text{Durability}}{\text{Cost}},
 $$
 
-with Impact sized as above, $P(\text{success})$ an honest prior (base rates: in mature ranking systems, roughly 10-30% of experiments ship a significant win; first ML model replacing a heuristic often succeeds far more often), Durability the expected lifetime of the gain (one-off vs compounding; a gain that a competitor or a data drift erodes in a quarter is worth less), and Cost in engineer-months plus infra plus opportunity cost.
+Here:
 
-RICE (Reach, Impact, Confidence, Effort) has the same shape but in practice fails in ML contexts because: Impact is scored on an ordinal 0.25-3 scale that cannot express a 100x difference between a 0.05% and a 5% opportunity; Confidence is a fudge factor without a base rate; it ignores dependencies (a feature store that unblocks five projects has small direct reach and enormous option value); it ignores variance and portfolio construction (ten independent 20% bets beat one 80% bet of the same EV if the org needs at least one win per half); and it scores items independently when ML gains are often sub-additive (two ranking improvements targeting the same headroom do not stack).
+- **Impact** is sized as in Sections 6 and 7.
+- **$P(\text{success})$** is an honest prior. Base rates: in mature ranking systems, roughly 10-30% of experiments ship a significant win; a first ML model replacing a heuristic often succeeds far more often.
+- **Durability** is the expected lifetime of the gain (one-off vs compounding). A gain that a competitor or a data drift erodes in a quarter is worth less.
+- **Cost** is engineer-months plus infra plus opportunity cost.
 
-Portfolio rule of thumb used by many mature orgs: roughly 60-70% of capacity on high-confidence incremental wins, 20-30% on medium-risk step changes, around 10% on long-shot bets with option value. The precise split is less important than making it explicit.
+*Worked example.*
 
-### When not to use ML
+| Project | P(success) | Impact per year | Durability | Cost | Priority |
+| --- | --- | --- | --- | --- | --- |
+| New retrieval model | 0.3 | 10 million dollars | 2 years | 6 engineer-months | 1.0 million per engineer-month |
+| Feature tweak to ranker | 0.8 | 1 million dollars | 1 year | 2 engineer-months | 0.4 million per engineer-month |
 
-Use rules, heuristics or UX changes when:
+The risky project wins despite a 30% success chance because its impact and durability are much larger. Without the explicit formula, teams tend to favour the "safe" tweak.
+
+**Why RICE fails for ML.** RICE (Reach, Impact, Confidence, Effort) has the same shape but in practice fails in ML contexts because:
+
+- **Impact is ordinal.** It is scored on a 0.25-3 scale that cannot express a 100x difference between a 0.05% and a 5% opportunity.
+- **Confidence is a fudge factor** without a base rate.
+- **It ignores dependencies.** A feature store that unblocks five projects has small direct reach and enormous option value.
+- **It ignores variance and portfolio construction.** Ten independent 20% bets beat one 80% bet of the same expected value if the org needs at least one win per half: the chance that at least one of ten 20% bets succeeds is $1 - 0.8^{10} \approx 89\%$, versus 80% for the single bet.
+- **It scores items independently** when ML gains are often sub-additive: two ranking improvements targeting the same headroom do not stack.
+
+**Portfolio rule of thumb.** Many mature orgs use roughly 60-70% of capacity on high-confidence incremental wins, 20-30% on medium-risk step changes, and around 10% on long-shot bets with option value. The precise split is less important than making it explicit.
+
+### 9. When not to use ML
+
+**The idea in one sentence.** A heuristic is the baseline every ML project must beat by enough to pay the model's permanent running cost, and sometimes the heuristic simply wins.
+
+**Building intuition.** A heuristic such as "sort by popularity within category" needs no pipeline, monitoring or on-call; a model needs all three, forever. Use rules, heuristics or UX changes when:
 
 - **The decision space is small and stable.** Ten categories with clear business rules; a sorted-by-price default that users explicitly asked for.
 - **The data does not exist yet** and a sensible prior (popularity, recency, editorial) gets most of the value. Ship the heuristic, log well, learn later.
@@ -196,35 +347,94 @@ Use rules, heuristics or UX changes when:
 - **The bottleneck is not prediction.** If 40% of checkout abandonment is a confusing shipping-cost reveal, no ranker fixes it.
 - **The headroom is small relative to maintenance.** An ML model carries permanent costs: pipelines, monitoring, retraining, on-call, feature drift. If the expected lift is 0.1% and the heuristic is within noise, the heuristic wins.
 
-The mature stance is not "ML is overused" but "heuristics are the baseline every ML project must beat by enough to pay its running cost". Shipping a strong heuristic first also creates the logged data and the evaluation harness the model will need.
+The decision flow below summarises these checks.
 
-### Problem framing: task, label and unit of decision
+```mermaid
+flowchart TD
+    A[Product problem] --> B[Is prediction the bottleneck]
+    B -->|no| U[Fix UX, pricing or process]
+    B -->|yes| C[Is there enough data]
+    C -->|no| H[Ship heuristic, log well, learn later]
+    C -->|yes| D[Is a deterministic auditable rule required]
+    D -->|yes| R[Rules]
+    D -->|no| E[Lift exceeds running cost]
+    E -->|no| H
+    E -->|yes| M[Build ML model]
+```
 
-The same product need admits several ML framings, and the choice dominates the outcome more than architecture does.
+**Why it matters in practice.** The mature stance is not "ML is overused" but "heuristics are the baseline every ML project must beat by enough to pay its running cost". Shipping a strong heuristic first also creates the logged data and the evaluation harness the model will need.
 
-- **Classification:** predict a binary or categorical outcome per item (will this listing be fraudulent, will this user churn). Right when the decision is per-item and thresholded.
-- **Ranking:** order a candidate set per request. Right when the decision is relative and slots are scarce. Pointwise models with calibrated outputs are still the norm in ads because the auction needs absolute probabilities; pure pairwise or listwise objectives fit organic search (see [Learning to rank](./10_learning_to_rank.md)).
-- **Regression or value prediction:** predict expected GMV, watch time, LTV. Right when the decision trades off heterogeneous outcomes on a common currency.
-- **Generation:** produce text, a query rewrite, a summary, a bundle, or an item identifier. Right when the output space is open or compositional, and wrong when a ranked list of existing items would do (see [LLMs for search and recommendation](./19_llms_for_search_and_recommendation.md)).
-- **Uplift / causal:** predict the effect of an action, not the outcome. Right for notifications, coupons, sales outreach, any intervention with a cost.
+### 10. Problem framing: task, label and unit of decision
 
-The label is the product spec in disguise. Clicks reward curiosity and clickbait; long dwell rewards absorbing content and penalises quick answers; purchases are sparse and delayed; explicit ratings are biased toward extremes and volunteered by a small minority; surveys are sparse but closest to satisfaction. Most mature systems use a **multi-objective value model**: $V = \sum_j w_j \hat{p}_j$ over predicted events (click, like, share, long-view, purchase, hide, report), with weights $w_j$ set as exchange rates validated against long-term outcomes (see [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md)). The weights are a product decision expressed in maths; whoever owns them owns the product's behaviour.
+**The idea in one sentence.** The same product need admits several ML framings, and the choice of task, label and unit of decision dominates the outcome more than architecture does.
 
-The **unit of decision** also matters: per item, per slate, per session, per user-week. A notification system that scores each candidate notification independently will happily send five in an hour; the right unit is the user-day with a budget.
+**Building intuition.** "Help users find good videos" could be a classifier (is this video good?), a ranker (which order?), a regressor (expected watch time?), a generator (write a playlist) or an uplift model (does recommending this change what they watch?). Each framing optimises something different, and therefore builds a different product.
 
-### User research and qualitative signals
+**Five framings.**
 
-Metrics tell you what changed; qualitative research tells you why. Principal engineers read session replays, sit in on user interviews and review rater feedback, because:
+| Framing | What it predicts | Right when | Notes |
+| --- | --- | --- | --- |
+| Classification | A binary or categorical outcome per item (will this listing be fraudulent, will this user churn) | The decision is per-item and thresholded | |
+| Ranking | An order over a candidate set per request | The decision is relative and slots are scarce | Pointwise models with calibrated outputs are still the norm in ads because the auction needs absolute probabilities; pure pairwise or listwise objectives fit organic search (see [Learning to rank](./10_learning_to_rank.md)) |
+| Regression or value prediction | Expected GMV, watch time, LTV | The decision trades off heterogeneous outcomes on a common currency | |
+| Generation | Text, a query rewrite, a summary, a bundle, or an item identifier | The output space is open or compositional | Wrong when a ranked list of existing items would do (see [LLMs for search and recommendation](./19_llms_for_search_and_recommendation.md)) |
+| Uplift / causal | The effect of an action, not the outcome | Notifications, coupons, sales outreach, any intervention with a cost | See the notification example in Section 2 |
+
+**The label is the product spec in disguise.** Whatever you choose as the label, the model will learn to produce more of it:
+
+- **Clicks** reward curiosity and clickbait.
+- **Long dwell** rewards absorbing content and penalises quick answers.
+- **Purchases** are sparse and delayed.
+- **Explicit ratings** are biased toward extremes and volunteered by a small minority.
+- **Surveys** are sparse but closest to satisfaction.
+
+**Multi-objective value models.** Most mature systems therefore use a weighted combination of predicted events:
+
+$$
+V = \sum_j w_j \hat{p}_j
+$$
+
+Here $\hat{p}_j$ is the predicted probability of event $j$ (click, like, share, long-view, purchase, hide, report) and $w_j$ is its weight. The weights are set as exchange rates validated against long-term outcomes (see [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md)).
+
+*Worked example.* Take weights click 1, like 5, share 20, hide $-50$. Item X has $\hat{p} = (0.10, 0.02, 0.005, 0.01)$: $V = 0.10 + 0.10 + 0.10 - 0.50 = -0.20$. Item Y has $\hat{p} = (0.05, 0.03, 0.004, 0.001)$: $V = 0.05 + 0.15 + 0.08 - 0.05 = 0.23$. Item X has twice the click probability but loses because users who see it often hide it. Changing the hide weight from $-50$ to $-10$ gives $V_X = 0.20$ and $V_Y = 0.27$: Y still wins, but the gap shrinks from 0.43 to 0.07, and raising the click weight from 1 to 3 would then flip the order ($V_X = 0.40$, $V_Y = 0.37$). The weights are a product decision expressed in maths; whoever owns them owns the product's behaviour.
+
+**The unit of decision.** Decisions can be made per item, per slate, per session or per user-week. A notification system that scores each candidate notification independently will happily send five in an hour; the right unit is the user-day with a budget.
+
+### 11. User research and qualitative signals
+
+**The idea in one sentence.** Metrics tell you what changed; qualitative research tells you why.
+
+**Building intuition.** Time spent rising 3% after a launch looks good until session replays show users hunting for a filter that moved. Principal engineers read session replays, sit in on user interviews and review rater feedback, because:
 
 - **Logs only see what the product offers.** A missing feature leaves no trace in clickstream. Null-result queries and reformulations are the closest proxy; interviews are the direct one.
 - **Proxies drift from intent.** A spike in "time spent" can be confusion. Search satisfaction surveys ("did you find what you were looking for?") and side-by-side human ratings anchor the proxy.
 - **Edge cases are where trust is lost.** A single offensive recommendation, surfaced in a screenshot on social media, can cost more than a quarter of CTR gains.
 
-Practical instruments: in-product micro-surveys on a random 0.1-1% sample (sparse but unbiased, usable as a label or as a calibration target for the value model), human relevance rating programmes with guidelines (see [Search: query understanding and relevance](./16_search_query_understanding_and_relevance.md)), diary studies for new products, and qualitative review of the top 50 "biggest loser" queries or users from every experiment.
+**Practical instruments.**
 
-### Launch strategy
+| Instrument | What it gives you |
+| --- | --- |
+| In-product micro-surveys on a random 0.1-1% sample | Sparse but unbiased signal, usable as a label or as a calibration target for the value model |
+| Human relevance rating programmes with guidelines (see [Search: query understanding and relevance](./16_search_query_understanding_and_relevance.md)) | Consistent judgements of quality, independent of clicks |
+| Diary studies | Context and needs for new products |
+| Qualitative review of the top 50 "biggest loser" queries or users from every experiment | The concrete failures behind an average |
 
-A model launch is a sequence of decreasing-risk, increasing-evidence steps:
+### 12. Launch strategy
+
+**The idea in one sentence.** A model launch is a sequence of decreasing-risk, increasing-evidence steps, ending with a long-term holdback that measures what short experiments cannot.
+
+**Building intuition.** Like opening a bridge (lab tests, a load test with no traffic, one lane, then all lanes, years of inspection), each step buys evidence before more risk. The diagram shows the seven steps.
+
+```mermaid
+flowchart LR
+    A[1. MVP baseline] --> B[2. Offline gate]
+    B --> C[3. Shadow launch]
+    C --> D[4. Small A/B 1-5 percent]
+    D --> E[5. Powered A/B]
+    E --> F[6. Ramp with long-term holdback]
+    F --> G[7. Post-launch review]
+    G -.->|update priors| A
+```
 
 1. **MVP baseline.** Heuristic or simplest viable model (logistic regression, popularity by segment, a single tower). Establishes logging, the evaluation harness and a floor.
 2. **Offline gate.** Beat the baseline on offline metrics that are known to correlate with online outcomes for this surface, plus slice checks (new users, long tail, locales).
@@ -234,58 +444,152 @@ A model launch is a sequence of decreasing-risk, increasing-evidence steps:
 6. **Ramp with long-term holdback.** Ship to 95-99% while holding back 1-5% for weeks to months to measure novelty decay, ecosystem effects and long-term north-star impact.
 7. **Post-launch review.** Compare realised impact with the sizing; update the org's priors.
 
-Holdbacks matter because short experiments overstate novelty-driven gains and understate learning effects (users adapting to better recommendations; creators adapting to new incentives). A cumulative holdback across all launches in a half (the "global holdout") measures whether the sum of a dozen 0.5% wins is actually 6% or nearer 2%, which it often is because of sub-additivity and novelty decay.
+**Why holdbacks matter.** Short experiments overstate novelty-driven gains and understate learning effects (users adapting to better recommendations; creators adapting to new incentives). A cumulative holdback across all launches in a half (the "global holdout") measures whether the sum of a dozen 0.5% wins is actually 6% or nearer 2%, which it often is because of sub-additivity and novelty decay.
 
-### Product trade-offs as exchange rates
+*Worked example.* Twelve launches each read +0.5% in their two-week A/B tests. Naively that adds to +6%. Suppose each win decays by a third as novelty wears off (to about +0.33%), and launches targeting the same headroom overlap so only about half of the remaining gains stack. The global holdout then reads roughly $12 \times 0.33\% \times 0.5 \approx 2\%$. Without the holdout, the org would believe it had delivered three times more than it did.
 
-Every surface serves multiple objectives that conflict at the margin:
+### 13. Product trade-offs as exchange rates
+
+**The idea in one sentence.** Every surface serves multiple objectives that conflict at the margin, and the Principal move is to turn value statements ("we care about users") into measured exchange rates ("1% more revenue is worth at most 0.2% fewer sessions").
+
+**Building intuition.** The recurring conflicts are:
 
 - **Engagement vs satisfaction:** clickbait raises CTR and lowers satisfaction and long-run retention.
 - **Short vs long term:** aggressive notifications raise today's DAU and raise disable rates, eroding the channel.
 - **User vs advertiser vs platform:** more ad load raises revenue now and reduces user engagement, which reduces future inventory.
 - **Consumer vs creator or seller:** concentrating exposure on head items maximises immediate conversion and starves the supply side of the feedback it needs to grow.
 
-The Principal move is to convert values statements into exchange rates. If a long-term holdout shows that each 1% of ad load increase raises revenue 0.9% immediately and lowers sessions 0.15% after 12 weeks (compounding into revenue through inventory), the decision is arithmetic: since revenue is sessions times ad load times revenue per ad, the 12-week elasticity of revenue to ad load is roughly $0.9 - 0.15 = 0.75$, still positive, but the session loss compounds (fewer sessions this quarter means fewer retained users next quarter), so the debate moves to the discount rate, the compounding rate and the uncertainty in the 0.15. A constrained formulation often works better than a weighted sum: maximise revenue subject to user-satisfaction loss below a budget, with the Lagrange multiplier as the implied exchange rate (the multiplier tells leadership the price they are paying).
+The ad load case shows the cause-and-effect loop that makes these trade-offs hard: the cost arrives later, through a channel the short experiment does not see.
 
-### Cold start of a product
+```mermaid
+flowchart LR
+    A[More ad load] -->|now| B[More revenue per session]
+    A -->|weeks later| C[Fewer sessions]
+    C --> D[Fewer ad impressions]
+    D --> E[Less future revenue]
+    C --> F[Fewer retained users next quarter]
+    F --> C
+```
 
-A new product (not a new item or user) has no logs, no labels and no traffic. Sequence:
+**Worked example.** Suppose a long-term holdout shows that each 1% of ad load increase raises revenue 0.9% immediately and lowers sessions 0.15% after 12 weeks (compounding into revenue through inventory). The decision then becomes arithmetic. Since revenue is sessions times ad load times revenue per ad, the 12-week elasticity of revenue to ad load is roughly $0.9 - 0.15 = 0.75$. (An elasticity is the percentage change in one quantity per 1% change in another.) That is still positive, but the session loss compounds (fewer sessions this quarter means fewer retained users next quarter), so the debate moves to the discount rate, the compounding rate and the uncertainty in the 0.15.
+
+**Constrained formulation.** A constrained formulation often works better than a weighted sum:
+
+$$
+\max \; \text{Revenue} \quad \text{subject to} \quad \text{SatisfactionLoss} \le B,
+$$
+
+which is solved through the Lagrangian
+
+$$
+\mathcal{L} = \text{Revenue} - \lambda \, (\text{SatisfactionLoss} - B).
+$$
+
+Here $B$ is the satisfaction-loss budget leadership agrees to, and $\lambda \ge 0$ is the Lagrange multiplier. At the optimum, $\lambda$ is the implied exchange rate: how much revenue the last unit of allowed satisfaction loss buys. The multiplier tells leadership the price they are paying.
+
+**Trade-offs.** A weighted sum asks leadership to pick a weight they cannot interpret. A constraint asks them to pick a budget they can (for example "no more than 0.5% satisfaction loss"), and the maths reports the price back.
+
+### 14. Cold start of a product
+
+**The idea in one sentence.** A new product (not a new item or user) has no logs, no labels and no traffic, so the first job is to borrow priors, ship simple rules, and instrument everything so the system can learn fast.
+
+**Building intuition.** A new "local services" tab inside a shopping app knows its users from the main app but not what they want here. The sequence:
 
 1. **Borrow priors.** Transfer from adjacent surfaces: user embeddings from the main app (see [User modeling and embeddings](./13_user_modeling_and_embeddings.md)), item embeddings from content, popularity from a related catalogue.
 2. **Rules and editorial first.** Curated collections and simple heuristics are a fine v0. They also produce interpretable failure modes.
-3. **Instrument for learning from day one.** Log impressions, positions, candidate sets and propensities; inject a small amount of randomisation (for example 5% of slots) so counterfactual evaluation is possible later.
+3. **Instrument for learning from day one.** Log impressions, positions, candidate sets and propensities; inject a small amount of randomisation (for example 5% of slots) so counterfactual evaluation (Section 7) is possible later.
 4. **Use LLMs or zero-shot models as bootstrapping labellers or rankers**, then distil into cheap models once real interaction data exists.
-5. **Bandits for the explore phase.** With few items and fast feedback, Thompson sampling or UCB over arms (or contextual bandits over features) beats a supervised model trained on nothing.
+5. **Bandits for the explore phase.** With few items and fast feedback, Thompson sampling or UCB (upper confidence bound) over arms (or contextual bandits over features) beats a supervised model trained on nothing.
 6. **Define success as learning velocity, not metric level.** Early milestones: logging coverage, label volume, first model beating the heuristic offline, then online.
 
-### Interpreting surprising metric movements
+```mermaid
+flowchart TD
+    A[Borrow priors from adjacent surfaces] --> B[Rules and editorial v0]
+    B --> C[Instrument: impressions, positions, propensities, 5 percent randomisation]
+    C --> D[LLM or zero-shot bootstrapping]
+    C --> E[Bandits for exploration]
+    D --> F[Distil into cheap model on real data]
+    E --> F
+    F --> G[First model beats heuristic offline, then online]
+```
 
-Before touching the model, rule out the boring causes, in this order: instrumentation or logging change, data pipeline delay, calendar effects (holidays, paydays, day-of-week, sports events), outages and incidents, launches by other teams, traffic-source mix changes (a marketing campaign, an app-store feature, a bot), and only then model or ranking regressions.
+**Why it matters in practice.** The 5% randomisation looks like a cost: those slots are less optimised. But without it, every later model is trained and evaluated only on what the v0 rules chose to show, and the team cannot run the IPS estimate from Section 7. A few percent of short-term value buys the ability to learn at all.
 
-**Mix shift decomposition.** A ratio metric aggregated over segments $s$ with weights $w_s$ (share of impressions) and rates $c_s$:
+### 15. Interpreting surprising metric movements
+
+**The idea in one sentence.** When a metric moves unexpectedly, rule out the boring causes first, then check whether the change is in the segment mix rather than in any segment's behaviour.
+
+**Building intuition.** Most "the model broke" alarms are not the model. Before touching the model, rule out the boring causes, in this order:
+
+```mermaid
+flowchart TD
+    A[Metric moved unexpectedly] --> B[Instrumentation or logging change]
+    B --> C[Data pipeline delay]
+    C --> D[Calendar effects: holidays, paydays, day-of-week, sports events]
+    D --> E[Outages and incidents]
+    E --> F[Launches by other teams]
+    F --> G[Traffic-source mix: campaign, app-store feature, bot]
+    G --> H[Only then: model or ranking regression]
+```
+
+Each box is a check; move down only when the current one is ruled out.
+
+**Mix shift decomposition.** A ratio metric aggregated over segments $s$ with weights $w_s$ (share of impressions) and rates $c_s$ can be split into three parts:
 
 $$
 \text{CTR} = \sum_s w_s c_s, \qquad
 \Delta \text{CTR} = \underbrace{\sum_s \Delta w_s \, c_s^{0}}_{\text{mix}} + \underbrace{\sum_s w_s^{0} \, \Delta c_s}_{\text{rate}} + \underbrace{\sum_s \Delta w_s \, \Delta c_s}_{\text{interaction}}.
 $$
 
-**Simpson's paradox** is the extreme case: every segment's rate rises and the aggregate falls because weight moves toward low-rate segments. Example: CTR on iOS rises 5.0% to 5.2% and on Android rises 2.0% to 2.1%, while a marketing campaign shifts traffic from 60/40 iOS/Android to 40/60. Aggregate CTR moves from $0.6 \times 5.0 + 0.4 \times 2.0 = 3.80\%$ to $0.4 \times 5.2 + 0.6 \times 2.1 = 3.34\%$: a 12% drop in the aggregate while both segments improved. The product did not get worse; the denominator changed. The correct experiment readout is within-segment or randomised, never aggregate pre/post.
+Here superscript 0 marks the before period, and $\Delta$ is the change from before to after. The **mix** term is the change you would see if only the traffic shares moved; the **rate** term is the change if only each segment's CTR moved; the **interaction** term is the small remainder when both move.
 
-### Pricing the cost of ML
+**Simpson's paradox** is the extreme case: every segment's rate rises and the aggregate falls because weight moves toward low-rate segments. Example: CTR on iOS rises 5.0% to 5.2% and on Android rises 2.0% to 2.1%, while a marketing campaign shifts traffic from 60/40 iOS/Android to 40/60. Aggregate CTR moves from $0.6 \times 5.0 + 0.4 \times 2.0 = 3.80\%$ to $0.4 \times 5.2 + 0.6 \times 2.1 = 3.34\%$: a 12% drop in the aggregate while both segments improved.
 
-A model's annual cost:
+The decomposition makes the cause visible (all numbers in percentage points of CTR):
+
+| Term | Calculation | Value |
+| --- | --- | --- |
+| Mix | $(-0.2)(5.0) + (0.2)(2.0)$ | $-0.60$ |
+| Rate | $(0.6)(0.2) + (0.4)(0.1)$ | $+0.16$ |
+| Interaction | $(-0.2)(0.2) + (0.2)(0.1)$ | $-0.02$ |
+| Total | | $-0.46$ |
+
+The rate term is positive: both platforms improved. The whole drop comes from the mix. The product did not get worse; the denominator changed. The correct experiment readout is within-segment or randomised, never aggregate pre/post.
+
+### 16. Pricing the cost of ML
+
+**The idea in one sentence.** An ML model has a yearly running cost dominated by people, so the same percentage lift can be a great or a terrible investment depending on how much money flows through the surface.
+
+**Building intuition.** A model's annual cost is
 
 $$
 C = C_{\text{train}} + C_{\text{serve}} + C_{\text{data}} + C_{\text{people}} + C_{\text{risk}},
 $$
 
-where people (building plus maintaining: on-call, retraining, feature drift, migrations) usually dominates for anything but the largest models. Rough numbers: a fully loaded senior ML engineer costs in the range of a few hundred thousand dollars per year in large tech markets; a ranking model serving 50,000 QPS with a modest GPU footprint might cost a low single-digit millions per year in compute; maintenance for a mature model is commonly 20-40% of one engineer, more with many features. The value side: if the surface drives 2 billion dollars of annual GMV at a 10% take rate (200 million dollars revenue), a 0.5% revenue lift is worth 1 million dollars a year, which barely pays for a three-person team plus serving. A 0.5% lift on a 20 billion dollar GMV surface is a different conversation. **The same lift has wildly different value on different surfaces, which is the main reason to size before building.**
+Here $C_{\text{train}}$ is training compute, $C_{\text{serve}}$ is inference compute, $C_{\text{data}}$ covers data collection, storage and labelling, $C_{\text{people}}$ covers building plus maintaining (on-call, retraining, feature drift, migrations), and $C_{\text{risk}}$ is the expected cost of failures such as incidents or policy problems. People usually dominate for anything but the largest models.
 
-Marginal reasoning: the right question for a mature model is not "is the model worth it" (compare to the heuristic) but "is the next increment of complexity worth it" (compare the 1,000-feature model with the 200-feature model that captures 95% of the lift at a third of the maintenance).
+**Rough numbers.**
 
-### The ML product spec (PRD) with success criteria
+- A fully loaded senior ML engineer costs in the range of a few hundred thousand dollars per year in large tech markets.
+- A ranking model serving 50,000 QPS (queries per second) with a modest GPU footprint might cost a low single-digit millions per year in compute.
+- Maintenance for a mature model is commonly 20-40% of one engineer, more with many features.
 
-A one-page ML spec that a PM, a designer, a data scientist and an engineer can all sign:
+**Worked example: the same lift on two surfaces.**
+
+| Surface | Annual GMV | Revenue at 10% take rate | Value of a 0.5% revenue lift |
+| --- | --- | --- | --- |
+| Small | 2 billion dollars | 200 million dollars | 1 million dollars per year |
+| Large | 20 billion dollars | 2 billion dollars | 10 million dollars per year |
+
+On the small surface, 1 million dollars a year barely pays for a three-person team plus serving. A 0.5% lift on a 20 billion dollar GMV surface is a different conversation. **The same lift has wildly different value on different surfaces, which is the main reason to size before building.**
+
+**Marginal reasoning.** The right question for a mature model is not "is the model worth it" (compare to the heuristic) but "is the next increment of complexity worth it". Compare the 1,000-feature model with the 200-feature model that captures 95% of the lift at a third of the maintenance. If the full model lifts revenue 1.0% on the small surface above (2 million dollars a year), the simpler model gets 1.9 million; the extra 100,000 dollars a year rarely pays for three times the maintenance.
+
+### 17. The ML product spec (PRD) with success criteria
+
+**The idea in one sentence.** A one-page ML spec that a PM, a designer, a data scientist and an engineer can all sign turns everything in this primer into commitments made before the results are known.
+
+**Building intuition.** A PRD (product requirements document) for ML differs from a normal one because the outcome is uncertain. So it must say not only what to build but how to decide, in advance, whether it worked and when to stop. The ten parts:
 
 1. **Problem and user:** who, what pain, evidence (funnel loss numbers, research quotes).
 2. **Decision and lever:** what the system will decide differently.
@@ -298,14 +602,32 @@ A one-page ML spec that a PM, a designer, a data scientist and an engineer can a
 9. **Costs:** people, infra, ongoing maintenance; kill criteria ("if offline gate is not passed by week 8, stop").
 10. **Risks:** fairness, policy, abuse, ecosystem effects, dependencies on other teams.
 
-The kill criteria are the item most often missing and the one interviewers most respect.
+**Why it matters in practice.** The kill criteria are the item most often missing and the one interviewers most respect. They show you have priced the opportunity cost from Section 1 and are willing to stop.
 
-### Collaborating with PM, design and data science
+### 18. Collaborating with PM, design and data science
 
-- **PM** owns the problem and the "why now"; the ML lead owns feasibility, sizing of the ML lever and the honest P(success). The healthiest pattern is that the ML lead co-writes the sizing and the PM co-writes the label choice.
-- **Design** owns how model output appears: a recommendation with an explanation, a confidence-aware UI, graceful empty states. Many ML wins are unlocked by UI (more slots, better thumbnails, a "because you watched" row) and many are destroyed by it.
-- **Data science** owns metric definitions, experiment design and causal readouts. ML engineers who argue with the metric definition after seeing results lose credibility; argue before.
-- Disagreements are resolved by agreeing the decision rule in advance. Leadership skills for this are expanded in [Staff and principal leadership](./24_staff_and_principal_leadership.md).
+**The idea in one sentence.** Each partner owns a different part of an ML product, and most conflicts disappear if the decision rule is agreed before the results arrive.
+
+**Building intuition.** If an experiment reads +0.4% on GMV per visitor but −0.2% on a guardrail, a pre-agreed rule ("no guardrail regression beyond 0.1%") settles it in minutes; without one, it becomes a negotiation.
+
+| Partner | Owns | How ML works with them |
+| --- | --- | --- |
+| PM | The problem and the "why now" | The ML lead owns feasibility, sizing of the ML lever and the honest P(success). The healthiest pattern is that the ML lead co-writes the sizing and the PM co-writes the label choice. |
+| Design | How model output appears: a recommendation with an explanation, a confidence-aware UI, graceful empty states | Many ML wins are unlocked by UI (more slots, better thumbnails, a "because you watched" row) and many are destroyed by it. |
+| Data science | Metric definitions, experiment design and causal readouts | ML engineers who argue with the metric definition after seeing results lose credibility; argue before. |
+
+Disagreements are resolved by agreeing the decision rule in advance. Leadership skills for this are expanded in [Staff and principal leadership](./24_staff_and_principal_leadership.md).
+
+### Key takeaways
+
+- Walk the chain explicitly: decision, behaviour, metric roll-up, headroom, cost and opportunity cost. Each link is checkable by logging, experiments, the metric tree and post-launch review.
+- Climb the ladder from business goal to driver, surface, lever, decision, target, label and metrics; choosing the target (for example uplift rather than raw purchase probability) is the product decision.
+- Build metric trees with arithmetic edges, owned and sensitive leaves and explicit denominators; attribute changes in log space, and evaluate at the level where driver coupling closes (revenue per visitor, not CTR).
+- Separate the north star, input metrics, guardrails and counter-metrics, and validate input metrics as surrogates using past experiments.
+- Size before building: funnel loss, oracle headroom, counterfactual IPS and painted-door tests, multiplied into an impact range with the most uncertain factor named.
+- Prioritise by P(success) times impact times durability over cost, manage a portfolio, and treat a strong heuristic as the baseline ML must beat by more than its running cost.
+- Launch in steps with a long-term and global holdback, because novelty decay and sub-additivity shrink stacked wins; express trade-offs as exchange rates or constraints with a priced multiplier.
+- When metrics surprise you, rule out boring causes and mix shift (Simpson's paradox) before blaming the model, and write PRDs with pre-registered decision rules and kill criteria.
 
 ## Question bank
 

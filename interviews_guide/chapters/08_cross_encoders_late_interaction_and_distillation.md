@@ -29,9 +29,17 @@ The thing nobody tells you is that in production most reranker quality problems 
 
 ## Primer: what you must own
 
-### The interaction spectrum
+This primer covers the models that decide the final order of results after a fast retriever has found a few hundred candidates: cross-encoders, late-interaction models such as ColBERT, poly-encoders and LLM rerankers. It also covers how the judgement of these expensive models is distilled into cheap ones, how to make rerankers fast enough to serve, and how to make their scores mean something outside a single query. The sections move from the core trade-off (how much query and document are allowed to interact) through architectures, training losses, compression and distillation, to production concerns. Each section starts with the idea in one sentence, builds intuition with a small worked example, and only then introduces the formulas.
 
-All neural relevance models answer the same question, "how relevant is document $d$ to query $q$", but differ in *when* query and document tokens are allowed to see each other.
+### 1. The interaction spectrum
+
+**The idea in one sentence.** Every neural relevance model answers the same question, "how relevant is document $d$ to query $q$", but they differ in *when* query tokens and document tokens are allowed to see each other, and that single choice decides both quality and cost.
+
+**Building intuition.** Imagine two ways of hiring. In the first, every candidate writes a one-page summary of themselves in advance, and when a job opens you compare the job description against the stack of summaries. That is fast, because the summaries already exist, but each summary was written without knowing the job. In the second, you interview each candidate against the specific job. That is far more accurate, but you cannot prepare anything in advance, and every interview costs an hour.
+
+Relevance models sit on the same axis. A **bi-encoder** (the "summary" approach; see [Chapter 6](./06_bi_encoders_and_contrastive_learning.md)) turns the query and the document into one vector each, separately, and compares them with a dot product. A **cross-encoder** (the "interview" approach) reads the query and the document together in one transformer pass. The models in between keep some precomputed document state but let the query interact with it more richly than a single dot product.
+
+The diagram below orders the families from least to most interaction.
 
 ```mermaid
 flowchart LR
@@ -41,100 +49,281 @@ flowchart LR
   D --> E[LLM reranker - joint attention plus world knowledge and instructions]
 ```
 
-Moving right buys expressiveness and costs precomputability. The bi-encoder computes $f(q)$ and $g(d)$ independently, so $g(d)$ can be indexed offline. A cross-encoder computes $h(q, d)$ jointly, so nothing about $d$ can be computed until $q$ arrives. Late interaction keeps per-token document vectors that are query-independent (precomputable) but defers the comparison to a cheap token-level operator at query time.
+**A small worked example of the cost gap.** Suppose a corpus has 1,000,000 documents and the query arrives. A bi-encoder has already computed all 1,000,000 document vectors offline; at query time it runs one transformer pass on the query and then one dot product per document (or, with an approximate nearest neighbour index, far fewer). A cross-encoder would need 1,000,000 transformer passes, one per (query, document) pair, because nothing about a document can be computed before the query is known. Even at 1 millisecond per pass that is 1,000 seconds per query. This is why cross-encoders only ever see the top few hundred candidates.
 
-### Cross-encoder architecture
+**The general rule.** Moving right in the diagram buys expressiveness and costs precomputability.
 
-**monoBERT** (Nogueira and Cho, 2019). Input `[CLS] q [SEP] d [SEP]`, segment embeddings distinguish query from document, the `[CLS]` final hidden state $h_{\text{CLS}} \in \mathbb{R}^{H}$ is projected to a scalar:
+- The bi-encoder computes $f(q)$ and $g(d)$ independently, so $g(d)$ can be indexed offline. Here $f$ is the query encoder and $g$ is the document encoder.
+- A cross-encoder computes $h(q, d)$ jointly, so nothing about $d$ can be computed until $q$ arrives. Here $h$ is a single network that reads both inputs at once.
+- Late interaction keeps per-token document vectors that are query-independent (so they are precomputable), but defers the comparison to a cheap token-level operator at query time.
+
+| Family | What is precomputed per document | Query-time work per candidate | Typical role |
+| --- | --- | --- | --- |
+| Bi-encoder | One vector | One dot product | First-stage retrieval over millions |
+| Poly-encoder | One vector | Attention over $m$ codes plus a dot product | Cheap reranker over hundreds to thousands |
+| Late interaction | One small vector per token | MaxSim over token vectors | Retrieval or reranking, high memory |
+| Cross-encoder | Nothing beyond embeddings | Full transformer forward | Reranker over tens to hundreds |
+| LLM reranker | Nothing | Large-model forward or generation | Top handful, or offline teacher |
+
+**Why it matters in practice.** Almost every design question in this chapter is a question about where on this spectrum to sit for a given stage of the pipeline, and how to move knowledge from the expensive right-hand models into the cheap left-hand ones.
+
+### 2. Cross-encoder architecture: monoBERT, monoT5 and duo models
+
+**The idea in one sentence.** A cross-encoder concatenates the query and the document into one input sequence, lets full self-attention mix them from the very first layer, and reads a single relevance score off the top.
+
+**Building intuition.** Take the query "laptop without touchscreen" and two documents: "Laptop with 14 inch touchscreen" and "Laptop, matte non-touch display". A bi-encoder squeezes each document into one vector before it sees the query, so the word "without" in the query has to survive as a direction in a vector. Negation is notoriously hard to encode that way, and the two documents can end up with similar vectors. A cross-encoder reads "laptop without touchscreen [SEP] Laptop with 14 inch touchscreen" as one sequence. In layer one, the query token "without" can attend directly to the document token "touchscreen", and the model can learn that this pattern means "not relevant". Term matching, proximity, negation and paraphrase all become learnable attention patterns.
+
+The diagram below shows the monoBERT data flow.
+
+```mermaid
+flowchart LR
+  Q[Query tokens] --> J[Concatenate: CLS, query, SEP, document, SEP]
+  D[Document tokens] --> J
+  J --> E[Token plus segment embeddings]
+  E --> B[BERT layers - every token attends to every token]
+  B --> C[CLS hidden state]
+  C --> S[Linear layer gives one relevance score]
+```
+
+**monoBERT** (Nogueira and Cho, 2019). The input is `[CLS] q [SEP] d [SEP]`. Segment embeddings (a learned vector added to every token saying "this token belongs to the query" or "to the document") distinguish query from document. The final hidden state of the `[CLS]` token, $h_{\text{CLS}} \in \mathbb{R}^{H}$, is projected to a scalar:
 
 $$
 s(q,d) = w^\top h_{\text{CLS}}(q,d) + b.
 $$
 
-Originally trained pointwise with binary cross-entropy on MS MARCO, reranking the BM25 top-1000. The key property is that in layer one, every query token attends to every document token and vice versa. Term matching, proximity, negation and paraphrase are all learnable as attention patterns.
+Here $s(q,d)$ is the relevance score, $h_{\text{CLS}}(q,d)$ is the $H$-dimensional output vector at the `[CLS]` position (it depends on both $q$ and $d$), $H$ is the hidden size (768 for BERT-base), and $w \in \mathbb{R}^H$ and $b$ are a learned weight vector and bias. monoBERT was originally trained pointwise with binary cross-entropy on MS MARCO, reranking the BM25 top-1000. The key property is that in layer one, every query token attends to every document token and vice versa.
 
-**monoT5** (Nogueira et al., 2020, *Document Ranking with a Pretrained Sequence-to-Sequence Model*). Frames relevance as generation. Input: `Query: q Document: d Relevant:`; target token `true` or `false`. At inference only one decoding step is run, and the score is the softmax over just those two token logits:
+**monoT5** (Nogueira et al., 2020, *Document Ranking with a Pretrained Sequence-to-Sequence Model*). monoT5 frames relevance as text generation. The input is `Query: q Document: d Relevant:` and the training target is the token `true` or `false`. At inference only one decoding step is run, and the score is the softmax over just those two token logits:
 
 $$
 s(q,d) = \frac{\exp(z_{\text{true}})}{\exp(z_{\text{true}}) + \exp(z_{\text{false}})}.
 $$
 
-Why it worked better than monoBERT at equal size, especially in low-data regimes: the target is expressed in the model's pretrained vocabulary, so the head is not randomly initialised, and the encoder-decoder pretraining transfers better. The same idea underlies every LLM pointwise reranker: relevance as the probability of a "yes" token.
+Here $z_{\text{true}}$ and $z_{\text{false}}$ are the decoder's output logits (unnormalised scores) for the vocabulary tokens "true" and "false" at the first decoding step. All other vocabulary tokens are ignored.
 
-**duoBERT / duoT5** are pairwise: input `q, d_i, d_j`, output $P(d_i \succ d_j)$. Aggregating over all pairs of the top-$k$ costs $O(k^2)$ forwards, so they are only used on the top 10 to 50 after a mono stage.
+*Worked example.* If the decoder outputs $z_{\text{true}} = 2.0$ and $z_{\text{false}} = 0.5$, the score is $e^{2.0} / (e^{2.0} + e^{0.5}) = 7.39 / (7.39 + 1.65) = 0.818$. This equals $\sigma(z_{\text{true}} - z_{\text{false}}) = \sigma(1.5)$, where $\sigma$ is the sigmoid function, so only the difference of the two logits matters.
 
-### Why the cost is O(N) full forwards
+**Why monoT5 beat monoBERT at equal size**, especially in low-data regimes: the target is expressed in the model's pretrained vocabulary, so the output head is not randomly initialised (the model already "knows" what "true" means), and encoder-decoder pretraining transfers better. The same idea underlies every LLM pointwise reranker (Section 10): relevance as the probability of a "yes" token.
 
-For a transformer with $P$ non-embedding parameters on a sequence of length $T$, a forward pass costs roughly $2PT$ FLOPs for the dense layers plus $O(L T^2 H)$ for attention scores. For a cross-encoder the sequence is the concatenation, $T = T_q + T_d$, and **every candidate needs its own forward**: the hidden state of document token $j$ at layer $\ell \geq 1$ depends on the query tokens through attention, so there is no query-independent state to cache beyond the embedding layer.
+**duoBERT and duoT5** are pairwise models. The input is $q, d_i, d_j$ and the output is $P(d_i \succ d_j)$, the probability that $d_i$ is more relevant than $d_j$. Aggregating over all pairs of the top-$k$ costs $O(k^2)$ forward passes. For $k = 20$ that is $20 \times 19 = 380$ ordered pairs; for $k = 100$ it is 9,900. So duo models are only used on the top 10 to 50 after a mono stage.
 
-Worked numbers for BERT-base ($P \approx 85\text{M}$ non-embedding, $L=12$, $H=768$), $T = 256$, $N = 100$ candidates:
+**Trade-offs.**
+
+| Model | Input | Output | Forwards for $k$ candidates | Where it fits |
+| --- | --- | --- | --- | --- |
+| monoBERT | query plus one document | Score from `[CLS]` | $k$ | Reranking hundreds |
+| monoT5 | query plus one document, as text | Probability of "true" | $k$ | Reranking hundreds, low data |
+| duoBERT / duoT5 | query plus two documents | $P(d_i \succ d_j)$ | $O(k^2)$ | Final polish of the top 10 to 50 |
+
+### 3. Why the cost is O(N) full forwards
+
+**The idea in one sentence.** Because every document token's hidden state depends on the query from layer one onward, a cross-encoder must run one complete transformer forward pass per candidate, and nothing beyond the embedding layer can be cached.
+
+**Building intuition.** In a bi-encoder, the vector for "Laptop, matte non-touch display" is the same no matter who asks, so it is computed once and stored. In a cross-encoder, the layer-1 representation of the document token "touchscreen" is a weighted mix of all tokens in the sequence, including the query tokens. Change the query and that representation changes. So there is no query-independent state to cache, and each of the $N$ candidates costs a full pass.
+
+**The cost formula.** For a transformer with $P$ non-embedding parameters running on a sequence of length $T$, a forward pass costs roughly
+
+$$
+\text{FLOPs per forward} \approx 2PT + O(L T^2 H).
+$$
+
+Here FLOPs counts floating-point operations, the $2PT$ term covers the dense (matrix-multiply) layers (each parameter is used in one multiply and one add per token), $L$ is the number of layers, $H$ is the hidden size, and the $O(L T^2 H)$ term covers computing attention scores between every pair of tokens. For a cross-encoder the sequence is the concatenation of query and document, $T = T_q + T_d$, where $T_q$ and $T_d$ are their token lengths, and **every candidate needs its own forward**.
+
+**Worked numbers.** Take BERT-base ($P \approx 85\text{M}$ non-embedding parameters, $L = 12$, $H = 768$), $T = 256$ and $N = 100$ candidates:
 
 $$
 \text{FLOPs} \approx N \cdot 2PT = 100 \cdot 2 \cdot 85\times 10^6 \cdot 256 \approx 4.4 \times 10^{12}.
 $$
 
-Attention adds about $4 L T^2 H \approx 4 \cdot 12 \cdot 65536 \cdot 768 \approx 2.4\times 10^9$ per candidate, small at $T=256$ but quadratic, so at $T=512$ it is four times larger. On a GPU sustaining 100 TFLOP/s in bf16, 4.4 TFLOPs is roughly 45 ms of pure compute per query; at 1,000 QPS that is 45 GPUs busy doing nothing else. This is the entire economic argument for cascades, distillation and smaller rerankers (MiniLM-L6 class models with $\sim$22M parameters are about 4 to 5 times cheaper than BERT-base for a few points of NDCG).
+Step by step: $2 \times 85 \times 10^6 = 1.7 \times 10^8$; times 256 tokens is $4.35 \times 10^{10}$ per candidate; times 100 candidates is $4.35 \times 10^{12}$.
 
-Contrast with a bi-encoder: one query forward ($T_q \approx 16$), then a dot product per candidate, which is $O(N \cdot D)$ with $D \approx 768$. The cross-encoder is roughly four to five orders of magnitude more expensive per scored candidate. That is why it cannot be a first-stage retriever over millions of documents.
+Attention adds about $4 L T^2 H \approx 4 \cdot 12 \cdot 65536 \cdot 768 \approx 2.4\times 10^9$ per candidate (here $T^2 = 256^2 = 65{,}536$). That is small next to $4.35 \times 10^{10}$ at $T = 256$, but it is quadratic in $T$, so at $T = 512$ it is four times larger.
 
-### Training rerankers: pointwise, pairwise, listwise
+**Turning FLOPs into hardware.** On a GPU sustaining 100 TFLOP/s ($10^{14}$ FLOPs per second) in bf16, 4.4 TFLOPs is roughly 45 ms of pure compute per query. At 1,000 queries per second (QPS) that is $1000 \times 0.045 = 45$ GPUs busy doing nothing else. This is the entire economic argument for cascades, distillation and smaller rerankers. MiniLM-L6 class models with about 22M parameters are about 4 to 5 times cheaper than BERT-base, for a loss of a few points of NDCG (normalised discounted cumulative gain, the standard graded ranking metric; see [Chapter 21](./21_evaluation_metrics_and_the_online_offline_gap.md)).
 
-Let $s_i = s(q, d_i)$ be the reranker score, $y_i$ the label.
+**Contrast with a bi-encoder.** A bi-encoder runs one query forward with $T_q \approx 16$ tokens, then one dot product per candidate, which is $O(N \cdot D)$ work with embedding dimension $D \approx 768$. A dot product of two 768-dimensional vectors is about $2 \times 768 \approx 1{,}500$ FLOPs, against about $4.4 \times 10^{10}$ for one cross-encoder forward. The cross-encoder is roughly four to five orders of magnitude more expensive per scored candidate in practice (counting raw FLOPs alone, the gap is even larger, around seven orders of magnitude; real serving overheads such as memory bandwidth narrow it). Either way, that is why a cross-encoder cannot be a first-stage retriever over millions of documents.
 
-**Pointwise (BCE).**
+The diagram below summarises the cause-and-effect chain.
+
+```mermaid
+flowchart TD
+  A[Query and document share attention from layer one] --> B[Document states depend on the query]
+  B --> C[Nothing beyond embeddings can be cached]
+  C --> D[One full forward per candidate]
+  D --> E[Cost grows with N times T times P]
+  E --> F[Only top tens to hundreds can be reranked]
+  F --> G[Need cascades, distillation, smaller models]
+```
+
+**A common confusion.** People sometimes assume batching makes the cross-encoder "as cheap as" a bi-encoder because the GPU processes 100 candidates in parallel. Batching improves utilisation and latency, but the total FLOPs are unchanged: 100 candidates still cost 100 forwards' worth of compute, and that is what you pay for in GPUs.
+
+### 4. Training rerankers: pointwise, pairwise and listwise losses
+
+**The idea in one sentence.** You can train a reranker to get each score right on its own (pointwise), to get each pair in the right order (pairwise), or to put the positive on top of a whole group of confusable negatives (listwise), and for rerankers the listwise recipe with production-matched negatives works best.
+
+**Building intuition.** Suppose for one query the reranker gives a positive document $d^+$ the score 2 and three negatives the scores 1, 0 and $-1$. We will use this example in all three losses. Throughout, let $s_i = s(q, d_i)$ be the reranker score of document $i$ and $y_i$ its label (1 for relevant, 0 for not).
+
+**Pointwise (binary cross-entropy, BCE).** Treat each (query, document) pair as an independent classification problem:
 
 $$
 \mathcal{L}_{\text{point}} = -\sum_i \big[y_i \log \sigma(s_i) + (1-y_i)\log(1-\sigma(s_i))\big], \qquad \frac{\partial \mathcal{L}}{\partial s_i} = \sigma(s_i) - y_i.
 $$
 
-Gives calibrated-ish probabilities and is trivially parallel. Its weakness: it spends capacity on getting absolute levels right across queries, which ranking does not need, and it is dominated by easy negatives unless you sample carefully.
+Here $\sigma(x) = 1/(1+e^{-x})$ is the sigmoid, which turns a score into a probability, and the gradient is "predicted probability minus label". For the positive with $s = 2$: $\sigma(2) = 0.881$, so the gradient is $0.881 - 1 = -0.119$, a gentle push upward. For the negative with $s = -1$: $\sigma(-1) = 0.269$, gradient $0.269$, a push downward even though it is already ranked last.
 
-**Pairwise (RankNet-style logistic).** For pairs with $y_i > y_j$:
+Pointwise gives calibrated-ish probabilities and is trivially parallel. Its weakness is that it spends capacity on getting absolute levels right across queries, which ranking does not need, and it is dominated by easy negatives unless you sample carefully. Notice that adding 5 to every score of this query would change the pointwise loss a lot, even though the ranking is identical.
+
+**Pairwise (RankNet-style logistic loss).** For each pair with $y_i > y_j$ (document $i$ should beat document $j$):
 
 $$
 \mathcal{L}_{\text{pair}} = \log\big(1 + e^{-(s_i - s_j)}\big), \qquad \frac{\partial \mathcal{L}}{\partial s_i} = -\sigma(s_j - s_i).
 $$
 
-Invariant to a per-query additive shift. Directly targets ordering.
+Here $s_i - s_j$ is the margin by which the better document wins. For the positive (2) against the negative scored 1, the margin is 1: the loss is $\log(1 + e^{-1}) = \log 1.368 = 0.313$ and the gradient on $s_i$ is $-\sigma(-1) = -0.269$. The loss only sees differences, so it is invariant to a per-query additive shift: adding 5 to both scores changes nothing. It directly targets ordering. (RankNet and its descendants are covered in depth in [Chapter 10](./10_learning_to_rank.md).)
 
-**Listwise softmax cross-entropy, a.k.a. Localized Contrastive Estimation (LCE).** Gao, Dai and Callan (2021, *Rethink Training of BERT Rerankers in Multi-Stage Retrieval Pipeline*) showed the right recipe: for each query, one positive $d^+$ and $n$ negatives *sampled from the top of the retriever that will feed the reranker in production*, trained with
+**Listwise softmax cross-entropy, also called Localized Contrastive Estimation (LCE).** Gao, Dai and Callan (2021, *Rethink Training of BERT Rerankers in Multi-Stage Retrieval Pipeline*) showed the right recipe: for each query, one positive $d^+$ and $n$ negatives *sampled from the top of the retriever that will feed the reranker in production*, trained with
 
 $$
-\mathcal{L}_{\text{LCE}} = -\log \frac{e^{s^+}}{e^{s^+} + \sum_{j=1}^{n} e^{s_j^-}}, \qquad \frac{\partial \mathcal{L}}{\partial s_j^-} = p_j, \quad \frac{\partial \mathcal{L}}{\partial s^+} = p^+ - 1,
+\mathcal{L}_{\text{LCE}} = -\log \frac{e^{s^+}}{e^{s^+} + \sum_{j=1}^{n} e^{s_j^-}}, \qquad \frac{\partial \mathcal{L}}{\partial s_j^-} = p_j, \quad \frac{\partial \mathcal{L}}{\partial s^+} = p^+ - 1.
 $$
 
-where $p$ is the softmax over the group. Gradient mass flows to negatives in proportion to how confusable they are, which is exactly the hard-negative focus a reranker needs. The "localized" part is the point: the negatives must match the serving-time candidate distribution. A reranker trained on BM25 negatives and deployed behind a dense retriever sees a different confusion set, and loses quality you will not see in offline evaluation unless you rebuild the candidate sets.
+Here $s^+$ is the positive's score, $s_j^-$ is the score of negative $j$, $n$ is the number of negatives in the group, and $p$ is the softmax over the group: $p^+$ is the softmax probability of the positive and $p_j$ that of negative $j$.
 
-Production default I recommend: listwise LCE with group size 8 to 32, negatives from the production retriever's top 100 to 200 excluding the top few (which are disproportionately false negatives), plus a small pointwise BCE term if anyone downstream needs calibrated scores.
+*Worked example.* With scores $(2, 1, 0, -1)$: $e^2 = 7.389$, $e^1 = 2.718$, $e^0 = 1$, $e^{-1} = 0.368$, summing to 11.475. The softmax is $p^+ = 0.644$ and $p = (0.237, 0.087, 0.032)$ for the negatives. The loss is $-\log 0.644 = 0.440$. The gradients are $-0.356$ on the positive and $0.237$, $0.087$, $0.032$ on the negatives. The negative scored 1 (the most confusable one) gets about seven times the push of the negative scored $-1$.
 
-### Late interaction: ColBERT and MaxSim
+That is the key behaviour: gradient mass flows to negatives in proportion to how confusable they are, which is exactly the hard-negative focus a reranker needs.
 
-**ColBERT** (Khattab and Zaharia, 2020). Encode query and document independently with BERT, keep *all* token outputs, project to a small dimension (128), L2-normalise. Score:
+**Why "localized" matters.** The negatives must match the serving-time candidate distribution. A reranker trained on BM25 negatives and deployed behind a dense retriever sees a different confusion set at serving time. BM25's mistakes are lexical look-alikes; a dense retriever's mistakes are topical look-alikes. The reranker then loses quality you will not see in offline evaluation unless you rebuild the candidate sets from the new retriever.
+
+The diagram below shows how training data for a localized reranker is assembled.
+
+```mermaid
+flowchart LR
+  Q[Training query] --> R[Production retriever]
+  R --> T[Top 100 to 200 candidates]
+  T --> X[Skip the top few - likely false negatives]
+  X --> N[Sample n hard negatives]
+  P[Labelled positive] --> G[Group of 1 positive plus n negatives]
+  N --> G
+  G --> L[Listwise softmax loss]
+```
+
+**Comparing the three.**
+
+| Loss | Invariant to per-query shift | Calibrated scores | Focus on hard negatives | Main weakness |
+| --- | --- | --- | --- | --- |
+| Pointwise BCE | No | Roughly yes | Only with careful sampling | Wastes capacity on absolute levels |
+| Pairwise logistic | Yes | No | Moderate | Number of pairs grows quickly |
+| Listwise LCE | Yes | No | Yes, by softmax weighting | Needs production-matched negatives |
+
+**Production default I recommend.** Listwise LCE with group size 8 to 32, negatives from the production retriever's top 100 to 200 excluding the top few (which are disproportionately false negatives, meaning relevant documents nobody labelled), plus a small pointwise BCE term if anyone downstream needs calibrated scores (see Section 12).
+
+### 5. Late interaction: ColBERT and MaxSim
+
+**The idea in one sentence.** ColBERT keeps one small vector per token instead of one vector per document, so document vectors can still be precomputed, and at query time each query token looks for its best-matching document token.
+
+**Building intuition.** Think of a bi-encoder as comparing two book blurbs, and a cross-encoder as a librarian reading the query and the whole book together. ColBERT sits in between: it precomputes a contextual "index card" for every word in every book, and at query time each query word goes looking for the index card in that book that matches it best. The matches are added up. It is a soft, contextual, learned version of classic term matching: "laptop" can match "notebook", and "bank" in a finance passage does not match "bank" in a river passage, because the token vectors are contextual.
+
+**The formula.** ColBERT (Khattab and Zaharia, 2020) encodes query and document independently with BERT, keeps *all* token outputs, projects each to a small dimension (128) and L2-normalises it (scales it to length 1). The score is
 
 $$
 s(q,d) = \sum_{i=1}^{|q|} \max_{j=1}^{|d|} \; \mathbf{q}_i^\top \mathbf{d}_j.
 $$
 
-Each query token finds its best-matching document token, and the matches are summed. It is a soft, contextual, learned version of term matching. Details that matter:
+Here $|q|$ and $|d|$ are the numbers of query and document tokens, $\mathbf{q}_i$ is the 128-dimensional vector of query token $i$, $\mathbf{d}_j$ that of document token $j$, and $\mathbf{q}_i^\top \mathbf{d}_j$ is their dot product (a cosine similarity, since both have length 1). The inner $\max$ is why the operator is called **MaxSim**: for each query token, take the maximum similarity over document tokens, then sum over query tokens.
 
-- Queries are padded to a fixed length (32) with `[MASK]` tokens, *query augmentation*; the mask tokens learn to act as soft expansion terms.
+*Worked example.* A query with two tokens and a document with three tokens give this similarity matrix:
+
+| | $\mathbf{d}_1$ | $\mathbf{d}_2$ | $\mathbf{d}_3$ | Row max |
+| --- | --- | --- | --- | --- |
+| $\mathbf{q}_1$ | 0.9 | 0.2 | 0.1 | 0.9 |
+| $\mathbf{q}_2$ | 0.3 | 0.7 | 0.4 | 0.7 |
+
+The score is $0.9 + 0.7 = 1.6$. Each query token "votes" with its best match, and a document that covers every query concept scores highly.
+
+The diagram below shows where precomputation happens.
+
+```mermaid
+flowchart LR
+  subgraph Offline
+    D[Document] --> DE[BERT document encoder]
+    DE --> DV[One 128-dim vector per token]
+    DV --> IX[Token vector index]
+  end
+  subgraph QueryTime
+    Q[Query padded to 32 tokens] --> QE[BERT query encoder]
+    QE --> QV[One 128-dim vector per query token]
+  end
+  QV --> M[MaxSim: best match per query token, then sum]
+  IX --> M
+  M --> S[Relevance score]
+```
+
+**Details that matter.**
+
+- Queries are padded to a fixed length (32) with `[MASK]` tokens. This is called *query augmentation*: the mask tokens learn to act as soft expansion terms, adding related concepts the user did not type.
 - Punctuation tokens in documents are filtered to save space.
 - Document token vectors are query-independent and can be indexed. This is what makes late interaction precomputable, unlike cross-encoders.
 
-**The storage bill.** MS MARCO passages: about 8.8M passages, about 70 to 80 tokens each after filtering, so roughly 600 to 700M vectors. At 128 dims in fp16, 256 bytes per vector, the index is about 150 to 180 GB. A single-vector bi-encoder at 768 fp16 dims is about 13 GB for the same corpus. Late interaction costs one to two orders of magnitude more memory. That is the price of token-level matching.
+**The storage bill.** MS MARCO passages: about 8.8M passages, about 70 to 80 tokens each after filtering, so roughly 600 to 700M vectors. At 128 dimensions in fp16 (2 bytes per number), each vector takes $128 \times 2 = 256$ bytes. At about 660M vectors that is about $660 \times 10^6 \times 256 \approx 169$ GB, so the index is about 150 to 180 GB. A single-vector bi-encoder at 768 fp16 dimensions needs $8.8 \times 10^6 \times 768 \times 2 \approx 13.5$ GB, about 13 GB, for the same corpus. Late interaction costs one to two orders of magnitude more memory. That is the price of token-level matching.
 
-**Retrieval with ColBERT v1.** Each query token vector issues an ANN search over all document token vectors (top-$k'$ tokens per query token), the union of the owning documents becomes the candidate set, then exact MaxSim is computed on those. Two-stage, approximate, memory-hungry.
+**Retrieval with ColBERT v1.** ColBERT can retrieve directly, not just rerank, but v1 does it the expensive way:
 
-### ColBERTv2: residual compression and denoised supervision
+1. Each query token vector issues an approximate nearest neighbour (ANN) search over all document token vectors, returning the top-$k'$ tokens per query token.
+2. The union of the documents that own those tokens becomes the candidate set.
+3. Exact MaxSim is computed on those candidates.
 
-ColBERTv2 (Santhanam et al., 2022, *ColBERTv2: Effective and Efficient Retrieval via Lightweight Late Interaction*) made two independent changes.
+So v1 retrieval is two-stage, approximate and memory-hungry. Sections 6 and 7 describe how ColBERTv2 and PLAID fix the memory and the speed.
 
-1. **Residual compression.** Run k-means over a sample of document token vectors to get centroids $\{c_k\}$. Each token vector $\mathbf{d}$ is stored as its nearest centroid id $k^*$ plus a quantised residual $\mathbf{r} = \mathbf{d} - c_{k^*}$, with each residual dimension bucketed into 1 or 2 bits. Storage per vector: 4 bytes for the centroid id plus $128 \times b / 8$ bytes (16 bytes at 1 bit, 32 bytes at 2 bits), so roughly 20 to 36 bytes vs 256, a 6 to 10x reduction with very small quality loss. This works because contextual token embeddings cluster tightly around a modest number of "semantic token types"; the residual is small and low-entropy.
-2. **Denoised supervision.** Train with hard negatives mined by ColBERT itself and distil from a cross-encoder teacher with listwise KL over $w$-way groups. Most of the quality gain over v1 comes from this, not the architecture.
+**Trade-offs.** Compared with a bi-encoder, ColBERT is more accurate (especially out of domain and on queries that need several concepts matched) and more interpretable (you can see which document token each query token matched). Compared with a cross-encoder, it is far cheaper at query time but cannot model interactions such as negation as directly, because tokens never attend across the query-document boundary.
 
-### PLAID: making late interaction fast
+### 6. ColBERTv2: residual compression and denoised supervision
 
-PLAID (Santhanam et al., 2022, *PLAID: An Efficient Engine for Late Interaction Retrieval*) observes that the centroid ids alone carry most of the ranking signal. Pipeline:
+**The idea in one sentence.** ColBERTv2 (Santhanam et al., 2022, *ColBERTv2: Effective and Efficient Retrieval via Lightweight Late Interaction*) made two independent changes: it compresses each token vector to a centroid id plus a tiny quantised correction, and it trains with better negatives and a cross-encoder teacher.
+
+**Building intuition for compression.** Describing every house in a city by its exact GPS coordinates is expensive. Describing it as "the nearest landmark, plus a rough offset like slightly north and slightly east" is much cheaper and almost as precise, as long as there are enough landmarks. ColBERTv2 does exactly this for token vectors: the landmarks are k-means centroids, and the offset is the residual.
+
+**1. Residual compression.** Run k-means over a sample of document token vectors to get centroids $\{c_k\}$. Each token vector $\mathbf{d}$ is stored as its nearest centroid id $k^*$ plus a quantised residual
+
+$$
+\mathbf{r} = \mathbf{d} - c_{k^*},
+$$
+
+with each residual dimension bucketed into 1 or 2 bits. Here $c_{k^*}$ is the centroid closest to $\mathbf{d}$, and $\mathbf{r}$ is the small leftover difference. At query time the vector is reconstructed approximately as $c_{k^*}$ plus the decoded residual.
+
+*Worked example in two dimensions.* Say $\mathbf{d} = (0.52, -0.31)$ and its nearest centroid is $c_{k^*} = (0.50, -0.25)$. The residual is $(0.02, -0.06)$. With 1 bit per dimension we store only which bucket each coordinate falls in (for example, "above or below zero"), and decode each bucket to a typical magnitude learned from data, say $\pm 0.04$. The reconstruction is $(0.54, -0.29)$, close to the original.
+
+**Storage per vector.** 4 bytes for the centroid id plus $128 \times b / 8$ bytes for the residual, where $b$ is bits per dimension. That is 16 bytes at 1 bit and 32 bytes at 2 bits, so roughly 20 to 36 bytes per vector versus 256 bytes uncompressed. The paper reports a 6 to 10x reduction in index size with very small quality loss. (On the vector payload alone, $256/36 \approx 7$ and $256/20 \approx 13$; index overheads such as document offsets narrow the overall ratio.) For the roughly 660M MS MARCO token vectors from Section 5, that brings the index from about 169 GB down to roughly 13 to 24 GB of vector payload.
+
+**Why it works.** Contextual token embeddings cluster tightly around a modest number of "semantic token types": most occurrences of "laptop" in product text land near each other. So the residual is small and low-entropy (it carries little information), and coarse quantisation loses little.
+
+**2. Denoised supervision.** ColBERTv2 trains with hard negatives mined by ColBERT itself, and distils from a cross-encoder teacher with listwise KL divergence over $w$-way groups (a group of $w$ passages per query; Section 9 explains listwise KL). Most of the quality gain over v1 comes from this, not from the architecture. This is a recurring lesson: training data and supervision often matter more than model structure.
+
+The diagram below shows the two changes side by side.
+
+```mermaid
+flowchart TD
+  subgraph Compression
+    A[Sample token vectors] --> B[k-means centroids]
+    B --> C[Store centroid id plus 1 or 2 bit residual]
+    C --> D[6 to 10x smaller index]
+  end
+  subgraph Supervision
+    E[Mine hard negatives with ColBERT itself] --> F[Score groups with cross-encoder teacher]
+    F --> G[Train with listwise KL]
+    G --> H[Most of the quality gain]
+  end
+```
+
+**A common confusion.** Residual compression is a storage technique and denoised supervision is a training technique; they are independent and you can adopt either alone. When someone says "ColBERTv2 is better than ColBERT", ask which change they mean: the quality gain comes mainly from supervision, the memory gain entirely from compression.
+
+### 7. PLAID: making late interaction fast
+
+**The idea in one sentence.** PLAID (Santhanam et al., 2022, *PLAID: An Efficient Engine for Late Interaction Retrieval*) observes that the centroid ids alone carry most of the ranking signal, so it scores candidates cheaply with centroids first and decompresses residuals only for the few that survive.
+
+**Building intuition.** Back to the landmark analogy from Section 6. If you want houses near the train station, you can first shortlist houses whose nearest landmark is near the station, without looking at their exact offsets at all. Only for the shortlist do you bother reading the precise offsets. Most houses are ruled out by their landmark alone.
+
+**The pipeline.** The diagram below shows PLAID's stages, each one filtering candidates before the next, more expensive, stage.
 
 ```mermaid
 flowchart LR
@@ -145,27 +334,78 @@ flowchart LR
   DR --> FS[Exact MaxSim and final ranking]
 ```
 
-Centroid interaction is cheap: precompute $\mathbf{q}_i^\top c_k$ for all centroids once per query, then approximate each document's MaxSim by looking up scores via the document's centroid ids, with no decompression. Only the survivors pay for residual decompression. The authors report large latency reductions over vanilla ColBERTv2 (several times on GPU, tens of times on CPU) at matched quality. The design lesson generalises: *score with the compressed representation first, decompress only what survives.* The same idea is behind IVF-PQ reranking in single-vector ANN (see [ANN search](./07_ann_search_and_vector_indexing.md)).
+In words:
 
-### Poly-encoders
+1. **Candidate generation.** For each query token, find its nearest centroids; documents that have tokens assigned to those centroids become candidates.
+2. **Centroid pruning.** Drop centroids whose similarity to every query token is low, so their tokens are ignored.
+3. **Centroid interaction.** Approximate each document's MaxSim using only centroid scores.
+4. **Residual decompression.** For the top candidates only, rebuild the full token vectors.
+5. **Exact MaxSim** and final ranking.
 
-Poly-encoders (Humeau et al., 2020, *Poly-encoders: Architectures and Pre-training Strategies for Fast and Accurate Multi-sentence Scoring*) sit between bi- and late interaction. The *context* (query) side produces $m$ vectors by having $m$ learned codes $c_1..c_m$ attend over the context token outputs:
+**Why centroid interaction is cheap.** Precompute $\mathbf{q}_i^\top c_k$ for all centroids once per query. Here $\mathbf{q}_i$ is query token $i$ and $c_k$ is centroid $k$. Then approximate each document's MaxSim by looking up scores via the document's centroid ids, with no decompression:
+
+$$
+\tilde{s}(q,d) = \sum_{i=1}^{|q|} \max_{j} \; \mathbf{q}_i^\top c_{k(j)}.
+$$
+
+Here $k(j)$ is the centroid id stored for document token $j$, and $\tilde{s}$ is the approximate score. Computing it is just table lookups and max operations.
+
+*Worked example.* With 32 query tokens and, say, 65,536 centroids, the per-query table has $32 \times 65{,}536 \approx 2.1$M entries, computed once in one matrix multiply. Now suppose a document has four tokens with centroid ids $(5, 17, 5, 42)$, and for query token 1 the table gives scores $0.8$ (centroid 5), $0.3$ (centroid 17) and $0.6$ (centroid 42). The approximate contribution of query token 1 is $\max(0.8, 0.3, 0.8, 0.6) = 0.8$. Repeat for all 32 query tokens and sum. No 128-dimensional dot product with the document was needed.
+
+**Results.** The authors report large latency reductions over vanilla ColBERTv2 (several times on GPU, tens of times on CPU) at matched quality.
+
+**The design lesson generalises.** *Score with the compressed representation first, decompress only what survives.* The same idea is behind IVF-PQ reranking in single-vector ANN (see [ANN search](./07_ann_search_and_vector_indexing.md)), where product-quantised codes give an approximate distance and only the top candidates are re-scored with full vectors.
+
+### 8. Poly-encoders
+
+**The idea in one sentence.** A poly-encoder summarises the query into $m$ vectors instead of one, and lets each candidate choose which of those $m$ summaries to listen to, while keeping one precomputed vector per candidate.
+
+**Building intuition.** A user query such as "cheap flights to Lisbon in May with kids" contains several intents: price, destination, timing and family needs. A single query vector must average them. A poly-encoder keeps, say, four "views" of the query. When a candidate about family-friendly hotels arrives, it attends mostly to the "with kids" view; a candidate about budget airlines attends mostly to the "cheap" view. The candidate side is still a single precomputed vector, so storage stays cheap.
+
+Poly-encoders (Humeau et al., 2020, *Poly-encoders: Architectures and Pre-training Strategies for Fast and Accurate Multi-sentence Scoring*) sit between bi-encoders and late interaction.
+
+**Step 1: $m$ query views.** The *context* (query) side produces $m$ vectors by having $m$ learned codes $c_1, \dots, c_m$ attend over the context token outputs:
 
 $$
 y^{i}_{\text{ctx}} = \sum_t \alpha^{i}_t h_t, \quad \alpha^{i} = \operatorname{softmax}(c_i^\top h_{1..T}).
 $$
 
-The candidate side is a single precomputed vector $y_{\text{cand}}$. The final context vector is an attention of the candidate over the $m$ codes:
+Here $h_t$ is the transformer output for context token $t$, $h_{1..T}$ is the set of all $T$ token outputs, $c_i$ is the $i$-th learned code vector (a trainable "question" such as "what is the price intent?"), $\alpha^i_t$ is how much code $i$ attends to token $t$, and $y^i_{\text{ctx}}$ is the resulting $i$-th query view. (These codes are different from the ColBERT centroids $c_k$ in Sections 6 and 7; the symbol is reused in the literature.)
+
+**Step 2: candidate-dependent mixing.** The candidate side is a single precomputed vector $y_{\text{cand}}$. The final context vector is an attention of the candidate over the $m$ views:
 
 $$
 y_{\text{ctx}} = \sum_{i} w_i\, y^{i}_{\text{ctx}}, \quad w = \operatorname{softmax}\big(y_{\text{cand}}^\top y^{1..m}_{\text{ctx}}\big), \qquad s = y_{\text{ctx}}^\top y_{\text{cand}}.
 $$
 
-Candidate vectors are precomputable, storage is one vector per item, and scoring costs $O(mD)$ per candidate. It cannot be served from a plain MIPS index because the query vector depends on the candidate, so it is a cheap reranker over hundreds to thousands of candidates, not a first-stage retriever. In recommendation the same pattern appears as "multi-interest" user towers with candidate-dependent attention.
+Here $w_i$ is the weight the candidate gives to view $i$, $y_{\text{ctx}}$ is the candidate-specific query vector, and $s$ is the final score.
 
-### Distillation from cross-encoder to bi-encoder
+*Worked example.* Let $m = 2$ and suppose the candidate's dot products with the two views are $y_{\text{cand}}^\top y^1_{\text{ctx}} = 1.0$ and $y_{\text{cand}}^\top y^2_{\text{ctx}} = 0.0$. Then $w = \operatorname{softmax}(1.0, 0.0) = (0.731, 0.269)$, so the query vector used for this candidate is mostly view 1. Because the score is linear in $y_{\text{ctx}}$, it equals $0.731 \times 1.0 + 0.269 \times 0.0 = 0.731$. A different candidate whose dot products are $(0.0, 1.0)$ would get weights $(0.269, 0.731)$ and also score 0.731, but through view 2.
 
-A cross-encoder teacher can label unlimited (query, document) pairs, including pairs no human ever judged. Distillation transfers that judgement into a student that can be served from an index.
+The diagram below shows the data flow.
+
+```mermaid
+flowchart LR
+  T[Query token outputs] --> A[m learned codes attend over tokens]
+  A --> V[m query views]
+  C[Precomputed candidate vector] --> W[Candidate attends over the m views]
+  V --> W
+  W --> Y[Candidate-specific query vector]
+  Y --> S[Dot product with candidate gives score]
+  C --> S
+```
+
+**Cost and limits.** Candidate vectors are precomputable, storage is one vector per item, and scoring costs $O(mD)$ per candidate, where $D$ is the embedding dimension. With $m = 16$ and $D = 768$, that is about 12,000 multiply-adds per candidate, a little over 16 times a bi-encoder dot product and vastly cheaper than a cross-encoder forward.
+
+It cannot be served from a plain MIPS (maximum inner product search) index, because the query vector depends on the candidate: there is no single query vector to search with. So it is a cheap reranker over hundreds to thousands of candidates, not a first-stage retriever.
+
+**Why it matters in practice.** In recommendation the same pattern appears as "multi-interest" user towers with candidate-dependent attention (see [Chapter 13](./13_user_modeling_and_embeddings.md)): a user is represented by several interest vectors, and the candidate item decides which interests are relevant.
+
+### 9. Distillation from cross-encoder to bi-encoder
+
+**The idea in one sentence.** A cross-encoder teacher can label unlimited (query, document) pairs, including pairs no human ever judged, and distillation transfers that judgement into a student that can be served from an index.
+
+**Building intuition.** Human labels are scarce: MS MARCO has on average about one labelled positive per query. A cross-encoder, though, can score any pair you give it. So you run the teacher over the top candidates for millions of queries and ask the student (a bi-encoder or ColBERT) to reproduce the teacher's *preferences*. The student gets dense, graded supervision instead of one binary label per query. The question is what exactly the student should copy.
 
 **Margin-MSE** (Hofstätter et al., 2020, *Improving Efficient Neural Ranking Models with Cross-Architecture Knowledge Distillation*). For a triple $(q, d^+, d^-)$:
 
@@ -173,23 +413,49 @@ $$
 \mathcal{L}_{\text{MarginMSE}} = \Big( \big(s_S(q,d^+) - s_S(q,d^-)\big) - \big(s_T(q,d^+) - s_T(q,d^-)\big) \Big)^2.
 $$
 
-Why margins: teacher and student scores live on different scales and offsets. A cross-encoder logit and a dot product of normalised vectors have nothing in common in absolute terms. Pointwise MSE on raw scores forces the student to reproduce the teacher's arbitrary per-query offset, wasting capacity. The margin is invariant to any per-query additive shift of either model; only relative differences, which are what ranking needs, are matched. It is not invariant to scale, so in practice one either lets the student learn a scale (unnormalised dot product, or a learned temperature) or pre-scales teacher scores.
+Here $s_S$ is the student's score, $s_T$ is the teacher's score, $d^+$ is the better document and $d^-$ the worse one. The student is asked to match the teacher's *margin* (the gap between the two scores), not the scores themselves.
 
-**Listwise KL.** For a query with candidates $d_1..d_n$ (positive plus hard negatives):
+**Why margins.** Teacher and student scores live on different scales and offsets. A cross-encoder logit and a dot product of normalised vectors have nothing in common in absolute terms. Pointwise MSE on raw scores forces the student to reproduce the teacher's arbitrary per-query offset, wasting capacity. The margin is invariant to any per-query additive shift of either model; only relative differences, which are what ranking needs, are matched.
+
+*Worked example.* The teacher scores $d^+$ at 9.0 and $d^-$ at 4.0, a margin of 5.0. The student (cosine-based) scores them 0.8 and 0.3, a margin of 0.5. The loss is $(0.5 - 5.0)^2 = 20.25$. If the teacher had instead output 109.0 and 104.0 (a shifted offset), the loss would be exactly the same. Pointwise MSE would have been $(0.8 - 9.0)^2 + (0.3 - 4.0)^2 = 67.24 + 13.69 = 80.93$, and it would change completely under the shift.
+
+**Caveat on scale.** The margin is not invariant to *scale*. In the example, a cosine student can never produce a margin of 5.0 because its scores lie in $[-1, 1]$. So in practice one either lets the student learn a scale (an unnormalised dot product, or a learned temperature that multiplies the scores) or pre-scales the teacher's scores.
+
+**Listwise KL.** For a query with candidates $d_1, \dots, d_n$ (a positive plus hard negatives):
 
 $$
 \mathcal{L}_{\text{KL}} = \sum_{i} p^T_i \log \frac{p^T_i}{p^S_i}, \quad p^T = \operatorname{softmax}(s_T/\tau_T), \quad p^S = \operatorname{softmax}(s_S/\tau_S).
 $$
 
-Also shift-invariant. Its gradient with respect to student logits is $(p^S_i - p^T_i)/\tau_S$, so it transfers the teacher's full ordering *and* its uncertainty: two near-tied documents in the teacher stay near-tied in the student. Temperature matters: a too-sharp teacher degenerates to hard labels and loses the "dark knowledge" about the relative ranking of negatives. Used by ColBERTv2 and RocketQAv2 among others.
+Here $p^T$ and $p^S$ are the teacher's and student's probability distributions over the $n$ candidates, and $\tau_T$ and $\tau_S$ are their temperatures (larger temperature means a flatter distribution). KL (Kullback-Leibler divergence) measures how far the student's distribution is from the teacher's; it is zero only when they match.
+
+This loss is also shift-invariant, because softmax ignores a constant added to all scores. Its gradient with respect to student logits is
+
+$$
+\frac{\partial \mathcal{L}_{\text{KL}}}{\partial s_{S,i}} = \frac{p^S_i - p^T_i}{\tau_S},
+$$
+
+so it transfers the teacher's full ordering *and* its uncertainty: two near-tied documents in the teacher stay near-tied in the student.
+
+*Worked example.* Teacher logits $(3, 2, 0)$ with $\tau_T = 1$ give $e^3 = 20.09$, $e^2 = 7.39$, $e^0 = 1$, summing to 28.47, so $p^T = (0.705, 0.260, 0.035)$. A fresh student outputs equal scores, so $p^S = (0.333, 0.333, 0.333)$. The KL is $0.705 \ln 2.12 + 0.260 \ln 0.78 + 0.035 \ln 0.105 \approx 0.528 - 0.065 - 0.079 = 0.384$. With $\tau_S = 1$, the gradients are $(0.333 - 0.705, 0.333 - 0.260, 0.333 - 0.035) = (-0.372, 0.073, 0.298)$. The student is told not only "raise document 1" but also "lower document 3 much more than document 2", which is information a single hard label never carries.
+
+**Temperature matters.** A too-sharp teacher (very small $\tau_T$) degenerates to hard labels and loses the "dark knowledge" about the relative ranking of negatives. Listwise KL is used by ColBERTv2 and RocketQAv2 among others.
+
+| Distillation loss | Unit of supervision | Shift-invariant | Scale-invariant | Transfers teacher uncertainty |
+| --- | --- | --- | --- | --- |
+| Pointwise MSE on scores | One pair | No | No | Partly |
+| Margin-MSE | Triple $(q, d^+, d^-)$ | Yes | No | Only as one margin |
+| Listwise KL | Group of $n$ candidates | Yes | No, but temperature controls it | Yes, the full distribution |
 
 **RocketQA** (Qu et al., 2021, *RocketQA: An Optimized Training Approach to Dense Passage Retrieval for Open-Domain Question Answering*). Three ideas, each of which is now standard:
 
-1. **Cross-batch negatives**: share negatives across GPUs to increase the effective number of in-batch negatives.
-2. **Denoised hard negatives**: hard negatives mined from a dense retriever contain many unlabelled positives (MS MARCO has on average about one labelled positive per query; many top-ranked "negatives" are actually relevant). Use a cross-encoder to score them and drop those it considers confidently relevant. Training on false negatives teaches the bi-encoder to push away true answers.
-3. **Data augmentation**: run the cross-encoder over retrieved passages for unlabelled queries, keep confident positives and negatives as pseudo-labels.
+1. **Cross-batch negatives.** Share negatives across GPUs to increase the effective number of in-batch negatives. With 8 GPUs and a per-GPU batch of 64, each query sees $8 \times 64 - 1 = 511$ negatives instead of 63.
+2. **Denoised hard negatives.** Hard negatives mined from a dense retriever contain many unlabelled positives. MS MARCO has on average about one labelled positive per query, so many top-ranked "negatives" are actually relevant. Use a cross-encoder to score them and drop those it considers confidently relevant. Training on false negatives teaches the bi-encoder to push away true answers.
+3. **Data augmentation.** Run the cross-encoder over retrieved passages for unlabelled queries, and keep confident positives and negatives as pseudo-labels (labels produced by a model rather than a human).
 
-RocketQAv2 later trained retriever and reranker jointly with dynamic listwise distillation. TAS-Balanced (Hofstätter et al., 2021) combined topic-aware batch composition with margin-MSE from a teacher ensemble; it is a good example of how much of bi-encoder quality is in *batch construction*.
+RocketQAv2 later trained retriever and reranker jointly with dynamic listwise distillation. TAS-Balanced (Hofstätter et al., 2021) combined topic-aware batch composition (filling each batch with queries from the same topic cluster, so in-batch negatives are harder) with margin-MSE from a teacher ensemble. It is a good example of how much of bi-encoder quality is in *batch construction*.
+
+**The distillation loop.** The diagram below shows the full cycle used in production.
 
 ```mermaid
 flowchart LR
@@ -201,47 +467,165 @@ flowchart LR
   I --> R
 ```
 
-The loop closes: after re-indexing, the retriever's top candidates change, so mined negatives change, so the next round of distillation sees harder examples. Two or three rounds usually capture most of the gain; beyond that you are distilling the teacher's errors.
+The loop closes: after re-indexing, the retriever's top candidates change, so the mined negatives change, so the next round of distillation sees harder examples. Two or three rounds usually capture most of the gain; beyond that you are distilling the teacher's errors.
 
-### LLM rerankers
+**Why it matters in practice.** Distillation is how cross-encoder and LLM quality reaches first-stage retrieval at bi-encoder cost. The levers, in rough order of impact, are: which negatives you mine, whether you filter false negatives, which loss you use, and how many rounds you run. Model architecture is usually further down the list.
 
-Three families, mirroring classic LTR:
+### 10. LLM rerankers
 
-- **Pointwise.** Prompt "Is the passage relevant to the query? Answer yes or no", score by $\log P(\text{yes})$ or the normalised yes/no probability (the monoT5 recipe at LLM scale). Alternative: query likelihood, score by $\log P(q \mid d)$ under the LLM (as in UPR, Sachan et al., 2022). Pointwise is embarrassingly parallel and gives a score per document but suffers from poor cross-document calibration since each call is isolated.
-- **Pairwise.** Pairwise Ranking Prompting (Qin et al., 2023, *Large Language Models are Effective Text Rankers with Pairwise Ranking Prompting*): ask which of two passages is more relevant, query both orders to cancel position bias. All-pairs is $O(k^2)$; sorting-based variants are $O(k \log k)$; a bubble-sort pass for top-$m$ is $O(mk)$.
-- **Listwise.** RankGPT (Sun et al., 2023, *Is ChatGPT Good at Search? Investigating Large Language Models as Re-Ranking Agents*): give the LLM a numbered list of passages and ask for a permutation, e.g. `[3] > [1] > [7] ...`. Context limits the window, so a **sliding window** is used: window size $w$ (e.g. 20), stride $s$ (e.g. 10), starting from the *bottom* of the list and moving up. One back-to-front pass guarantees that the top $s$ items of the final list are the best from the entire list as judged by the windows (a bubble-sort argument: a strong document can move up at most $w - s$ positions per window but gets carried up by successive overlapping windows). Cost of one pass over $k$ candidates is about $(k - w)/s + 1$ LLM calls, each with $w$ passages of context, and windows are sequential, so latency adds up.
+**The idea in one sentence.** A large language model can rerank by judging one passage at a time, comparing two passages, or ordering a whole list, mirroring the pointwise, pairwise and listwise families of classic learning to rank.
 
-Open models distilled from GPT-class listwise teachers, RankVicuna and RankZephyr (Pradeep et al., 2023), showed that 7B models can approach the teacher on standard benchmarks. Known pathologies: sensitivity to the initial order (the model partly trusts the input ranking), position bias within the window, malformed or incomplete permutations, and high variance. Mitigations: shuffle-and-aggregate (permutation self-consistency), constrained decoding of identifiers, and using the logits of the first generated identifier as a single-step listwise score (much cheaper than generating the full permutation).
+**Building intuition.** An LLM brings world knowledge and the ability to follow instructions ("prefer official documentation", "the user wants recent results"), which smaller cross-encoders lack. The price is cost and some new failure modes. The three families differ in what you show the model in one call and how many calls you need.
 
-My production view: LLM rerankers today are excellent *teachers* and offline judges, and viable *online* rerankers for low-QPS, high-value surfaces (enterprise search, RAG over top-20, ads relevance auditing). For high-QPS consumer search, the right move is usually to distil an LLM's judgement into a cross-encoder that fits the budget.
+**Pointwise.** Prompt "Is the passage relevant to the query? Answer yes or no", and score by $\log P(\text{yes})$ or by the normalised yes/no probability (the monoT5 recipe from Section 2 at LLM scale). An alternative is query likelihood: score by $\log P(q \mid d)$, the log-probability the LLM assigns to generating the query given the document (as in UPR, Sachan et al., 2022). Pointwise is embarrassingly parallel and gives a score per document, but it suffers from poor cross-document calibration, since each call is isolated and never sees the competing passages.
 
-### Latency engineering for rerankers
+**Pairwise.** Pairwise Ranking Prompting (Qin et al., 2023, *Large Language Models are Effective Text Rankers with Pairwise Ranking Prompting*) asks which of two passages is more relevant, and queries both orders (A then B, B then A) to cancel position bias. For $k$ candidates the cost depends on how you aggregate:
 
-The cost model is $\text{cost} \propto N \cdot (T_q + T_d) \cdot P$ plus an attention term quadratic in $T$. Every lever attacks one factor.
+| Pairwise strategy | Comparisons | For $k = 20$ |
+| --- | --- | --- |
+| All pairs | $O(k^2)$ | 190 pairs, 380 calls with both orders |
+| Sorting-based | $O(k \log k)$ | about 86 |
+| Bubble-sort pass for top-$m$ | $O(mk)$ | about 100 for $m = 5$ |
 
-- **Reduce $N$**: cascade. A MiniLM-class cross-encoder on the top 200, a larger model on the top 30, an LLM (if any) on the top 5. Each stage's training negatives must come from the previous stage's outputs.
-- **Reduce $T$**: truncate documents (most passages' evidence is early; for long documents score passages and aggregate with MaxP, from Dai and Callan, 2019, *Deeper Text Understanding for IR with Contextual Neural Language Modeling*), cap query length, and select fields (title plus first passage plus structured attributes for products). Measure the quality loss curve vs truncation length before choosing; it is usually flat to 128 to 256 tokens for product search and not flat for legal or medical documents.
-- **Reduce padding waste**: sort candidates by length and bucket; pad to the longest in the bucket, not to the maximum. With variable-length documents this alone is often a 1.5 to 2x throughput win.
-- **Reduce $P$**: distil to smaller students; INT8 or FP8 quantisation (typically under 0.5 points of NDCG with calibration-aware quantisation); structured pruning of heads and layers.
-- **Early exit**: attach classifiers after intermediate layers; stop if the candidate is confidently irrelevant. Reranking is a good fit because most candidates are clear negatives. Gains depend on hardware: early exit is easy to exploit on CPU, harder on GPU where a batch runs in lockstep (you need to compact the batch between layers).
-- **Precompute document-side lower layers**: PreTTR-style (MacAvaney et al., 2020, *Efficient Document Re-Ranking for Transformers by Precomputing Term Representations*): run the first $l$ layers on query and document separately (documents offline), join for the upper layers. Trades storage for compute; the quality loss grows with $l$.
-- **Caching**: score cache keyed on (normalised query, doc id, model version) for head queries; very high hit rates in e-commerce and ads where query distributions are heavy-tailed. Invalidate on model or document change. For LLM rerankers, share the KV cache of the instruction-plus-query prefix across candidates.
-- **Serving mechanics**: dynamic batching with a max-wait of a few milliseconds, fused attention kernels, compiled graphs (TensorRT, ONNX Runtime), and per-request deadlines with graceful degradation (return the first-stage order if the reranker is late). The degradation path must be tested; it will be exercised in every incident.
+**Listwise.** RankGPT (Sun et al., 2023, *Is ChatGPT Good at Search? Investigating Large Language Models as Re-Ranking Agents*) gives the LLM a numbered list of passages and asks for a permutation, e.g. `[3] > [1] > [7] ...`. Context limits the window, so a **sliding window** is used: window size $w$ (e.g. 20) and stride $s$ (e.g. 10), starting from the *bottom* of the list and moving up.
 
-### Calibration of reranker scores
+The diagram below shows one back-to-front pass.
 
-A listwise- or pairwise-trained reranker's logits are defined only up to a per-query additive constant: the loss is unchanged if you add $c_q$ to every score for query $q$. So:
+```mermaid
+flowchart TD
+  A[First-stage list of k candidates] --> B[Rerank the bottom window of w passages]
+  B --> C[Slide window up by stride s]
+  C --> D[Rerank the new window - overlaps previous by w minus s]
+  D --> E[Reached the top of the list]
+  E -->|no| C
+  E -->|yes| F[Top s positions hold the best documents seen]
+```
 
-- Scores are **not comparable across queries**. A threshold "show only results with score above 2.1" means different precision on different queries.
-- Scores are not probabilities, so you cannot multiply them with pCTR or bids, or feed them as a feature whose meaning is stable across model versions.
+**Why one pass is enough for the top.** It is a bubble-sort argument. Within a window, a strong document can climb to the top of that window. Because consecutive windows overlap by $w - s$ positions and the window's top lies inside that overlap (when $s \le w - s$), the document is included in the next window up and carried higher again. So one back-to-front pass guarantees that the top $s$ items of the final list are the best from the entire list as judged by the windows. It does not guarantee the order below position $s$.
 
-Remedies, in increasing order of effort:
+**Cost.** One pass over $k$ candidates costs about $(k - w)/s + 1$ LLM calls, each with $w$ passages of context. For $k = 100$, $w = 20$, $s = 10$, that is $(100 - 20)/10 + 1 = 9$ calls, each reading 20 passages. The windows are sequential (each depends on the previous one's output), so latency adds up: nine sequential calls of even 500 ms each is 4.5 seconds.
 
-1. **Post-hoc calibration** on a held-out labelled set: Platt scaling $\hat p = \sigma(a s + b)$, temperature scaling, or isotonic regression. Works if the per-query offset is small in practice; verify with per-query-segment reliability diagrams.
-2. **Add a pointwise term** during training, $\mathcal{L} = \mathcal{L}_{\text{listwise}} + \alpha \mathcal{L}_{\text{BCE}}$, which pins the absolute level. Costs a little ranking quality for a lot of downstream sanity.
-3. **Define a score contract**: the reranker publishes a calibrated relevance probability with a monitored expected calibration error, and every model version is recalibrated before rollout. Downstream consumers (relevance filters in ads, "no good answer" detection in RAG) depend on the contract, not the raw logit.
+**Distilled open models.** RankVicuna and RankZephyr (Pradeep et al., 2023), open models distilled from GPT-class listwise teachers, showed that 7B models can approach the teacher on standard benchmarks.
 
-Measure calibration with ECE and reliability diagrams, sliced by query frequency and category, because aggregate calibration can hide per-segment miscalibration of opposite signs.
+**Known pathologies and mitigations.**
+
+| Pathology | What goes wrong | Mitigation |
+| --- | --- | --- |
+| Sensitivity to initial order | The model partly trusts the input ranking | Shuffle-and-aggregate, also called permutation self-consistency |
+| Position bias within the window | Passages early or late in the prompt are favoured | Shuffle-and-aggregate; both orders for pairwise |
+| Malformed or incomplete permutations | Missing or repeated identifiers | Constrained decoding of identifiers |
+| High variance | Different runs give different orders | Aggregate several shuffled runs |
+| Cost of generating a full permutation | Many output tokens per call | Use the logits of the first generated identifier as a single-step listwise score |
+
+The last mitigation is much cheaper than generating the full permutation: one decoding step gives a probability for every identifier in the window, which can be read as a listwise score.
+
+**My production view.** LLM rerankers today are excellent *teachers* and offline judges, and viable *online* rerankers for low-QPS, high-value surfaces (enterprise search, RAG over the top 20, ads relevance auditing). For high-QPS consumer search, the right move is usually to distil an LLM's judgement into a cross-encoder that fits the budget (Section 9's loop with an LLM as teacher). [Chapter 19](./19_llms_for_search_and_recommendation.md) covers LLMs in search and recommendation more broadly.
+
+### 11. Latency engineering for rerankers
+
+**The idea in one sentence.** Reranker cost is a product of a few factors, and every practical speed-up attacks exactly one of them.
+
+**The cost model.**
+
+$$
+\text{cost} \propto N \cdot (T_q + T_d) \cdot P \; + \; \text{an attention term quadratic in } T.
+$$
+
+Here $N$ is the number of candidates scored, $T_q$ and $T_d$ are query and document lengths in tokens, $T = T_q + T_d$, and $P$ is the number of model parameters. The diagram below maps each factor to its levers.
+
+```mermaid
+flowchart LR
+  C[Reranker cost] --> N[Number of candidates]
+  C --> T[Tokens per candidate]
+  C --> P[Model size]
+  C --> R[Repeated work]
+  N --> N1[Cascades]
+  T --> T1[Truncation, field selection, length bucketing]
+  P --> P1[Distillation, quantisation, pruning, early exit]
+  R --> R1[Score cache, KV cache, precomputed lower layers]
+```
+
+**Reduce $N$: cascade.** Use a MiniLM-class cross-encoder on the top 200, a larger model on the top 30, and an LLM (if any) on the top 5. Each stage's training negatives must come from the previous stage's outputs (the "localized" rule from Section 4).
+
+*Worked example.* Count cost in "BERT-base forwards". Running BERT-base on all 200 candidates costs 200 units. A cascade with MiniLM (about 4 to 5 times cheaper, so 0.2 to 0.25 units each) on 200 candidates costs 40 to 50 units, plus BERT-base on the top 30 costs 30 units: 70 to 80 units in total, about 2.5 to 2.9 times cheaper, with the strong model still deciding the top of the list.
+
+**Reduce $T$: shorter inputs.** Truncate documents, since most passages' evidence is early. For long documents, score passages separately and aggregate with MaxP (take the maximum passage score as the document score), from Dai and Callan, 2019, *Deeper Text Understanding for IR with Contextual Neural Language Modeling*. Cap query length, and select fields (title plus first passage plus structured attributes for products). Measure the quality-versus-truncation-length curve before choosing. It is usually flat down to 128 to 256 tokens for product search, and not flat for legal or medical documents.
+
+**Reduce padding waste.** Sort candidates by length and bucket them; pad to the longest in the bucket, not to the maximum. *Toy example:* three candidates of 40, 60 and 250 tokens padded to 512 each cost $3 \times 512 = 1{,}536$ token slots. Bucketing the two short ones together (padded to 60) and the long one alone costs $2 \times 60 + 250 = 370$ slots. That toy case is extreme; with realistic variable-length documents, bucketing alone is often a 1.5 to 2x throughput win.
+
+**Reduce $P$: smaller or cheaper models.**
+
+- Distil to smaller students (Section 9).
+- INT8 or FP8 quantisation, typically costing under 0.5 points of NDCG with calibration-aware quantisation (choosing quantisation ranges from representative data).
+- Structured pruning of attention heads and whole layers.
+
+**Early exit.** Attach small classifiers after intermediate layers, and stop if the candidate is confidently irrelevant. Reranking is a good fit because most candidates are clear negatives. Gains depend on hardware: early exit is easy to exploit on CPU, harder on GPU, where a batch runs in lockstep, so you need to compact the batch between layers (remove exited candidates and continue with a smaller batch).
+
+**Precompute document-side lower layers.** PreTTR-style (MacAvaney et al., 2020, *Efficient Document Re-Ranking for Transformers by Precomputing Term Representations*): run the first $l$ layers on query and document separately (documents offline), and join them for the upper layers. This trades storage for compute, and the quality loss grows with $l$, because fewer layers get to see query and document together. It is a step back along the interaction spectrum of Section 1.
+
+**Caching.** Keep a score cache keyed on (normalised query, doc id, model version) for head queries. Hit rates are very high in e-commerce and ads, where query distributions are heavy-tailed (a small number of queries make up much of the traffic). If 60 percent of scoring requests hit the cache, reranker compute drops to 40 percent. Invalidate on model or document change. For LLM rerankers, share the KV cache (the stored attention keys and values) of the instruction-plus-query prefix across candidates, so the shared prefix is processed once.
+
+**Serving mechanics.**
+
+- Dynamic batching with a max-wait of a few milliseconds.
+- Fused attention kernels and compiled graphs (TensorRT, ONNX Runtime).
+- Per-request deadlines with graceful degradation: return the first-stage order if the reranker is late.
+
+The degradation path must be tested; it will be exercised in every incident. [Chapter 20](./20_efficient_inference_and_serving.md) goes deeper into inference serving.
+
+### 12. Calibration of reranker scores
+
+**The idea in one sentence.** A reranker trained with a listwise or pairwise loss produces scores that are only meaningful relative to other scores for the same query, so if anyone needs to compare scores across queries or treat them as probabilities, you must calibrate them deliberately.
+
+**Building intuition.** Recall from Section 4 that the listwise and pairwise losses are unchanged if you add a constant to every score of a query. So the model is free to output $(5, 4, 3)$ for query A and $(1, 0, -1)$ for query B even if the top result of B is just as relevant as the top result of A. Nothing in training pins the absolute level. Formally, the logits are defined only up to a per-query additive constant: the loss is unchanged if you add $c_q$ to every score for query $q$, where $c_q$ can be any number and can differ between queries.
+
+**Two consequences.**
+
+- Scores are **not comparable across queries**. A threshold such as "show only results with score above 2.1" means different precision on different queries. In the example, it keeps all three results for A and none for B.
+- Scores are not probabilities, so you cannot multiply them with pCTR (predicted click-through rate) or bids, or feed them as a feature whose meaning is stable across model versions.
+
+**Remedies, in increasing order of effort.** The diagram below shows the ladder.
+
+```mermaid
+flowchart TD
+  A[Raw listwise or pairwise scores] --> B[Post-hoc calibration on held-out labels]
+  B --> C[Per-segment reliability acceptable]
+  C -->|yes| D[Use calibrated scores]
+  C -->|no| E[Add pointwise BCE term in training]
+  E --> F[Publish a score contract with monitored ECE]
+  F --> G[Recalibrate every model version before rollout]
+```
+
+**Remedy 1: post-hoc calibration** on a held-out labelled set. Platt scaling fits
+
+$$
+\hat p = \sigma(a s + b),
+$$
+
+where $s$ is the raw reranker score, $a$ and $b$ are two scalars fitted on labelled data, $\sigma$ is the sigmoid and $\hat p$ is the calibrated probability of relevance. *Worked example:* with $a = 1$ and $b = -2$, a raw score of 3 maps to $\sigma(1) = 0.731$ and a raw score of 1 maps to $\sigma(-1) = 0.269$. Temperature scaling (fixing $b = 0$ and fitting only a scale) and isotonic regression (fitting any monotone mapping) are the common alternatives. All of these work if the per-query offset is small in practice; verify with per-query-segment reliability diagrams. None of them can remove a per-query offset, because they apply the same mapping to every query.
+
+**Remedy 2: add a pointwise term** during training:
+
+$$
+\mathcal{L} = \mathcal{L}_{\text{listwise}} + \alpha \mathcal{L}_{\text{BCE}},
+$$
+
+where $\alpha$ is a small weight. The BCE term pins the absolute level of scores. It costs a little ranking quality for a lot of downstream sanity.
+
+**Remedy 3: define a score contract.** The reranker publishes a calibrated relevance probability with a monitored expected calibration error (ECE), and every model version is recalibrated before rollout. Downstream consumers (relevance filters in ads, "no good answer" detection in RAG) depend on the contract, not on the raw logit.
+
+**How to measure.** Use ECE and reliability diagrams. ECE bins predictions by confidence and averages the gap between predicted probability and observed relevance rate in each bin; a reliability diagram plots those two quantities against each other. Slice both by query frequency and category, because aggregate calibration can hide per-segment miscalibration of opposite signs: head queries over-confident and tail queries under-confident can average out to a perfect-looking overall ECE.
+
+### Key takeaways
+
+- The interaction spectrum (bi-encoder, poly-encoder, late interaction, cross-encoder, LLM) trades precomputability for expressiveness; place each pipeline stage on it deliberately.
+- A cross-encoder needs one full forward per candidate because document states depend on the query from layer one: about $4.4 \times 10^{12}$ FLOPs for 100 candidates of 256 tokens on BERT-base, roughly 45 GPUs at 1,000 QPS.
+- Train rerankers listwise (LCE) with hard negatives from the *production* retriever's top 100 to 200, skipping the very top; add a small BCE term if calibrated scores are needed.
+- ColBERT's MaxSim gives token-level matching with precomputable document vectors at a large memory cost (about 150 to 180 GB on MS MARCO); ColBERTv2's residual compression cuts that 6 to 10x, and PLAID makes it fast by scoring with centroids before decompressing.
+- Distil cross-encoder or LLM judgement into bi-encoders with shift-invariant losses (margin-MSE, listwise KL), filter false negatives, and iterate the mine-train-reindex loop two or three times.
+- LLM rerankers (pointwise, pairwise, listwise with sliding windows) are excellent teachers and fit low-QPS, high-value surfaces; for high-QPS search, distil them into a cross-encoder.
+- Latency levers each attack one factor of $N \cdot T \cdot P$: cascades, truncation and bucketing, distillation and quantisation, early exit, caching, plus a tested fallback to first-stage order.
+- Listwise and pairwise scores carry an arbitrary per-query offset; calibrate, add a pointwise term, or publish a score contract before anyone thresholds them or multiplies them with bids.
 
 ## Question bank
 

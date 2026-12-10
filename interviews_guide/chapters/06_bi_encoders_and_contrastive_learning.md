@@ -29,45 +29,147 @@ Where senior candidates plateau: they know "use in-batch negatives and a big bat
 
 ## Primer: what you must own
 
-### The two-tower model
+This primer explains how bi-encoders (two-tower models) are built and trained for retrieval in search, recommendation and ads. It starts with the model itself and the softmax view of training, then works through negatives (in-batch, corrected, mixed, hard), temperature, memory tricks and distillation. The second half covers tower and feature design, embedding size, failure modes of the embedding space, multilingual and multimodal variants, domain adaptation, the operational cost of upgrading embeddings, and evaluation. Each section starts with the idea in one sentence, builds intuition with a small example, and only then introduces the formulas, with every symbol defined.
 
-A bi-encoder maps query (or user, context) $x$ and item (document, ad) $y$ independently:
+### 1. The two-tower model
 
-$$
-s(x, y) = \frac{f_\theta(x)^\top g_\phi(y)}{\tau},
-$$
+**The idea in one sentence.** A bi-encoder turns the query and the item into vectors *separately*, and scores a pair by a single dot product, so all item vectors can be computed ahead of time and searched quickly.
 
-with $f$ and $g$ the towers (shared or separate weights), embeddings typically L2-normalised (cosine) or unnormalised (inner product), and $\tau$ a temperature. Because the score factorises, $g(y)$ is precomputed for the whole corpus and indexed for maximum inner product search (see [ANN search and vector indexing](./07_ann_search_and_vector_indexing.md)). The price of factorisation: no early interaction between query and item tokens or features, so fine-grained matching (negation, exact constraints, cross features like "price relative to this user's typical spend") is hard. Cross-encoders recover that at a cost; see [Cross-encoders, late interaction and distillation](./08_cross_encoders_late_interaction_and_distillation.md).
+**Building intuition.** Think of a library where every book gets a "coordinate card" written once, when it arrives. When a reader comes in, a librarian writes a card for the reader's request, then looks for the books whose cards point in the same direction. The books never need to see the request to get their card. That is the whole trick: because the item side does not depend on the query, you can encode a billion items offline and only encode the query at request time.
 
-DPR (Karpukhin et al., 2020) is the canonical text version: two BERT encoders, [CLS] embeddings, dot product, trained with in-batch negatives plus one BM25 hard negative per query. The YouTube and Google two-tower recommendation papers (Covington et al., 2016; Yi et al., 2019) are the canonical recommendation versions, with user features (watch history, demographics, context) and item features (ids, content, creator).
+A small worked example. Suppose the query vector is $q = (0.6, 0.8)$ and two item vectors are $d_1 = (0.8, 0.6)$ and $d_2 = (0, 1)$, all of length 1. The dot products are $0.6 \times 0.8 + 0.8 \times 0.6 = 0.96$ for $d_1$ and $0.6 \times 0 + 0.8 \times 1 = 0.80$ for $d_2$. With a temperature $\tau = 0.05$, the scores become $0.96 / 0.05 = 19.2$ and $0.80 / 0.05 = 16$. Item $d_1$ ranks first. Notice that neither item's vector changed when the query arrived.
 
-### The softmax view and InfoNCE
-
-Retrieval is a classification over the corpus: given $x$, which item $y$ is the positive? The ideal objective is the full softmax
+**The formula.** A bi-encoder maps the query (or user, context) $x$ and the item (document, ad) $y$ independently:
 
 $$
-P(y \mid x) = \frac{\exp(s(x,y))}{\sum_{y' \in \mathcal{C}} \exp(s(x,y'))},
+s(x, y) = \frac{f_\theta(x)^\top g_\phi(y)}{\tau}
 $$
 
-with $\mathcal{C}$ the full corpus ($10^6$ to $10^9$ items), infeasible to normalise. We approximate the denominator with a sample of negatives. The **InfoNCE** loss with one positive $y^+$ and negatives $\{y_j^-\}_{j=1}^{K}$:
+Here $f_\theta$ is the query tower with parameters $\theta$, $g_\phi$ is the item tower with parameters $\phi$, $f_\theta(x)^\top g_\phi(y)$ is the dot product of the two output vectors, and $\tau$ is a temperature that rescales scores. The two towers may share weights (useful when queries and items look alike, such as question-to-question matching) or have separate weights. The embeddings are typically L2-normalised, meaning scaled to length 1, so the dot product equals cosine similarity; or they are left unnormalised, so the score is a raw inner product.
+
+The diagram below shows how the two halves split between offline and online work.
+
+```mermaid
+flowchart LR
+    subgraph Offline
+        I[Item features] --> G[Item tower]
+        G --> E[Item embeddings for whole corpus]
+        E --> X[ANN index]
+    end
+    subgraph Online
+        Q[Query or user features] --> F[Query tower]
+        F --> V[Query embedding]
+    end
+    V --> S[Max inner product search]
+    X --> S
+    S --> R[Top K candidates to ranker]
+```
+
+**Why factorisation is both the strength and the price.** Because the score factorises into "something about $x$" times "something about $y$", $g(y)$ is precomputed for the whole corpus and indexed for maximum inner product search, or MIPS (see [ANN search and vector indexing](./07_ann_search_and_vector_indexing.md)). The price of factorisation is that there is no early interaction between query and item tokens or features. Each tower must compress everything into one vector before it ever sees the other side. Fine-grained matching therefore becomes hard:
+
+- **Negation.** "Laptops not made by Apple" and "Apple laptops" can land close together.
+- **Exact constraints.** "Under 500 dollars" or "size 10" are hard to express as a direction in space.
+- **Cross features.** Signals such as "price relative to this user's typical spend" need both sides at once, which a two-tower model never has.
+
+Cross-encoders, which read query and item together, recover that at a cost; see [Cross-encoders, late interaction and distillation](./08_cross_encoders_late_interaction_and_distillation.md).
+
+**The canonical systems.** DPR (Dense Passage Retrieval, Karpukhin et al., 2020) is the canonical text version: two BERT encoders, the [CLS] token embedding of each as the vector, a dot product as the score, trained with in-batch negatives plus one BM25 hard negative per query (Sections 3 and 7 explain these). The YouTube and Google two-tower recommendation papers (Covington et al., 2016; Yi et al., 2019) are the canonical recommendation versions. Their user tower reads user features (watch history, demographics, context) and their item tower reads item features (ids, content, creator).
+
+| System | Domain | Query tower input | Item tower input | Training negatives |
+| --- | --- | --- | --- | --- |
+| DPR, 2020 | Open-domain QA | Question text, BERT | Passage text, BERT | In-batch plus one BM25 hard negative |
+| YouTube, Covington et al. 2016 | Video recommendation | Watch history, demographics, context | Video ids and features | Sampled softmax |
+| Google two-tower, Yi et al. 2019 | Recommendation | User features, context | Item ids, content, creator | In-batch with logQ correction |
+
+### 2. The softmax view and InfoNCE
+
+**The idea in one sentence.** Training a retriever is a giant classification problem, "which of all items is the right one for this query?", and InfoNCE approximates it by comparing the right item against a small sample of wrong ones.
+
+**Building intuition.** Imagine a multiple-choice exam where the correct answer is hidden among a million options. Grading the student on all million options each time is impossibly slow. Instead, you show the correct answer next to a handful of wrong ones and ask the student to pick it. If the wrong options are well chosen, this small quiz teaches nearly the same thing as the full exam.
+
+A worked example with one positive and $K = 3$ negatives. Suppose the scores (already divided by $\tau$) are 2 for the positive and 1, 0 and $-1$ for the negatives. Exponentiate: $e^2 = 7.389$, $e^1 = 2.718$, $e^0 = 1$, $e^{-1} = 0.368$, which sum to $11.475$. The probability on the positive is $7.389 / 11.475 = 0.644$, so the loss is $-\ln 0.644 = 0.440$. The negatives get probabilities $0.237$, $0.087$ and $0.032$.
+
+**The full softmax.** Retrieval is a classification over the corpus: given $x$, which item $y$ is the positive? The ideal objective is the full softmax:
 
 $$
-\mathcal{L} = -\log \frac{\exp(s(x,y^+))}{\exp(s(x,y^+)) + \sum_{j=1}^{K} \exp(s(x, y_j^-))}.
+P(y \mid x) = \frac{\exp(s(x,y))}{\sum_{y' \in \mathcal{C}} \exp(s(x,y'))}
 $$
 
-InfoNCE (van den Oord et al., 2018) is a lower bound on mutual information: $I(X;Y) \ge \log(K+1) - \mathcal{L}$. More negatives tighten the bound, which is one theoretical reason larger batches help; the practical reason is that more negatives include more informative ones and better approximate the full softmax.
+Here $s(x,y)$ is the two-tower score from Section 1, and $\mathcal{C}$ is the full corpus, which holds $10^6$ to $10^9$ items. The denominator, called the normaliser or partition function, needs a score for every item in the corpus at every training step, which is infeasible. We approximate the denominator with a sample of negatives.
 
-**Gradient structure.** With $p_j$ the softmax probability over the $K+1$ candidates:
+**InfoNCE.** The InfoNCE loss with one positive $y^+$ and negatives $\{y_j^-\}_{j=1}^{K}$ is:
 
 $$
-\frac{\partial \mathcal{L}}{\partial s(x,y^+)} = p_+ - 1, \qquad \frac{\partial \mathcal{L}}{\partial s(x,y_j^-)} = p_j.
+\mathcal{L} = -\log \frac{\exp(s(x,y^+))}{\exp(s(x,y^+)) + \sum_{j=1}^{K} \exp(s(x, y_j^-))}
 $$
 
-Each negative is pushed away in proportion to its current probability. Easy negatives (low score) contribute almost nothing; the gradient is dominated by the hardest negatives in the sample. This is why random negatives become uninformative quickly and why hard negatives help, and also why false negatives (which score high because they are actually relevant) are so damaging.
+Here $y^+$ is the item the user actually engaged with (or the labelled relevant document), $y_j^-$ is the $j$-th negative, and $K$ is the number of negatives. It is exactly cross-entropy over $K+1$ candidates where the correct class is the positive.
 
-### In-batch negatives
+**The mutual information view.** InfoNCE (van den Oord et al., 2018) is a lower bound on the mutual information between queries and items:
 
-For a batch of $B$ (query, positive item) pairs, compute the $B \times B$ score matrix $S = Q I^\top / \tau$; row $i$'s positive is column $i$, and the other $B-1$ columns are negatives. One matrix multiply gives $B-1$ negatives per query for free, since item embeddings are already computed.
+$$
+I(X;Y) \ge \log(K+1) - \mathcal{L}
+$$
+
+Here $I(X;Y)$ measures how much knowing the query tells you about the item, in nats when using natural logs. In the example above, $\log 4 - 0.440 = 1.386 - 0.440 = 0.946$ nats. Notice that the bound can never exceed $\log(K+1)$, however good the model is. More negatives raise that ceiling and tighten the bound, which is one theoretical reason larger batches help. The practical reason is that more negatives include more informative ones and better approximate the full softmax.
+
+**Gradient structure.** Write $p_j$ for the softmax probability of candidate $j$ over the $K+1$ candidates, and $p_+$ for the probability of the positive. Then:
+
+$$
+\frac{\partial \mathcal{L}}{\partial s(x,y^+)} = p_+ - 1, \qquad \frac{\partial \mathcal{L}}{\partial s(x,y_j^-)} = p_j
+$$
+
+This is the familiar "predicted minus target" form of cross-entropy. In the example, the gradient on the positive is $0.644 - 1 = -0.356$ (so gradient descent raises its score), and the gradients on the negatives are $0.237$, $0.087$ and $0.032$.
+
+**Why this matters.** Each negative is pushed away in proportion to its current probability. In the example, the negative scoring 1 receives more than seven times the push of the negative scoring $-1$. Easy negatives (low score) contribute almost nothing; the gradient is dominated by the hardest negatives in the sample. Three consequences follow:
+
+- **Random negatives become uninformative quickly.** Once the model separates them, their probabilities are near zero and they stop teaching.
+- **Hard negatives help.** They are exactly the ones with large $p_j$ (Section 7).
+- **False negatives are damaging.** An item that is actually relevant but labelled negative scores high *because* it is relevant, so it receives a large push in the wrong direction.
+
+The chain below summarises the cause and effect.
+
+```mermaid
+flowchart LR
+    A[Negative scores high] --> B[Large softmax probability]
+    B --> C[Large gradient pushing it away]
+    C --> D[Is it truly irrelevant]
+    D -->|yes, a hard negative| E[Model learns a fine distinction]
+    D -->|no, a false negative| F[Model unlearns a good match]
+```
+
+### 3. In-batch negatives
+
+**The idea in one sentence.** Inside a training batch, every other query's positive item can serve as a negative for this query, which gives many negatives at almost no extra cost.
+
+**Building intuition.** Picture four people at a speed-dating table, each paired with one correct partner. To test whether person 1 recognises their partner, you do not need to bring in strangers; the other three partners at the table already serve as "wrong answers". Everyone at the table gets three wrong answers for free.
+
+A concrete batch of $B = 4$ pairs: (query "running shoes", item A), ("coffee grinder", B), ("tent", C), ("yoga mat", D). Compute all 16 query-item scores at once. Row 1 ("running shoes") should score highest on column A; columns B, C and D are its negatives. With $B = 4{,}096$, each query gets $4{,}095$ negatives from a single matrix multiply.
+
+**The mechanics.** For a batch of $B$ (query, positive item) pairs, compute the $B \times B$ score matrix:
+
+$$
+S = \frac{Q I^\top}{\tau}
+$$
+
+Here $Q$ is the $B \times D$ matrix of query embeddings (one row per query), $I$ is the $B \times D$ matrix of positive-item embeddings, $D$ is the embedding dimension, and $\tau$ is the temperature. Row $i$'s positive is column $i$ (the diagonal), and the other $B-1$ columns are negatives. One matrix multiply gives $B-1$ negatives per query for free, since item embeddings are already computed for the positives.
+
+The diagram below shows one training step.
+
+```mermaid
+flowchart LR
+    A[Batch of B query-item pairs] --> B[Query tower]
+    A --> C[Item tower]
+    B --> D[B query vectors]
+    C --> E[B item vectors]
+    D --> F[B by B score matrix]
+    E --> F
+    F --> G[Optional logQ correction and duplicate mask]
+    G --> H[Cross-entropy with diagonal as labels]
+    H --> I[Backprop into both towers]
+```
+
+The code is short. The optional `log_q` argument implements the correction from Section 4.
 
 ```python
 import torch
@@ -83,75 +185,253 @@ def in_batch_softmax_loss(q, d, tau=0.05, log_q=None):
     return F.cross_entropy(logits, labels)
 ```
 
-Subtleties:
+**Subtlety 1: duplicates in the batch.** If item $j$ appears as the positive for two queries in the same batch, one row treats a true positive as a negative. Suppose rows 2 and 7 both have the same hit song as their positive. Row 2's label says "column 2 is right", but column 7 is the very same song, so the loss pushes row 2 away from its own correct answer. For head items in recommendation this is common, because a few very popular items appear many times per batch. The fix is to mask duplicate item ids: set logits to $-\infty$ for columns with the same item id as the row's positive, except the diagonal.
 
-- **Duplicates in batch.** If item $j$ appears as the positive for two queries in the same batch, one row treats a true positive as a negative. For head items in recommendation this is common; mask duplicate item ids (set logits to $-\infty$ for columns with the same item id as the row's positive, except the diagonal).
-- **Symmetric loss.** For symmetric tasks (CLIP, query-query similarity) add the item-to-query direction: average of row-wise and column-wise cross-entropy.
+**Subtlety 2: symmetric loss.** The code above only asks "given the query, find the item" (row-wise). For symmetric tasks, such as CLIP image-text matching or query-query similarity, add the item-to-query direction: compute cross-entropy over columns too and average the row-wise and column-wise losses.
 
-### Sampling bias and the logQ correction
+**A common confusion.** In-batch negatives are free, but they are not a random sample of the corpus. They are drawn from the *positives* of other queries, so popular items show up far more often than rare ones. Section 4 explains why that biases training and how to correct it, and Section 5 explains what happens to items that never appear as positives.
 
-In-batch negatives are not uniform over the corpus: an item appears in a batch in proportion to its frequency as a positive in the training stream, $Q(y)$. Popular items are over-represented as negatives. The sampled softmax is then a biased estimator of the full softmax.
+### 4. Sampling bias and the logQ correction
 
-Derivation (sampled softmax with importance correction, Bengio and Senecal; Jean et al., 2015; applied to two towers by Yi et al., 2019). Write the full softmax denominator as an expectation under a proposal $Q$:
+**The idea in one sentence.** In-batch negatives over-sample popular items, so we subtract each item's log sampling probability from its logit to undo the bias and recover the true softmax.
+
+**Building intuition.** Imagine a teacher who, when choosing "wrong answers" for quizzes, picks the most famous names a hundred times more often than obscure ones. Students quickly learn "the famous name is usually wrong" and start avoiding it even when it is right. The fix is to tell the students, in effect, "this option appears often only because of how quizzes are made, so count each appearance for less."
+
+**Where the bias comes from.** In-batch negatives are not uniform over the corpus: an item appears in a batch in proportion to its frequency as a positive in the training stream, which we call $Q(y)$. Popular items are over-represented as negatives. The sampled softmax is then a biased estimator of the full softmax.
+
+**The derivation.** This is sampled softmax with an importance correction (Bengio and Senecal; Jean et al., 2015; applied to two towers by Yi et al., 2019). Start from the full softmax denominator and rewrite it as an expectation under a proposal distribution $Q$, the distribution we actually sample negatives from.
+
+Step 1: multiply and divide each term by $Q(y)$, which turns the sum into an expectation:
 
 $$
-Z(x) = \sum_{y} e^{s(x,y)} = \mathbb{E}_{y \sim Q}\left[\frac{e^{s(x,y)}}{Q(y)}\right] \approx \frac{1}{K}\sum_{j=1}^{K} \frac{e^{s(x,y_j)}}{Q(y_j)} = \frac{1}{K} \sum_{j=1}^{K} e^{s(x,y_j) - \log Q(y_j)}.
+Z(x) = \sum_{y} e^{s(x,y)} = \sum_y Q(y) \frac{e^{s(x,y)}}{Q(y)} = \mathbb{E}_{y \sim Q}\left[\frac{e^{s(x,y)}}{Q(y)}\right]
 $$
 
-So each sampled negative's logit should be corrected to $s(x,y_j) - \log Q(y_j)$. (The constant $1/K$ shifts all logits equally and cancels in the softmax.) Applying the same correction to the positive's logit is standard in sampled softmax and keeps the estimator consistent; in practice Yi et al. apply $s^c(x,y) = s(x,y) - \log p_y$ to every in-batch logit including the positive.
+Step 2: estimate that expectation with $K$ samples $y_1, \dots, y_K$ drawn from $Q$, and fold $1/Q$ into the exponent:
 
-Intuition: without correction, popular items appear as negatives far more often than under the full softmax, so the model learns to push them down. At the population optimum, the uncorrected logits satisfy $s(x,y) \approx \log P(y \mid x) - \log Q(y) + c(x)$: a pointwise-mutual-information-like score that penalises each item by its log popularity. Corrected training recovers $\log P(y \mid x)$ up to a per-query constant.
+$$
+Z(x) \approx \frac{1}{K}\sum_{j=1}^{K} \frac{e^{s(x,y_j)}}{Q(y_j)} = \frac{1}{K} \sum_{j=1}^{K} e^{s(x,y_j) - \log Q(y_j)}
+$$
 
-Which one you want at serving is a product decision. PMI-like scores favour niche, specific items (good for discovery, often worse for short-term engagement); true conditionals favour popular items. Many teams find the corrected model better for engagement and then add explicit popularity control elsewhere. The thing nobody tells you: the "popularity bias" you see may come from the correction or from its absence, and you must check which regime your system is in before "fixing" it.
+Here $Z(x)$ is the true normaliser for query $x$, $Q(y)$ is the probability that item $y$ is sampled as a negative, and $K$ is the number of samples. So each sampled negative's logit should be corrected to $s(x,y_j) - \log Q(y_j)$. The constant $1/K$ shifts all logits equally and cancels in the softmax. Applying the same correction to the positive's logit is standard in sampled softmax and keeps the estimator consistent; in practice Yi et al. apply $s^c(x,y) = s(x,y) - \log p_y$ to every in-batch logit including the positive, where $p_y$ is their estimate of $Q(y)$.
 
-**Estimating $Q(y)$ in a stream.** Yi et al. propose a streaming frequency estimator: for each item hash $h(y)$ keep arrays $A[h]$ (last step seen) and $B[h]$ (estimated gap between occurrences); on seeing $y$ at step $t$, update $B[h] \leftarrow (1-\alpha) B[h] + \alpha (t - A[h])$, $A[h] \leftarrow t$; estimate $Q(y) \approx 1/B[h]$ (per-step probability, times batch size for per-batch probability). Count-min-sketch style multiple hashes reduce collisions. It adapts to distribution shift (trending items).
+**A worked example.** Two negatives both have raw score $s = 3$. The popular one has $Q = 0.1$ ($\log Q = -2.303$); the niche one has $Q = 0.001$ ($\log Q = -6.908$). After correction, the popular item's logit is $3 + 2.303 = 5.303$ and the niche item's is $3 + 6.908 = 9.908$. The niche item now carries more weight in the denominator, because each time it is sampled it stands in for many unsampled appearances. The popular item, sampled often, is counted for less each time, so the model stops over-punishing it.
 
-### Mixed negative sampling
+**What each regime learns.** Without correction, popular items appear as negatives far more often than under the full softmax, so the model learns to push them down. At the population optimum, the uncorrected logits satisfy:
 
-In-batch negatives only cover items that appear as positives; items never engaged (the long tail, new items) are never negatives, so the model never learns to push them down and they can score spuriously high at serving (they live in unexplored regions of the space). **Mixed negative sampling** (Yang et al., 2020) adds a second set of negatives sampled uniformly (or from a different distribution) from the whole corpus, shared across the batch:
+$$
+s(x,y) \approx \log P(y \mid x) - \log Q(y) + c(x)
+$$
 
-- in-batch negatives: popularity-distributed, logQ-corrected
-- uniform corpus negatives: $B'$ items embedded each step, appended as extra columns for every row, with their own $Q$ in the correction (uniform $Q = 1/|\mathcal{C}|$)
+Here $P(y \mid x)$ is the true probability of item $y$ given query $x$, and $c(x)$ is a constant that depends only on the query (and so does not affect ranking for that query). This is a pointwise-mutual-information-like score (PMI, which measures how much more likely $y$ is with $x$ than in general) that penalises each item by its log popularity. Corrected training recovers $\log P(y \mid x)$ up to a per-query constant.
 
-This calibrates the whole index, which is essential because ANN serving searches the entire corpus, not the training distribution.
+The diagram below contrasts the two regimes.
 
-### Temperature
+```mermaid
+flowchart TD
+    A[In-batch negatives sampled by popularity] --> B[Apply logQ correction]
+    B -->|no| C[Popular items over-penalised]
+    C --> D[Scores behave like PMI]
+    D --> E[Favours niche, specific items]
+    B -->|yes| F[Unbiased estimate of full softmax]
+    F --> G[Scores track true conditional]
+    G --> H[Favours popular items]
+```
 
-With normalised embeddings, $s \in [-1/\tau, 1/\tau]$. Temperature sets the sharpness:
+**Which one you want is a product decision.**
 
-- **Small $\tau$ (0.01 to 0.05)**: sharp softmax, the gradient concentrates on the hardest negatives (Wang and Liu, 2021: temperature controls the penalty on hard negatives). Yields uniform, well-separated embeddings, better at fine distinctions; more sensitive to false negatives and label noise.
-- **Large $\tau$ (0.1 to 1)**: softer, more tolerant of semantically similar negatives, less uniform space.
+| Regime | Score learned | Tends to surface | Typical effect |
+| --- | --- | --- | --- |
+| Uncorrected | PMI-like, $\log P(y \mid x) - \log Q(y)$ | Niche, specific items | Good for discovery, often worse for short-term engagement |
+| logQ-corrected | True conditional, $\log P(y \mid x)$ | Popular items | Often better for engagement |
 
-Without normalisation, the model can scale norms to change effective temperature, which can destabilise training and couple popularity with norm (popular items grow large norms and dominate MIPS). Learnable temperature (as in CLIP, parameterised as $\log(1/\tau)$ and clipped) is common. Typical: text retrieval $\tau \approx 0.01$ to 0.05 with cosine; CLIP learned to $\approx 0.01$.
+Many teams find the corrected model better for engagement and then add explicit popularity control elsewhere. The thing nobody tells you: the "popularity bias" you see may come from the correction or from its absence, and you must check which regime your system is in before "fixing" it.
 
-Alignment and uniformity (Wang and Isola, 2020): contrastive losses asymptotically optimise alignment (positives close) plus uniformity (embeddings spread on the hypersphere). This lens explains collapse (no uniformity) and why too-small $\tau$ can over-spread semantically similar items.
+**Estimating $Q(y)$ in a stream.** In a streaming training pipeline you cannot count frequencies over the whole dataset up front, and frequencies shift over time. Yi et al. propose a streaming frequency estimator. For each item hash $h(y)$, keep two arrays: $A[h]$, the last step at which the item was seen, and $B[h]$, the estimated gap between occurrences. On seeing $y$ at step $t$:
 
-### Hard negatives
+$$
+B[h] \leftarrow (1-\alpha) B[h] + \alpha (t - A[h]), \qquad A[h] \leftarrow t
+$$
 
-Negatives that score high but are not positives carry most of the gradient. Sources:
+Here $\alpha$ is a smoothing rate between 0 and 1. Then estimate $Q(y) \approx 1/B[h]$, which is a per-step probability; multiply by the batch size for a per-batch probability.
 
-- **BM25 negatives** (DPR): top lexical results that are not the answer.
-- **Static mined negatives**: retrieve with a trained model, take ranks e.g. 10 to 100 excluding positives, retrain.
-- **Dynamic / ANCE** (Xiong et al., 2021): periodically refresh an ANN index of the corpus with the current checkpoint and mine negatives from it asynchronously; negatives stay hard as the model improves. Cost: re-encoding the corpus every few thousand steps (expensive for large corpora; ANCE used an asynchronous refresher with staleness).
-- **Recommendation hard negatives**: impressed-but-not-engaged items (shown, skipped), items from the same category as the positive, items retrieved by the current model but not engaged.
+A worked update: with $\alpha = 0.1$, an item last seen at step 90 with $B = 12$ appears again at step 100. The new gap estimate is $0.9 \times 12 + 0.1 \times 10 = 11.8$, so $Q \approx 1/11.8 = 0.085$ per step. Count-min-sketch style multiple hashes (several independent hash arrays, combining their estimates) reduce collisions between items that share a bucket. Because it is an exponential moving average, the estimator adapts to distribution shift such as trending items.
 
-**False negatives** are the central risk. In MS MARCO, many "negatives" mined from top ranks are actually relevant (labels are sparse: about one judged positive per query). RocketQA (Qu et al., 2021) estimated a large fraction of top-ranked hard negatives were false negatives and used a cross-encoder to denoise: drop mined negatives the cross-encoder scores as highly relevant. Other mitigations: sample negatives from a band (e.g., ranks 30 to 200 rather than 1 to 10), use positive-aware filtering (score margin thresholds), or distil soft labels from a cross-encoder instead of hard 0/1 labels.
+### 5. Mixed negative sampling
 
-Recommendation-specific: "shown but not clicked" is a weak negative (user may not have noticed it; position bias). Use with low weight and position-aware filtering.
+**The idea in one sentence.** Add a second set of negatives drawn uniformly from the whole corpus, so that items which never appear as positives still learn to score low.
 
-Curriculum: start with random and in-batch negatives (to learn coarse structure), then add hard negatives; starting with very hard negatives from scratch can cause collapse or slow convergence.
+**Building intuition.** In-batch negatives are like learning what "wrong" looks like only from items other people chose. Items nobody has ever chosen, such as the long tail and brand-new uploads, are never shown to the model as wrong. Their embeddings sit in unexplored corners of the space with whatever values initialisation or content features gave them. At serving time, the ANN index searches *every* item, and some of those never-corrected items can land close to many queries and score spuriously high.
 
-### More negatives without more memory
+**The problem stated precisely.** In-batch negatives only cover items that appear as positives; items never engaged (the long tail, new items) are never negatives. So the model never learns to push them down, and they can score spuriously high at serving because they live in unexplored regions of the space.
 
-**Cross-batch memory / MoCo queue.** Keep a FIFO queue of item embeddings from recent batches and use them as extra negatives. MoCo (He et al., 2020) encodes queue entries with a slowly updated momentum encoder ($\theta_k \leftarrow m\theta_k + (1-m)\theta_q$, $m \approx 0.999$) so the queue is consistent. Cross-Batch Memory (Wang et al., 2020) uses the online encoder's past embeddings directly, relying on slow drift ("feature drift" is small after early training). Queues give tens of thousands of negatives cheaply; staleness is the cost. Apply logQ correction to queue items too.
+**The fix.** **Mixed negative sampling** (Yang et al., 2020) adds a second set of negatives sampled uniformly (or from a different distribution) from the whole corpus, shared across the batch:
 
-**Gradient caching** (Gao et al., 2021, GradCache). Contrastive loss couples all examples in a batch, so you cannot simply split a batch across micro-batches with gradient accumulation (the negatives would change). GradCache:
+- **In-batch negatives**: popularity-distributed, logQ-corrected (Section 4).
+- **Uniform corpus negatives**: $B'$ items embedded each step, appended as extra columns for every row, with their own $Q$ in the correction (uniform $Q = 1/|\mathcal{C}|$).
 
-1. Forward all queries and items in chunks *without* building graphs; collect embeddings.
-2. Compute the full-batch loss on embeddings; backprop to get $\partial \mathcal{L} / \partial e$ for every embedding; cache these.
-3. Re-run each chunk's forward *with* graph and backprop the cached embedding gradients through the encoder: $\nabla_\theta \mathcal{L} = \sum_i \frac{\partial \mathcal{L}}{\partial e_i} \frac{\partial e_i}{\partial \theta}$.
+**A worked example.** With $B = 1{,}024$ in-batch pairs and $B' = 1{,}024$ uniform corpus items, each query row sees $1{,}023 + 1{,}024 = 2{,}047$ negatives, and the score matrix grows from $1{,}024 \times 1{,}024$ to $1{,}024 \times 2{,}048$. For a corpus of $|\mathcal{C}| = 10^7$ items, each uniform negative has $\log Q = \log 10^{-7} \approx -16.1$, so its corrected logit is its raw score plus 16.1. The extra cost is encoding $B'$ more items per step; the uniform items are shared by all rows, so they are not encoded per query.
 
-Exact large-batch gradients with memory of one chunk, at the cost of about one extra forward pass. Data-parallel all-gather of embeddings across GPUs is the other standard trick: each GPU computes its local embeddings, all-gathers to form a global batch of negatives (gradient flows only through local embeddings unless you use a differentiable all-gather).
+The diagram below shows how the two pools combine into one score matrix.
+
+```mermaid
+flowchart LR
+    A[Positives of other queries] -->|popularity distributed| C[In-batch columns with logQ]
+    B[Uniform sample of whole corpus] -->|covers long tail and new items| D[Extra columns with uniform Q]
+    C --> E[One wide score matrix per batch]
+    D --> E
+    E --> F[Softmax cross-entropy]
+    F --> G[Whole index is calibrated]
+```
+
+**Why it matters in practice.** This calibrates the whole index, which is essential because ANN serving searches the entire corpus, not the training distribution. A common symptom of missing uniform negatives is a handful of obscure or junk items that appear in retrieval results for many unrelated queries.
+
+### 6. Temperature
+
+**The idea in one sentence.** Temperature sets how sharply the softmax separates scores, and therefore how much of the training signal goes to the hardest negatives.
+
+**Building intuition.** With normalised embeddings, cosine scores are squeezed between $-1$ and $1$. A positive at cosine 0.8 and a negative at 0.7 look almost the same to a softmax. Dividing by a small temperature stretches those gaps, like zooming in on a map until nearby streets look far apart.
+
+A worked example. A query has a positive at cosine 0.8, a hard negative at 0.7 and an easy negative at 0.2.
+
+| Temperature | Logits | Probabilities: positive, hard, easy | Hard vs easy push |
+| --- | --- | --- | --- |
+| $\tau = 1$ | 0.8, 0.7, 0.2 | 0.408, 0.369, 0.224 | about 1.65 to 1 |
+| $\tau = 0.05$ | 16, 14, 4 | 0.881, 0.119, 0.000005 | about 22,000 to 1 |
+
+At $\tau = 1$ the two negatives get similar gradients (recall from Section 2 that a negative's gradient equals its probability). At $\tau = 0.05$ the easy negative gets essentially nothing, and all the learning goes into separating the hard one. The ratio is $e^{(14 - 4)} = e^{10} \approx 22{,}026$.
+
+**The range.** With normalised embeddings, the score lies in:
+
+$$
+s \in \left[-\frac{1}{\tau}, \frac{1}{\tau}\right]
+$$
+
+So $\tau = 0.05$ gives scores between $-20$ and $20$. Temperature sets the sharpness:
+
+- **Small $\tau$ (0.01 to 0.05)**: sharp softmax; the gradient concentrates on the hardest negatives (Wang and Liu, 2021: temperature controls the penalty on hard negatives). It yields uniform, well-separated embeddings that are better at fine distinctions, but it is more sensitive to false negatives and label noise.
+- **Large $\tau$ (0.1 to 1)**: softer; more tolerant of semantically similar negatives; a less uniform space.
+
+**What happens without normalisation.** If embeddings are not normalised, the model can scale norms to change the effective temperature: doubling every vector's length has the same effect as halving $\tau$. That can destabilise training, and it can couple popularity with norm: popular items grow large norms and dominate MIPS, appearing near the top for many queries.
+
+**Learnable temperature.** A learnable temperature, as in CLIP, is common. It is parameterised as $\log(1/\tau)$, so the optimiser works on an unconstrained number and $\tau$ stays positive, and it is clipped so it cannot shrink without limit. Typical values: text retrieval uses $\tau \approx 0.01$ to 0.05 with cosine; CLIP learned its way to $\approx 0.01$.
+
+**The alignment and uniformity lens.** Wang and Isola (2020) showed that contrastive losses asymptotically optimise two things:
+
+- **Alignment**: positives end up close together.
+- **Uniformity**: embeddings spread out evenly on the hypersphere (the surface of the unit ball where normalised vectors live).
+
+This lens explains collapse, which is alignment with no uniformity (everything maps to one point, so positives are trivially "close"). It also explains why too-small $\tau$ can over-spread semantically similar items: the loss pushes so hard on uniformity that near-synonyms are forced apart.
+
+**Trade-offs.**
+
+| Setting | Strength | Risk |
+| --- | --- | --- |
+| Small $\tau$ | Fine distinctions, uniform space | Amplifies false negatives and label noise, over-spreads near-duplicates |
+| Large $\tau$ | Robust to noisy labels, tolerant of similar negatives | Coarser ranking, less uniform space, weak signal from hard negatives |
+| Learned $\tau$ | Tunes itself | Needs clipping, can drift toward the lower bound |
+
+### 7. Hard negatives
+
+**The idea in one sentence.** Negatives that look like the right answer but are not carry most of the learning signal, so we deliberately mine them, while guarding against "negatives" that are actually relevant.
+
+**Building intuition.** To teach someone to tell a crow from a raven, showing them a goldfish as the "wrong answer" teaches nothing. Showing them a raven does. Hard negatives are the ravens. But if your answer key is incomplete and some of those "ravens" are actually crows, you are teaching the wrong lesson with great force.
+
+**Why they matter.** Negatives that score high but are not positives carry most of the gradient (Section 2). Once the model separates random items, only hard negatives keep it improving.
+
+**Sources of hard negatives.**
+
+| Source | How it works | Notes |
+| --- | --- | --- |
+| BM25 negatives (DPR) | Top lexical results that are not the answer | Cheap; good at teaching "shares words but is wrong" |
+| Static mined negatives | Retrieve with a trained model, take ranks such as 10 to 100 excluding positives, retrain | One extra round; negatives get stale as the model improves |
+| Dynamic, ANCE (Xiong et al., 2021) | Periodically refresh an ANN index of the corpus with the current checkpoint; mine negatives from it asynchronously | Negatives stay hard as the model improves; costly |
+| Recommendation hard negatives | Impressed-but-not-engaged items (shown, skipped), items from the same category as the positive, items retrieved by the current model but not engaged | Weak labels; see below |
+
+The ANCE loop is worth seeing as a cycle, because its cost comes from the refresh step.
+
+```mermaid
+flowchart LR
+    A[Trainer updates model] --> B[Checkpoint saved]
+    B --> C[Async refresher re-encodes corpus]
+    C --> D[Rebuild ANN index]
+    D --> E[Retrieve top results per training query]
+    E --> F[Drop positives, keep hard negatives]
+    F --> A
+```
+
+ANCE's cost is re-encoding the corpus every few thousand steps, which is expensive for large corpora. ANCE used an asynchronous refresher, so the trainer keeps going while negatives are recomputed, accepting some staleness: negatives come from a slightly older checkpoint.
+
+**False negatives are the central risk.** In MS MARCO, a standard passage-ranking dataset, many "negatives" mined from top ranks are actually relevant, because labels are sparse: about one judged positive per query. If a query has five good passages and only one is labelled, the other four look like perfect hard negatives. RocketQA (Qu et al., 2021) estimated that a large fraction of top-ranked hard negatives were false negatives, and used a cross-encoder to denoise: drop mined negatives the cross-encoder scores as highly relevant.
+
+Other mitigations:
+
+- **Sample from a band.** Take negatives from, for example, ranks 30 to 200 rather than 1 to 10. They are still hard, but less likely to be unlabelled positives.
+- **Positive-aware filtering.** Drop a mined negative if its score is within some margin of the positive's score, or above it.
+- **Soft labels.** Distil soft labels from a cross-encoder instead of hard 0/1 labels (Section 9), so a likely-relevant "negative" is not pushed away.
+
+**Recommendation-specific caution.** "Shown but not clicked" is a weak negative. The user may not have noticed the item at all, especially in low positions (position bias). Use such negatives with low weight and position-aware filtering, for example only counting skips above a clicked item.
+
+**Curriculum.** Start with random and in-batch negatives to learn coarse structure, then add hard negatives. Starting with very hard negatives from scratch can cause collapse or slow convergence, because a randomly initialised model cannot yet tell even easy cases apart and the hard examples give a noisy, confusing signal.
+
+### 8. More negatives without more memory
+
+**The idea in one sentence.** Because more negatives help but large batches exhaust GPU memory, three tricks decouple "how many negatives" from "how much fits in memory": embedding queues, gradient caching and cross-GPU all-gather.
+
+**Building intuition.** A batch of 32,000 text pairs through a BERT encoder needs activations for all 64,000 sequences stored at once for backpropagation, which no single GPU can hold. But the loss itself only needs the *embeddings*, which are tiny: 64,000 vectors of 768 floats is about 196 MB in float32. Each trick exploits that gap between "embeddings are small" and "activations are huge".
+
+**Trick 1: cross-batch memory and the MoCo queue.** Keep a FIFO (first in, first out) queue of item embeddings from recent batches and use them as extra negatives.
+
+- **MoCo** (He et al., 2020) encodes queue entries with a slowly updated momentum encoder, so the queue stays consistent:
+
+$$
+\theta_k \leftarrow m\theta_k + (1-m)\theta_q, \qquad m \approx 0.999
+$$
+
+Here $\theta_q$ are the weights of the main (query) encoder trained by gradient descent, $\theta_k$ are the weights of the momentum (key) encoder that fills the queue, and $m$ is the momentum. With $m = 0.999$, the key encoder moves only 0.1 percent of the way toward the main encoder each step; its "half-life" is about $\ln 0.5 / \ln 0.999 \approx 693$ steps. That slowness keeps embeddings in the queue comparable even though they were computed at different times.
+
+- **Cross-Batch Memory** (Wang et al., 2020) uses the online encoder's past embeddings directly, relying on slow drift: "feature drift" is small after early training.
+
+Queues give tens of thousands of negatives cheaply; staleness is the cost. Apply logQ correction to queue items too, since they are still drawn from the positive stream.
+
+**Trick 2: gradient caching (GradCache, Gao et al., 2021).** Contrastive loss couples all examples in a batch, so you cannot simply split a batch across micro-batches with ordinary gradient accumulation: each micro-batch would see only its own negatives, so the negatives would change. GradCache works in three steps:
+
+1. Forward all queries and items in chunks *without* building computation graphs; collect embeddings.
+2. Compute the full-batch loss on the embeddings; backprop to get $\partial \mathcal{L} / \partial e$ for every embedding $e$; cache these.
+3. Re-run each chunk's forward *with* the graph and backprop the cached embedding gradients through the encoder, using the chain rule:
+
+$$
+\nabla_\theta \mathcal{L} = \sum_i \frac{\partial \mathcal{L}}{\partial e_i} \frac{\partial e_i}{\partial \theta}
+$$
+
+Here $e_i$ is the embedding of example $i$, $\partial \mathcal{L} / \partial e_i$ is the cached gradient from step 2, and $\partial e_i / \partial \theta$ is what the re-forward in step 3 computes, one chunk at a time.
+
+The result is exact large-batch gradients with the activation memory of one chunk, at the cost of about one extra forward pass. For example, a batch of 4,096 with chunk size 256 is processed as 16 chunks, but the loss still sees 4,095 negatives per query.
+
+The diagram below shows the three passes.
+
+```mermaid
+flowchart TD
+    A[Full batch split into chunks] --> B[Pass 1: forward each chunk, no graph]
+    B --> C[All embeddings, small in memory]
+    C --> D[Pass 2: full-batch loss and embedding gradients]
+    D --> E[Cache gradient per embedding]
+    E --> F[Pass 3: re-forward one chunk with graph]
+    F --> G[Backprop cached gradients into weights]
+    G -->|next chunk| F
+    G --> H[Optimizer step once per full batch]
+```
+
+**Trick 3: data-parallel all-gather.** This is the other standard trick. Each GPU computes its local embeddings, then all-gathers them so every GPU sees a global batch of negatives. With 8 GPUs of 512 pairs each, every query sees $4{,}096 - 1 = 4{,}095$ negatives. Gradient flows only through the local embeddings unless you use a differentiable all-gather.
+
+| Method | Negatives gained | Cost | Main caveat |
+| --- | --- | --- | --- |
+| MoCo queue | Tens of thousands | Momentum encoder, queue memory | Staleness, needs logQ on queue |
+| Cross-Batch Memory | Tens of thousands | Queue memory only | Drift early in training |
+| GradCache | Any batch size, exact | About one extra forward pass | Dropout RNG must be replayed |
+| All-gather | Number of GPUs times local batch | Communication | Gradients only through local part by default |
+
+A sketch of GradCache in PyTorch:
 
 ```python
 import torch
@@ -181,78 +461,296 @@ def gradcache_step(q_enc, d_enc, q_inputs, d_inputs, chunk, tau, optimizer):
 
 (Assumes tensor inputs; with dropout, the RNG state must be replayed in step 3 to keep it exact.)
 
-### Distillation from cross-encoders
+### 9. Distillation from cross-encoders
 
-Cross-encoders are much more accurate but cannot index. Distil their judgments into the bi-encoder:
+**The idea in one sentence.** Train the fast bi-encoder (the student) to imitate the scores of a slow but accurate cross-encoder (the teacher), so it inherits much of the teacher's judgement while staying indexable.
 
-- **Margin-MSE** (Hofstätter et al., 2020): for triples $(q, d^+, d^-)$, match score margins:
+**Building intuition.** Cross-encoders read the query and item together, so they catch negation, constraints and subtle matches. They are much more accurate but cannot index: scoring a query against a billion items would mean a billion forward passes. Distillation is like an apprentice who cannot afford to consult the master on every case, but who studies thousands of the master's graded examples until the apprentice's quick judgements mostly agree. Crucially, the master's grades are richer than "right" or "wrong": they say "this one is very good, this one is partly relevant, this one is off-topic".
 
-$$
-\mathcal{L}_{\text{MarginMSE}} = \left( \left(s_S(q,d^+) - s_S(q,d^-)\right) - \left(s_T(q,d^+) - s_T(q,d^-)\right) \right)^2.
-$$
+The diagram below shows the typical pipeline.
 
-Margins remove the need for the student and teacher scores to share a scale.
+```mermaid
+flowchart LR
+    A[Training queries] --> B[Current retriever mines candidates]
+    B --> C[Cross-encoder teacher scores candidates offline]
+    C --> D[Stored teacher scores]
+    D --> E[Bi-encoder student trained on Margin-MSE or listwise KL]
+    E -->|next round| B
+```
 
-- **Listwise KL**: for a candidate list per query (positives, hard negatives), match the teacher's softmax distribution: $\text{KL}(p_T \,\|\, p_S)$ with temperatures for each. Captures relative preferences among many candidates, including graded "partially relevant" structure that hard labels destroy, and naturally handles false negatives (the teacher gives them high probability).
-
-Teacher scores are computed offline for mined candidates; RocketQAv2 and others train teacher and student jointly. Distillation is generally the single largest quality lever for bi-encoders after hard negatives. In recommendation, the "teacher" is often the production ranker, and the retriever is trained on ranker scores over logged candidate sets (see [Retrieval system architecture](./04_retrieval_system_architecture.md)).
-
-### Tower and feature design
-
-**Asymmetric towers.** Query side runs online per request under tight latency; item side runs offline in batch. So make the item tower large (rich content encoders, many features) and the query tower small, or vice versa when user histories are long but items are simple. In text retrieval, asymmetric models with a small query encoder and large document encoder retain most quality at much lower query latency.
-
-**Feature design, recommendation.**
-
-- User tower: user id embedding (careful: memorises, cold-start), aggregated history (mean pooled or attention-pooled item embeddings of recent engagements, often sharing item embeddings with the item tower), sequence encoders (transformer over last $N$ events), context (time, device, locale, surface), demographics.
-- Item tower: item id embedding (hash buckets for huge catalogues), content embeddings (text, image, video), creator or seller id, category, age, popularity features (carefully; they leak popularity into the embedding), language.
-- **No cross features**: anything requiring both user and item must be either dropped or approximated.
-
-**Pitfalls.** Item id embeddings dominate head items and are untrained for new items; use dropout on id features and content features as a fallback. Popularity features in the item tower can make the embedding norm encode popularity (with inner product scoring), which is a hidden popularity prior. Leakage: features computed after the engagement event.
-
-**Multi-interest users.** A single user vector averages interests; the ANN neighbourhood of an average is often nothing the user wants. Multi-interest models (MIND, ComiRec) produce $K$ user vectors (capsule routing or self-attention), each retrieving separately; training picks the interest vector closest to the target item.
-
-### Embedding dimension and Matryoshka
-
-Dimension trades quality against memory, ANN latency and bandwidth. Typical: 64 to 256 for recommendation, 384 to 1024 for text. Diminishing returns are steep; rank of the useful signal is often low.
-
-**Matryoshka Representation Learning** (Kusupati et al., 2022) trains so that prefixes of the embedding are themselves good embeddings: apply the loss at several prefix lengths $m \in \{32, 64, 128, 256, 768\}$ and sum:
+**Margin-MSE** (Hofstätter et al., 2020). For triples $(q, d^+, d^-)$, match the score margins:
 
 $$
-\mathcal{L}_{\text{MRL}} = \sum_{m \in \mathcal{M}} c_m \, \mathcal{L}\left(f(x)_{1:m}, g(y)_{1:m}\right).
+\mathcal{L}_{\text{MarginMSE}} = \left( \left(s_S(q,d^+) - s_S(q,d^-)\right) - \left(s_T(q,d^+) - s_T(q,d^-)\right) \right)^2
 $$
 
-Uses: a short prefix for coarse ANN search and the full vector for re-scoring; choosing dimension per deployment without retraining; adaptive retrieval cost. Prefixes must be renormalised if using cosine.
+Here $s_S$ is the student (bi-encoder) score, $s_T$ is the teacher (cross-encoder) score, $d^+$ is a positive document and $d^-$ is a negative. Margins remove the need for the student and teacher scores to share a scale: any constant offset per query cancels in the subtraction.
 
-### Anisotropy and collapse
+A worked example. The teacher scores the pair 12 and 6 (margin 6). The student scores them 8 and 3 (margin 5). The loss is $(5 - 6)^2 = 1$. The student's absolute scores are nowhere near the teacher's, and that does not matter; only the gap is matched. If the student had scored them 9 and 3, the loss would be 0.
 
-**Anisotropy**: pretrained transformer embeddings occupy a narrow cone; average cosine between random sentences can be 0.6 or more, so cosine similarity is poorly discriminative (Ethayarajh, 2019). Contrastive fine-tuning fixes it by enforcing uniformity; post-hoc fixes include whitening (mean-centre and apply a PCA whitening transform) and BERT-flow.
+**Listwise KL.** For a candidate list per query (positives and hard negatives), turn the teacher's and the student's scores into softmax distributions, each with its own temperature, and match them:
 
-**Dimensional collapse**: embeddings occupy a low-rank subspace even without full collapse (Jing et al., 2022). Diagnose by the singular value spectrum of a batch of embeddings: rapid decay means wasted dimensions. Causes: strong augmentation-free objectives, too-large temperature, projection heads, too few negatives. **Complete collapse** (all embeddings identical) happens in non-contrastive setups without negatives or with bugs (e.g., all negatives masked). Monitoring: effective rank (exponential of the entropy of normalised singular values), mean pairwise cosine, norm distributions.
+$$
+\text{KL}(p_T \,\|\, p_S) = \sum_i p_T(i) \log \frac{p_T(i)}{p_S(i)}
+$$
 
-### Multilingual and multimodal
+Here $p_T(i)$ and $p_S(i)$ are the teacher's and student's softmax probabilities for candidate $i$ in the list. A worked example over three candidates: with $p_T = (0.7, 0.2, 0.1)$ and $p_S = (0.5, 0.3, 0.2)$, the KL divergence is $0.7 \ln 1.4 + 0.2 \ln 0.667 + 0.1 \ln 0.5 = 0.236 - 0.081 - 0.069 = 0.085$ nats.
 
-**CLIP** (Radford et al., 2021): image and text towers, symmetric InfoNCE over a batch of 32k pairs with learned temperature, trained on 400M pairs. The same recipe underlies product image search, multimodal ads retrieval and video retrieval. Engineering lessons: huge batches matter, data quality and deduplication matter more than architecture, modality gap (image and text embeddings occupy separate cones) persists and affects mixed-modality indexes.
+Listwise KL captures relative preferences among many candidates, including graded "partially relevant" structure that hard labels destroy. It also naturally handles false negatives: the teacher gives a relevant-but-unlabelled document high probability, so the student is not pushed away from it.
 
-Multilingual: start from multilingual encoders (mBERT, XLM-R, LaBSE-style), train with parallel data (translation pairs as positives) to align languages, then task data. Watch for language bias in retrieval (the model prefers same-language documents even when cross-lingual ones are better), and per-language quality on low-resource languages.
+| Loss | Input unit | Needs same scale as teacher | Handles graded relevance | Handles false negatives |
+| --- | --- | --- | --- | --- |
+| Hard-label InfoNCE | One positive, many negatives | Not applicable | No | No |
+| Margin-MSE | Triple | No, only margins | Partly, through margin size | Partly |
+| Listwise KL | Candidate list | No, each side has its own temperature | Yes | Yes |
 
-### Domain adaptation
+**In practice.** Teacher scores are computed offline for mined candidates; RocketQAv2 and others train teacher and student jointly. Distillation is generally the single largest quality lever for bi-encoders after hard negatives. In recommendation, the "teacher" is often the production ranker, and the retriever is trained on ranker scores over logged candidate sets (see [Retrieval system architecture](./04_retrieval_system_architecture.md)). This also aligns retrieval with what the ranker will later prefer.
 
-Pretrained dense retrievers degrade out of domain (BEIR showed many falling below BM25). Options, in rough order of cost: continued pretraining on in-domain text with contrastive objectives (Contriever-style cropping), synthetic query generation (GPL: generate queries with T5 or an LLM, mine negatives, label with a cross-encoder margin; InPars and Promptagator use LLMs to generate queries), fine-tuning on in-domain labels, and hybrid with BM25 as a robust fallback. LLM-generated synthetic data is now the dominant practical approach when labels are scarce, with filtering (round-trip consistency: does the generated query retrieve its source document?) as the quality gate.
+### 10. Tower and feature design
 
-### Embedding versioning and backfill
+**The idea in one sentence.** The two towers run under very different budgets and can only use features from their own side, so good design puts capacity where it is cheap and works around the lack of cross features.
 
-Each model version defines an incompatible space. Upgrading means re-encoding every item (backfill) and swapping the index atomically along with the query tower. Costs:
+**Building intuition.** The item tower runs offline, in batch, once per item per model version, so it can afford to be big and slow. The query tower runs online, per request, under a latency budget of a few milliseconds. A worked comparison: if the item tower takes 20 ms per item on a GPU, encoding 10 million items is about 56 GPU-hours, paid once. If the query tower took 20 ms, every one of millions of daily requests would pay it. So it often pays to move capacity to the offline side.
 
-- **Compute**: 1B items through a 100M-parameter text encoder at ~5,000 items per second per GPU is $2 \times 10^5$ GPU-seconds, about 56 GPU-hours; with a 1B-parameter encoder or long documents, 10 to 100x that.
-- **Index build**: hours for billion-scale graph indexes.
-- **Dual serving**: during migration, two indexes and two query towers live side by side (2x memory).
-- **Downstream consumers**: rankers using retrieval embeddings as features, clustering, analytics, other teams' models trained on these embeddings. Each must be retrained or fed compatible embeddings. This is often the dominant cost.
+**Asymmetric towers.** Make the item tower large (rich content encoders, many features) and the query tower small, or vice versa when user histories are long but items are simple. In text retrieval, asymmetric models with a small query encoder and a large document encoder retain most quality at much lower query latency.
 
-Mitigations: backward-compatible training (train the new model with a loss that aligns new query embeddings to old item embeddings so partial backfill works, as in "backward compatible representation learning", Shen et al., 2020), learned transformation between versions (a linear map from old to new space for stale items, usually lossy), incremental backfill prioritised by traffic, and a release cadence that batches upgrades.
+**Feature design for recommendation.**
 
-### Evaluation
+| Tower | Feature | Notes |
+| --- | --- | --- |
+| User | User id embedding | Careful: memorises, and has a cold-start problem for new users |
+| User | Aggregated history | Mean-pooled or attention-pooled item embeddings of recent engagements, often sharing item embeddings with the item tower |
+| User | Sequence encoders | A transformer over the last $N$ events |
+| User | Context | Time, device, locale, surface |
+| User | Demographics | Where available and permitted |
+| Item | Item id embedding | Hash buckets for huge catalogues |
+| Item | Content embeddings | Text, image, video |
+| Item | Creator or seller id, category, age, language | Generalise across items |
+| Item | Popularity features | Use carefully; they leak popularity into the embedding |
 
-Offline: Recall@K and MRR on held-out positives; recall against the downstream ranker; slice by popularity bucket (head vs tail), freshness, query class, language. Watch for temporal leakage: split by time, not randomly. For recommendation, beware that held-out engagements are exposure-biased (see [Retrieval system architecture](./04_retrieval_system_architecture.md)). Check embedding health: effective rank, norm distributions, popularity correlation of scores. Evaluate through the ANN index, not only with exact search: a model that wins with brute force can lose after quantisation if its space is less ANN-friendly. Online: A/B as a candidate source, with source-level diagnostics. More in [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md).
+**No cross features.** Anything requiring both user and item must be either dropped or approximated. "Has this user bought from this seller before?" cannot be a two-tower feature. One approximation is to put the user's seller history into the user tower and the seller id into the item tower and hope the dot product learns the match; the exact signal belongs in the ranker.
+
+**Pitfalls.**
+
+- **Id embeddings dominate head items and are untrained for new items.** A new item's id embedding is random noise. Use dropout on id features during training, so the model learns to rely on content features as a fallback.
+- **Hidden popularity prior.** Popularity features in the item tower can make the embedding norm encode popularity (with inner-product scoring), which is a hidden popularity prior (compare Sections 4 and 6).
+- **Leakage.** Features computed after the engagement event, such as an item's click count that already includes the click being predicted, make offline metrics look great and then fail online.
+
+**Multi-interest users.** A single user vector averages interests, and the ANN neighbourhood of an average is often nothing the user wants. A worked example: a user who loves cooking, $(1, 0)$, and hiking, $(0, 1)$, gets an average vector pointing at $(0.707, 0.707)$ after normalisation. Its nearest neighbours might be "camping cookware", which is neither interest. Multi-interest models (MIND, ComiRec) produce $K$ user vectors, using capsule routing or self-attention over the history, and each vector retrieves separately. During training, the model picks the interest vector closest to the target item and applies the loss through it.
+
+The diagram below contrasts a single averaged vector with multi-interest retrieval.
+
+```mermaid
+flowchart LR
+    subgraph SingleVector
+        H1[History: cooking and hiking] --> U1[One averaged user vector]
+        U1 --> R1[Neighbours of the average: neither interest]
+    end
+    subgraph MultiInterest
+        H2[History: cooking and hiking] --> U2[Interest vector 1: cooking]
+        H2 --> U3[Interest vector 2: hiking]
+        U2 --> R2[Cooking candidates]
+        U3 --> R3[Hiking candidates]
+        R2 --> M[Merged candidate set]
+        R3 --> M
+    end
+```
+
+### 11. Embedding dimension and Matryoshka
+
+**The idea in one sentence.** Embedding dimension trades quality against memory, ANN latency and bandwidth, and Matryoshka training lets one model serve many dimensions by making every prefix of the vector a usable embedding.
+
+**Building intuition.** Memory scales linearly with dimension. A worked example: 1 billion items at 768 dimensions in float32 (4 bytes per number) take $10^9 \times 768 \times 4 = 3.07$ TB. At 64 dimensions they take 256 GB. That twelve-fold difference decides how many machines the index needs and how fast each ANN query runs.
+
+**Typical choices.** Dimension trades quality against memory, ANN latency and bandwidth. Typical values are 64 to 256 for recommendation and 384 to 1024 for text. Diminishing returns are steep: the rank of the useful signal is often low, so going from 256 to 1024 dimensions frequently buys little.
+
+**Matryoshka Representation Learning** (Kusupati et al., 2022), named after Russian nesting dolls, trains so that prefixes of the embedding are themselves good embeddings. Apply the loss at several prefix lengths $m \in \{32, 64, 128, 256, 768\}$ and sum:
+
+$$
+\mathcal{L}_{\text{MRL}} = \sum_{m \in \mathcal{M}} c_m \, \mathcal{L}\left(f(x)_{1:m}, g(y)_{1:m}\right)
+$$
+
+Here $\mathcal{M}$ is the set of prefix lengths, $c_m$ is a weight for each length, $\mathcal{L}$ is the usual contrastive loss, and $f(x)_{1:m}$ means the first $m$ coordinates of the query embedding (likewise for the item). Because the short prefixes are trained directly, the model learns to pack the most important information into the first coordinates.
+
+**Uses.**
+
+- **Two-stage search.** Use a short prefix for coarse ANN search and the full vector for re-scoring the shortlist.
+- **Per-deployment dimension.** Choose dimension per deployment (for example a small mobile index and a large server index) without retraining.
+- **Adaptive retrieval cost.** Spend more dimensions only where needed.
+
+**A common confusion.** Prefixes must be renormalised if using cosine. The first 64 coordinates of a unit-length 768-dimensional vector have length less than 1, so comparing raw prefixes with a dot product is not cosine similarity.
+
+The diagram below shows the two-stage use.
+
+```mermaid
+flowchart LR
+    A[Query embedding, full length] --> B[Take first 64 dims, renormalise]
+    B --> C[Coarse ANN search on 64-dim index]
+    C --> D[Shortlist of candidates]
+    A --> E[Full 768-dim re-scoring]
+    D --> E
+    E --> F[Final top K]
+```
+
+### 12. Anisotropy and collapse
+
+**The idea in one sentence.** An embedding space can fail by bunching all vectors into a narrow cone (anisotropy), by using only a few of its dimensions (dimensional collapse), or by mapping everything to one point (complete collapse), and each has a clear diagnostic.
+
+**Building intuition.** Imagine a city map where every building is drawn inside one small neighbourhood. Distances still exist, but they are all tiny, so "nearest" is barely meaningful. That is anisotropy. Now imagine a 3D map where everything lies on a flat sheet: the third dimension is wasted. That is dimensional collapse.
+
+**Anisotropy.** Pretrained transformer embeddings occupy a narrow cone; the average cosine between random sentences can be 0.6 or more, so cosine similarity is poorly discriminative (Ethayarajh, 2019). If unrelated sentences score 0.6 and related ones score 0.75, a threshold or ranking has little room to work. Contrastive fine-tuning fixes it by enforcing uniformity (Section 6). Post-hoc fixes include:
+
+- **Whitening**: mean-centre the embeddings and apply a PCA whitening transform, which rotates and rescales them so every direction has equal variance.
+- **BERT-flow**: learn an invertible mapping to an isotropic Gaussian space.
+
+**Dimensional collapse.** Embeddings occupy a low-rank subspace even without full collapse (Jing et al., 2022). Diagnose by the singular value spectrum of a batch of embeddings: rapid decay means wasted dimensions. Causes include strong augmentation-free objectives, too-large temperature, projection heads and too few negatives.
+
+**Complete collapse.** All embeddings become identical. This happens in non-contrastive setups without negatives, or with bugs, for example when all negatives are accidentally masked so the loss only rewards alignment.
+
+**Monitoring.** Track effective rank, mean pairwise cosine and norm distributions. Effective rank is the exponential of the entropy of the normalised singular values:
+
+$$
+\text{erank} = \exp\left(-\sum_k p_k \log p_k\right), \qquad p_k = \frac{\sigma_k}{\sum_j \sigma_j}
+$$
+
+Here $\sigma_k$ is the $k$-th singular value of the batch embedding matrix and $p_k$ is its share of the total. A worked example with four dimensions: singular values $(4, 2, 1, 1)$ give $p = (0.5, 0.25, 0.125, 0.125)$. The entropy is $0.5 \ln 2 + 0.25 \ln 4 + 2 \times 0.125 \ln 8 = 0.347 + 0.347 + 0.520 = 1.213$, so the effective rank is $e^{1.213} \approx 3.36$ out of 4. Equal singular values would give exactly 4; one dominant value would push it toward 1.
+
+| Failure | Symptom | Diagnostic | Typical fix |
+| --- | --- | --- | --- |
+| Anisotropy | High cosine between random pairs | Mean pairwise cosine | Contrastive fine-tuning, whitening, BERT-flow |
+| Dimensional collapse | Many near-zero singular values | Singular spectrum, effective rank | More negatives, smaller temperature, revisit projection head |
+| Complete collapse | All embeddings identical | Effective rank near 1, cosine near 1 | Check negatives and masking for bugs |
+
+### 13. Multilingual and multimodal
+
+**The idea in one sentence.** The same two-tower contrastive recipe works across languages and across modalities such as images and text, as long as you train on paired data that links the two sides.
+
+**Building intuition.** To build image search, you need a picture of a red sneaker and the phrase "red sneaker" to land near each other, even though one tower reads pixels and the other reads words. Contrastive training on millions of image-caption pairs does exactly this: each pair is a positive, and every other caption in the batch is a negative for that image.
+
+**CLIP** (Radford et al., 2021) uses an image tower and a text tower, trained with symmetric InfoNCE (Section 3) over a batch of 32k pairs with a learned temperature (Section 6), on 400M pairs. With 32,768 pairs per batch, each image sees 32,767 negative captions and each caption sees 32,767 negative images. The same recipe underlies product image search, multimodal ads retrieval and video retrieval.
+
+Engineering lessons from CLIP:
+
+- **Huge batches matter**, because they supply many negatives (Sections 2 and 8).
+- **Data quality and deduplication matter more than architecture.**
+- **The modality gap persists.** Image and text embeddings occupy separate cones, which affects mixed-modality indexes: if you put image and text vectors in one index, a text query may prefer any text item over a perfectly matching image.
+
+**Multilingual.** Start from multilingual encoders (mBERT, XLM-R, LaBSE-style), train with parallel data (translation pairs as positives) to align languages, then train on task data. Watch for:
+
+- **Language bias in retrieval.** The model prefers same-language documents even when cross-lingual ones are better.
+- **Per-language quality on low-resource languages.** An aggregate metric can hide a language that performs badly; report per-language slices.
+
+The diagram below shows the multilingual training sequence.
+
+```mermaid
+flowchart LR
+    A[Multilingual pretrained encoder] --> B[Align with translation pairs as positives]
+    B --> C[Fine-tune on task data]
+    C --> D[Evaluate per language]
+    D -->|language bias or weak low-resource slice| B
+```
+
+### 14. Domain adaptation
+
+**The idea in one sentence.** Dense retrievers trained on one domain often degrade on another, and the fixes range from cheap continued pretraining to LLM-generated training data, with BM25 as a robust safety net.
+
+**Building intuition.** A retriever trained on web search questions has learned what "relevant" looks like for web pages. Point it at legal contracts or medical notes and the vocabulary, document length and notion of relevance all change. Lexical methods like BM25 only count word overlap, so they degrade less. This is why BEIR, a benchmark spanning many domains, showed many pretrained dense retrievers falling below BM25 out of domain.
+
+**Options, in rough order of cost.**
+
+| Option | What it does | Needs |
+| --- | --- | --- |
+| Continued contrastive pretraining | Contriever-style cropping: two random spans of the same in-domain document form a positive pair | Unlabelled in-domain text |
+| Synthetic query generation | GPL: generate queries with T5 or an LLM, mine negatives, label with a cross-encoder margin. InPars and Promptagator use LLMs to generate queries | In-domain documents, a generator, optionally a cross-encoder |
+| Fine-tuning on in-domain labels | Standard supervised training | Labelled query-document pairs |
+| Hybrid with BM25 | Combine dense and lexical results as a robust fallback | A lexical index, see [Chapter 5](./05_lexical_and_learned_sparse_retrieval.md) |
+
+**LLM-generated data is the dominant practical approach when labels are scarce.** The quality gate is filtering, especially round-trip consistency: does the generated query retrieve its source document? A worked example: an LLM reads a document about refund policies and writes the query "how long do I have to return an item". If the current retriever, given that query, ranks the source document in its top few results, the pair is kept; if not, the query is probably vague or off-topic and is dropped.
+
+The diagram below shows the synthetic data pipeline with its filter.
+
+```mermaid
+flowchart LR
+    A[In-domain documents] --> B[LLM or T5 generates queries]
+    B --> C[Round-trip filter: does query retrieve its source]
+    C -->|no| X[Discard]
+    C -->|yes| D[Mine hard negatives]
+    D --> E[Cross-encoder labels margins]
+    E --> F[Fine-tune bi-encoder]
+```
+
+### 15. Embedding versioning and backfill
+
+**The idea in one sentence.** Every new model version defines its own embedding space, incompatible with the last, so upgrading means re-encoding the whole corpus, rebuilding the index and updating everything downstream that consumed the old vectors.
+
+**Building intuition.** Coordinates from two different maps cannot be mixed: "3 km north of the station" means nothing on a map drawn around a different station. A query vector from model version 2 compared with item vectors from version 1 produces scores that are essentially noise. So the query tower and the item index must always come from the same version, and switching versions must happen atomically.
+
+**What an upgrade involves.** Each model version defines an incompatible space. Upgrading means re-encoding every item (backfill) and swapping the index atomically along with the query tower. The diagram below shows the migration.
+
+```mermaid
+flowchart TD
+    A[New model version trained] --> B[Backfill: re-encode every item]
+    B --> C[Build new ANN index]
+    C --> D[Dual serving: old and new index plus both query towers]
+    D --> E[Atomic switch of query tower and index together]
+    E --> F[Retrain or migrate downstream consumers]
+    F --> G[Retire old index]
+```
+
+**Costs.**
+
+- **Compute.** 1B items through a 100M-parameter text encoder at about 5,000 items per second per GPU is $10^9 / 5{,}000 = 2 \times 10^5$ GPU-seconds, about 56 GPU-hours. With a 1B-parameter encoder or long documents, it is 10 to 100x that, so 560 to 5,600 GPU-hours.
+- **Index build.** Hours for billion-scale graph indexes.
+- **Dual serving.** During migration, two indexes and two query towers live side by side, which means 2x memory.
+- **Downstream consumers.** Rankers using retrieval embeddings as features, clustering, analytics, and other teams' models trained on these embeddings. Each must be retrained or fed compatible embeddings. This is often the dominant cost, because it requires coordination across teams rather than just GPUs.
+
+**Mitigations.**
+
+| Mitigation | How it works | Trade-off |
+| --- | --- | --- |
+| Backward-compatible training | Train the new model with a loss that aligns new query embeddings to old item embeddings, so partial backfill works ("backward compatible representation learning", Shen et al., 2020) | Constrains the new model toward the old space |
+| Learned transformation between versions | A linear map from old to new space for stale items | Usually lossy |
+| Incremental backfill prioritised by traffic | Re-encode the most-served items first | Long tail stays on stale or mapped vectors for a while |
+| Release cadence that batches upgrades | Upgrade less often, with bigger jumps | Slower to ship improvements |
+
+### 16. Evaluation
+
+**The idea in one sentence.** Evaluate a retriever on held-out positives through the real ANN index, sliced by the segments that matter, with time-based splits, and then confirm online as a candidate source.
+
+**Building intuition.** A retriever's job is to get the right item into the candidate set; the ranker does the rest. So the headline offline question is "how often is the right item in the top $K$?" A worked example: over 1,000 test queries with one positive each, the positive appears in the top 100 for 870 queries, so Recall@100 is $870 / 1{,}000 = 0.87$. For Mean Reciprocal Rank (MRR), the average of $1 / \text{rank of the first positive}$: if three queries have their positive at ranks 1, 4 and not retrieved, MRR is $(1 + 0.25 + 0) / 3 = 0.417$.
+
+**Offline checklist.**
+
+- **Metrics.** Recall@K and MRR on held-out positives; recall against the downstream ranker (does retrieval contain what the ranker would have put on top?).
+- **Slices.** By popularity bucket (head vs tail), freshness, query class and language.
+- **Temporal leakage.** Split by time, not randomly; a random split lets the model see the future.
+- **Exposure bias.** For recommendation, beware that held-out engagements are exposure-biased: users could only engage with what an earlier system showed them (see [Retrieval system architecture](./04_retrieval_system_architecture.md)).
+- **Embedding health.** Effective rank, norm distributions, and popularity correlation of scores (Sections 6 and 12).
+- **Evaluate through the ANN index**, not only with exact search. A model that wins with brute force can lose after quantisation if its space is less ANN-friendly.
+
+**Online.** A/B test the retriever as a candidate source, with source-level diagnostics: how many of its candidates survive ranking, how many get engagement, and how much it overlaps with other sources. More in [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md).
+
+The diagram below shows the evaluation funnel.
+
+```mermaid
+flowchart LR
+    A[Time-based held-out split] --> B[Exact search metrics]
+    B --> C[Metrics through ANN index]
+    C --> D[Slices: popularity, freshness, query class, language]
+    D --> E[Embedding health checks]
+    E --> F[Online A/B as candidate source]
+```
+
+### Key takeaways
+
+- A bi-encoder factorises the score into query and item vectors, which makes billion-item retrieval possible but gives up early interaction; cross-encoders and distillation recover some of it.
+- Training is a sampled softmax (InfoNCE): each negative's gradient equals its probability, so hard negatives carry the signal and false negatives do the most damage.
+- In-batch negatives are free but popularity-biased; logQ correction recovers the true conditional, its absence yields PMI-like scores, and which you want is a product decision. Mixed uniform negatives calibrate the long tail of the index.
+- Temperature controls focus on hard negatives and the uniformity of the space; unnormalised embeddings let norms smuggle in popularity.
+- More negatives come cheaply from queues, GradCache and all-gather; distillation from a cross-encoder or production ranker is usually the largest lever after hard negatives.
+- Design towers for their budgets: big offline item tower, lean online query tower, no cross features, id dropout for cold start, and multi-interest vectors for diverse users.
+- Monitor the space (effective rank, mean cosine, norms), use Matryoshka for flexible dimension, and plan for backfill: downstream consumers are often the dominant upgrade cost.
+- Evaluate with time-based splits, through the real ANN index, sliced by popularity, freshness, query class and language, then confirm online.
 
 ## Question bank
 

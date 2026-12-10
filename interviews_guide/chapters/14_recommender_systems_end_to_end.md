@@ -29,7 +29,15 @@ This chapter is deliberately broad because the job is broad. You must be able to
 
 ## Primer: what you must own
 
-### The funnel and why each stage exists
+This primer walks through a production recommender system from end to end: the multi-stage funnel, the classic and neural models that generate and rank candidates, the re-ranking layer that shapes the final slate, and the surrounding machinery of exploration, cold start, bias correction, long-term optimisation, real-time features, evaluation, marketplace health and integrity. It follows the order in which a request flows through the system, then moves to the cross-cutting concerns that decide whether the system stays healthy over months. Each section opens with the core idea in one sentence, builds intuition with a small worked example, and only then introduces formulas, with every symbol defined where it appears.
+
+### 1. The funnel and why each stage exists
+
+**The idea in one sentence.** A recommender is a funnel of progressively more expensive models, because you cannot afford to score billions of items with your best model in a fraction of a second, and because each stage optimises a different goal.
+
+**Building intuition.** Think of hiring for a job with 10,000 applicants. A recruiter skims CVs for keywords (cheap, high recall), a phone screen narrows the pool to a few dozen (moderate cost), on-site interviews pick the best handful (expensive, precise), and finally a hiring committee checks that the team as a whole is balanced (a property of the group, not of any one person). A recommender does the same thing with items.
+
+The diagram below shows the full request path, including the logging loop that feeds the next generation of models.
 
 ```mermaid
 flowchart LR
@@ -44,167 +52,784 @@ flowchart LR
   H --> E
 ```
 
-The stages exist because of a compute budget per request (often 50-200 ms end to end, a few GFLOPs per candidate at the heavy ranker) and because different stages optimize different things. Candidate generation optimizes *recall of what the ranker would like*; ranking optimizes *pointwise or listwise expected value*; re-ranking optimizes *slate-level properties* that are not decomposable per item (diversity, calibration, business rules, integrity). The thing nobody tells you is that the most common source of lost quality is not any single model but **stage misalignment**: a retrieval model trained on clicks feeding a ranker trained on watch time, so retrieval systematically surfaces clickbait the ranker then demotes, wasting the candidate budget.
+**A worked example of the compute budget.** A typical request has a budget of 50-200 ms end to end, and the heavy ranker can cost a few GFLOPs per candidate. Suppose it costs 1 GFLOP per candidate and the corpus has 1 billion items. Scoring everything would take $10^9 \times 10^9 = 10^{18}$ FLOPs, which is about 10,000 seconds on an accelerator doing $10^{14}$ FLOPs per second. Scoring 300 candidates takes $3 \times 10^{11}$ FLOPs, about 3 ms on the same hardware. The funnel is what turns an impossible request into a cheap one: cheap models shrink 1 billion items to a few thousand, a light pre-ranker shrinks those to a few hundred, and only those reach the heavy ranker.
 
-### Collaborative filtering
+**Each stage optimises something different.**
 
-**Item-item.** Similarity between items $i,j$ from co-interaction, e.g. cosine over user vectors or adjusted cosine (subtract user mean). Score for user $u$ and candidate $j$:
+| Stage | What it optimises | Typical size out |
+| --- | --- | --- |
+| Candidate generation | Recall of what the ranker would like | 1k-10k after merge |
+| Pre-rank | Cheap approximation of the ranker | a few hundred |
+| Ranking | Pointwise or listwise expected value per item | 100s scored |
+| Re-ranking | Slate-level properties: diversity, calibration, business rules, integrity | the final slate |
+
+Re-ranking exists as its own stage because its goals are *not decomposable per item*. Whether a slate is diverse depends on all the items together, so no per-item score can capture it.
+
+**A common confusion: where quality is actually lost.** The thing nobody tells you is that the most common source of lost quality is not any single model but **stage misalignment**. Imagine a retrieval model trained on clicks feeding a ranker trained on watch time. Retrieval systematically surfaces clickbait (high click rate, short watch), the ranker correctly demotes it, and the slots in the candidate budget that clickbait occupied are wasted. Every stage looks fine in isolation; the system as a whole underperforms.
+
+```mermaid
+flowchart LR
+    A[Retrieval trained on clicks] --> B[Surfaces clickbait candidates]
+    B --> C[Ranker trained on watch time]
+    C --> D[Demotes clickbait]
+    D --> E[Candidate budget wasted]
+    E --> F[Fewer good items reach the slate]
+```
+
+**Why it matters in practice.** When a system underperforms, check alignment between stages before tuning any single model: are the stages trained on compatible objectives, and does retrieval recall what the ranker actually wants?
+
+### 2. Collaborative filtering: item-item neighbours
+
+**The idea in one sentence.** Item-item collaborative filtering recommends items that are similar to what you already engaged with, where "similar" means "engaged with by the same people".
+
+**Building intuition.** If many people who watched film X also watched film Y, then X and Y are neighbours, even if they share no genre or actor. To score a candidate $j$ for a user, look at the items the user already rated, and take an average of their ratings weighted by how similar each one is to $j$.
+
+**A small worked example.** A user rated item $i_1$ with 5 stars and item $i_2$ with 3 stars. The candidate $j$ has similarity $s_{1j} = 0.8$ to $i_1$ and $s_{2j} = 0.2$ to $i_2$. The predicted score is
+
+$$
+\hat r_{uj} = \frac{0.8 \times 5 + 0.2 \times 3}{0.8 + 0.2} = \frac{4.6}{1.0} = 4.6
+$$
+
+The candidate inherits mostly from $i_1$ because it is much more similar to it.
+
+**The formula.** Similarity between items $i,j$ comes from co-interaction, for example cosine similarity over their user vectors (the columns of the user-item matrix), or adjusted cosine, which first subtracts each user's mean rating so that generous and harsh raters are comparable. The score for user $u$ and candidate $j$ is
 
 $$
 \hat r_{uj} = \frac{\sum_{i \in N(u)} s_{ij} \, r_{ui}}{\sum_{i \in N(u)} |s_{ij}|}
 $$
 
-It survived two decades because it is explainable ("because you watched X"), cheap to serve (precomputed neighbor lists), stable (item-item relations change slower than user tastes), and degrades gracefully. Its weakness is popularity domination: raw co-occurrence counts are dominated by head items, so production systems normalize (cosine, Jaccard, or pointwise mutual information style $\log \frac{P(i,j)}{P(i)P(j)}$ with shrinkage on low counts).
+Here $N(u)$ is the set of items user $u$ has interacted with (often restricted to those that are neighbours of $j$), $s_{ij}$ is the similarity between item $i$ and candidate $j$, and $r_{ui}$ is the user's rating or engagement with $i$. The denominator normalises by total similarity so the result stays on the rating scale.
 
-**Matrix factorization (explicit).** Minimize over observed entries
+**Why it has survived two decades.**
+
+- **Explainable:** "because you watched X" is a natural explanation.
+- **Cheap to serve:** neighbour lists are precomputed offline, so serving is a lookup.
+- **Stable:** item-item relations change slower than user tastes, so lists stay valid for a long time.
+- **Degrades gracefully:** if one neighbour list is poor, the others still contribute.
+
+**Its weakness: popularity domination.** Raw co-occurrence counts are dominated by head items. A blockbuster co-occurs with almost everything simply because almost everyone watched it. Production systems therefore normalise: cosine, Jaccard (overlap divided by union), or a pointwise mutual information style score
+
+$$
+\mathrm{PMI}(i,j) = \log \frac{P(i,j)}{P(i)P(j)}
+$$
+
+Here $P(i)$ and $P(j)$ are the fractions of users who engaged with each item, and $P(i,j)$ is the fraction who engaged with both. PMI asks "do these co-occur more than chance would predict?" For example, if $P(i) = P(j) = 0.1$ and $P(i,j) = 0.05$, chance predicts $0.01$, so $\mathrm{PMI} = \log 5 \approx 1.61$: a strong association. PMI is noisy for rare items (one shared user can produce a huge ratio), so it is combined with **shrinkage on low counts**, which pulls scores built from few observations toward zero.
+
+### 3. Matrix factorisation for explicit ratings
+
+**The idea in one sentence.** Matrix factorisation explains each rating as a global average, plus a user bias, plus an item bias, plus the dot product of a short user vector and a short item vector, all learned from the observed ratings.
+
+**Building intuition.** Picture the user-item rating matrix: millions of rows, millions of columns, almost all empty. Matrix factorisation assumes the matrix is roughly low rank: a handful of hidden "taste dimensions" (say, how much a film is action versus romance) explain most of it. Each user gets a vector $p_u$ of tastes; each item gets a vector $q_i$ of traits; their dot product says how well they match.
+
+But much of a rating has nothing to do with matching. Some users rate everything high; some films are rated well by everyone. Biases capture this.
+
+**A small worked example.** Suppose the global mean is $\mu = 3.5$, this user rates half a star above average ($b_u = +0.5$), this film is rated slightly below average ($b_i = -0.3$), and the taste match is $p_u^\top q_i = 0.4$. The prediction is $3.5 + 0.5 - 0.3 + 0.4 = 4.1$ stars. Notice that the biases moved the prediction by 0.2 net, and the personalised part by 0.4; on real data the bias part is often a large fraction of what can be explained.
+
+**The objective.** Minimise over observed entries
 
 $$
 \min_{P,Q} \sum_{(u,i)\in \Omega} (r_{ui} - \mu - b_u - b_i - p_u^\top q_i)^2 + \lambda(\|p_u\|^2 + \|q_i\|^2 + b_u^2 + b_i^2)
 $$
 
-The biases matter more than people expect; on Netflix-prize-style data, biases alone recover a large fraction of the gain over the global mean.
+Here $\Omega$ is the set of observed (user, item) pairs, $r_{ui}$ is the observed rating, $\mu$ is the global mean rating, $b_u$ and $b_i$ are the user and item biases, $p_u$ and $q_i$ are the user and item latent vectors (the rows of matrices $P$ and $Q$), and $\lambda$ is the regularisation strength that keeps parameters small to avoid overfitting sparse users and items.
 
-**Implicit ALS (Hu, Koren, Volinsky, 2008).** With implicit feedback, there are no negative labels, only counts $r_{ui} \ge 0$. Define preference $p_{ui} = \mathbb{1}[r_{ui} > 0]$ and confidence $c_{ui} = 1 + \alpha r_{ui}$ (or $1 + \alpha \log(1 + r_{ui}/\epsilon)$). Loss over **all** user-item pairs:
+**Why it matters in practice.** The biases matter more than people expect; on Netflix-prize-style data, biases alone recover a large fraction of the gain over the global mean. Always fit a bias-only baseline first. If a complex model barely beats it, the personalised part is not earning its cost.
+
+### 4. Implicit feedback: weighted ALS and BPR
+
+**The idea in one sentence.** With implicit feedback (clicks, plays, purchases) you never see explicit dislikes, so implicit ALS treats every user-item pair as a weak preference signal with a confidence that grows with engagement, and solves it efficiently by alternating closed-form least-squares steps.
+
+**Building intuition.** If a user played a song 30 times, they probably like it. If they never played it, they might dislike it, or they might simply never have seen it. Implicit ALS (Hu, Koren, Volinsky, 2008) handles this by saying: "every unobserved pair is a probable 0, but with low confidence; every observed pair is a 1, with confidence that grows with the count."
+
+**The model.** With implicit feedback there are no negative labels, only counts $r_{ui} \ge 0$. Define the preference and the confidence:
+
+$$
+p_{ui} = \mathbb{1}[r_{ui} > 0], \qquad c_{ui} = 1 + \alpha r_{ui}
+$$
+
+Here $p_{ui}$ is 1 if the user engaged with the item at all and 0 otherwise, $c_{ui}$ is how much we trust that label, and $\alpha$ controls how fast confidence grows with the count. A log variant, $c_{ui} = 1 + \alpha \log(1 + r_{ui}/\epsilon)$ with a scale constant $\epsilon$, stops heavy counts from dominating. For example, with $\alpha = 40$, a user who played a song 3 times gets $c = 1 + 40 \times 3 = 121$, while an unplayed song gets $c = 1$: the observed 1 counts 121 times as much as the inferred 0.
+
+The loss runs over **all** user-item pairs, not just observed ones:
 
 $$
 L = \sum_{u,i} c_{ui} (p_{ui} - x_u^\top y_i)^2 + \lambda \Big(\sum_u \|x_u\|^2 + \sum_i \|y_i\|^2\Big)
 $$
 
-Fix $Y$; the problem in $x_u$ is weighted least squares with $C^u = \mathrm{diag}(c_{u\cdot})$:
+Here $x_u$ is the user vector, $y_i$ is the item vector, both of dimension $f$, and $\lambda$ is the regularisation strength.
+
+**Alternating least squares, step by step.** The loss is not convex in $x$ and $y$ jointly, but if you fix all item vectors $Y$, the problem for each user is an ordinary weighted least squares with a closed-form solution. Writing $C^u = \mathrm{diag}(c_{u\cdot})$ for the diagonal matrix of the user's confidences and $p(u)$ for the user's preference vector over all items:
 
 $$
 x_u = (Y^\top C^u Y + \lambda I)^{-1} Y^\top C^u p(u)
 $$
 
-The trick that makes it scale: $Y^\top C^u Y = Y^\top Y + Y^\top (C^u - I) Y$. $Y^\top Y$ is computed once per sweep ($O(n f^2)$); $C^u - I$ is nonzero only on the $n_u$ items the user touched, so each user costs $O(f^2 n_u + f^3)$. Total per sweep $O(f^2 \mathcal{N} + f^3 (m+n))$ with $\mathcal{N}$ the number of nonzeros. Linear in data, embarrassingly parallel over users then items. This is why implicit ALS is still a strong baseline and why every candidate should be able to derive it.
+Then fix the users and solve for each item the same way, and repeat. Each half-step can only lower the loss.
 
-**BPR (Rendle et al., 2009)** instead optimizes pairwise ranking: $\max \sum \log \sigma(\hat x_{ui} - \hat x_{uj})$ over observed $i$, sampled unobserved $j$. It is the conceptual ancestor of in-batch negative sampling in two-tower models.
+```mermaid
+flowchart LR
+    A[Initialise user and item vectors] --> B[Precompute Y transpose Y once]
+    B --> C[Solve each user in parallel]
+    C --> D[Precompute X transpose X once]
+    D --> E[Solve each item in parallel]
+    E -->|repeat sweeps| B
+```
 
-### Candidate generation
+**The trick that makes it scale.** Naively, $Y^\top C^u Y$ touches every item for every user, which is hopeless when there are millions of items. But split it:
 
-**YouTube DNN (Covington, Adams, Sargin, 2016).** Frames candidate generation as extreme multiclass classification: predict the next watched video among millions, $P(w_t = i \mid U, C) = \frac{e^{v_i^\top u}}{\sum_j e^{v_j^\top u}}$, trained with sampled softmax, served by nearest neighbor search on $u$. Lessons still quoted in interviews: (1) predict the *next* watch rather than a held-out random watch, to avoid leaking the future; (2) add "example age" as a feature during training and set it to zero at serving, to model freshness preference without the model learning the training window's time skew; (3) cap training examples per user so heavy users do not dominate the loss.
+$$
+Y^\top C^u Y = Y^\top Y + Y^\top (C^u - I) Y
+$$
 
-**Two-tower with logQ correction (Yi et al., 2019, *Sampling-Bias-Corrected Neural Modeling for Large Corpus Item Recommendations*).** In-batch negatives sample items proportionally to their frequency $Q(j)$, so popular items are over-penalized as negatives. Correct the logits:
+$Y^\top Y$ is the same for every user, so it is computed once per sweep at cost $O(n f^2)$, where $n$ is the number of items. $C^u - I$ is nonzero only on the $n_u$ items the user touched, because unobserved pairs have $c_{ui} = 1$. So each user costs $O(f^2 n_u + f^3)$: building the sparse correction plus inverting an $f \times f$ matrix. Total per sweep is $O(f^2 \mathcal{N} + f^3 (m+n))$, with $\mathcal{N}$ the number of nonzeros and $m$ the number of users.
+
+To make that concrete: with $f = 64$ and a user who touched $n_u = 50$ items, the per-user cost is about $64^2 \times 50 \approx 205{,}000$ plus $64^3 \approx 262{,}000$ operations. The naive version with $n = 1{,}000{,}000$ items would cost about $64^2 \times 10^6 \approx 4 \times 10^9$ per user.
+
+**Why it matters in practice.** The cost is linear in data and embarrassingly parallel over users, then over items. This is why implicit ALS is still a strong baseline and why every candidate should be able to derive it.
+
+**BPR: learning to rank pairs instead.** BPR (Rendle et al., 2009) instead optimises pairwise ranking. For each user, take an observed item $i$ and a sampled unobserved item $j$, and push the score of $i$ above $j$:
+
+$$
+\max \sum \log \sigma(\hat x_{ui} - \hat x_{uj})
+$$
+
+Here $\hat x_{ui}$ is the model's score for user $u$ and item $i$, and $\sigma$ is the sigmoid. If the score gap is 2, $\sigma(2) \approx 0.88$ and the pair contributes $\log 0.88 \approx -0.13$; if the gap is $-2$, it contributes $\log 0.12 \approx -2.13$, a much larger penalty. BPR is the conceptual ancestor of in-batch negative sampling in two-tower models.
+
+| Method | Signal | Loss type | Strength |
+| --- | --- | --- | --- |
+| Item-item CF | Co-interaction | None, similarity lookup | Explainable, cheap, stable |
+| Explicit MF | Ratings | Squared error on observed pairs | Biases plus latent tastes |
+| Implicit ALS | Counts | Weighted squared error on all pairs | Closed-form, linear, parallel |
+| BPR | Observed vs sampled | Pairwise log-sigmoid | Directly optimises ranking |
+
+### 5. Neural candidate generation: YouTube DNN and two-tower with logQ correction
+
+**The idea in one sentence.** Modern candidate generation learns a user vector and item vectors so that "which item comes next?" becomes a nearest neighbour lookup, and it must correct for the fact that cheap negative sampling over-penalises popular items.
+
+**Building intuition.** Imagine you must guess which of 10 million videos a user will watch next. Treat each video as a class in a giant classification problem. The model turns the user's history and context into one vector $u$; each video has its own vector $v_i$; the video whose vector points most in the direction of $u$ is the best guess. At serving time you never compute all 10 million scores; you ask an approximate nearest neighbour (ANN) index for the top few hundred.
+
+**YouTube DNN (Covington, Adams, Sargin, 2016).** This paper frames candidate generation as extreme multiclass classification: predict the next watched video among millions,
+
+$$
+P(w_t = i \mid U, C) = \frac{e^{v_i^\top u}}{\sum_j e^{v_j^\top u}}
+$$
+
+Here $w_t$ is the video watched at time $t$, $U$ is the user, $C$ is the context, $u$ is the user embedding produced by the network, and $v_i$ is the embedding of video $i$. The sum over all videos is too expensive, so it is trained with **sampled softmax** (the denominator uses a random sample of videos), and served by nearest neighbour search on $u$.
+
+```mermaid
+flowchart LR
+    A[Watch history and search tokens] --> B[Averaged embeddings]
+    C[Demographics and context] --> D[Deep MLP]
+    B --> D
+    D --> E[User vector]
+    E -->|training| F[Sampled softmax over videos]
+    E -->|serving| G[Nearest neighbour index]
+    G --> H[Hundreds of candidates]
+```
+
+Three lessons are still quoted in interviews:
+
+1. **Predict the *next* watch rather than a held-out random watch,** to avoid leaking the future. If you hold out a random watch from the middle of a history, the model sees later watches as input and learns patterns that do not exist at serving time.
+2. **Add "example age" as a feature during training and set it to zero at serving.** Users prefer fresh content, but training data spans a window, say 30 days. An example logged 30 days before the end of the window gets age 30. The model learns how popularity depends on age, and at serving, setting age to zero asks "what would be watched right now?". This models freshness preference without the model learning the training window's time skew.
+3. **Cap training examples per user** so heavy users do not dominate the loss. A user with 10,000 watches would otherwise count 1,000 times more than one with 10.
+
+**Two-tower with logQ correction (Yi et al., 2019, *Sampling-Bias-Corrected Neural Modeling for Large Corpus Item Recommendations*).** A two-tower model computes a user (query) vector with one tower and an item vector with another, and trains with **in-batch negatives**: the other items in the same training batch serve as negatives for each example. This is cheap, but it means items are sampled as negatives proportionally to their frequency $Q(j)$. A popular item appears in many batches and is pushed down as a negative far more often than a rare one, so popular items are over-penalised. The fix corrects the logits before the softmax:
 
 $$
 s^c(u, j) = s(u, j) - \log Q(j)
 $$
 
-before the softmax. Without it, the model learns to under-score popular items relative to the true full-softmax solution (which is sometimes desirable as a de-popularization effect, but should be a deliberate choice). $Q(j)$ is estimated streaming, e.g. by tracking the average gap between occurrences of each item hashed into an array. See [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md) for the full contrastive treatment.
+Here $s(u,j)$ is the raw score (the dot product of the two towers), $Q(j)$ is the probability that item $j$ appears in a batch, and $s^c$ is the corrected score used inside the training softmax.
 
-**Item-to-item and graph sources.** Pixie (Eksombatchai et al., 2018, *Pixie: A System for Recommending 3+ Billion Items to 200+ Million Users in Real-Time*) runs biased random walks with restart on a pin-board bipartite graph from the user's recent pins, counting visits; it boosts candidates visited from multiple query pins and early-stops when enough nodes reach a visit threshold. Graph walks capture multi-hop structure cheaply, are trivially fresh (graph updated in memory), and are naturally personalized by the query set. PinSage later learned embeddings from the same graph with GCNs.
+**A worked example.** Suppose a popular item has $Q = 0.01$ and a rare item has $Q = 0.0001$; the popular item shows up as a negative 100 times more often. The correction adds $-\log 0.01 \approx 4.61$ to the popular item's logit and $-\log 0.0001 \approx 9.21$ to the rare one's. The rare item is boosted more during training because it is being sampled less, which exactly compensates for the unequal sampling. At serving, you use the uncorrected $s(u,j)$.
 
-**Multi-source merging.** Production retrieval is a portfolio: two-tower ANN, item-to-item from recent engagements, graph walks, followed creators, trending, fresh-content pool, exploration pool. Each source gets a quota; quotas are themselves tuned by measuring each source's *contribution to final served slates* and *marginal online value* via source-ablation experiments. A Staff candidate should say: measure recall@K of each source against what the ranker would have picked from a large random pool (ranker-as-oracle), not just against clicks.
+**A common confusion.** Without the correction, the model learns to under-score popular items relative to the true full-softmax solution. That is sometimes desirable as a de-popularisation effect, but it should be a deliberate choice, not an accident of the sampler.
 
-### Ranking
+**Estimating $Q(j)$ on a stream.** You cannot count frequencies over a fixed dataset when training is streaming. Yi et al. estimate $Q(j)$ by tracking the average gap between occurrences of each item, hashed into an array: an item seen every 1,000 steps on average has $Q(j) \approx 1/1000$. See [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md) for the full contrastive treatment.
 
-Covered in depth in [CTR prediction](./11_ctr_prediction.md) and [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md). The recsys-specific point: the ranker predicts several events (click, watch time, like, share, hide, report) and the final score is a **value model**:
+### 6. Graph sources and multi-source merging
+
+**The idea in one sentence.** Production retrieval is a portfolio of different candidate sources, including graph random walks, and each source earns its quota by measured contribution to what the system finally serves.
+
+**Building intuition: random walks on a graph.** Pinterest has pins (images) saved to boards (collections). That forms a bipartite graph: pins on one side, boards on the other, an edge when a pin is saved to a board. Start at a pin the user just saved, hop to a random board containing it, hop to a random pin on that board, and repeat, occasionally jumping back to the start ("restart"). Pins you visit often are closely related to where you started, even if they are several hops away.
+
+**Pixie (Eksombatchai et al., 2018, *Pixie: A System for Recommending 3+ Billion Items to 200+ Million Users in Real-Time*).** Pixie runs biased random walks with restart on the pin-board bipartite graph, starting from the user's recent pins (the query pins), and counts visits. It boosts candidates visited from multiple query pins, so an item reached from three of the user's recent pins beats one reached many times from just one. It early-stops when enough nodes reach a visit threshold, which bounds latency.
+
+For example, a user's three recent pins are a sourdough loaf, a cast-iron pan and a rustic kitchen. A walk from each one visits a Dutch oven often. Because the Dutch oven is reached from all three query pins, it is boosted above an item visited just as often but only from the sourdough pin.
+
+**Why graph sources are attractive.**
+
+- They capture multi-hop structure cheaply.
+- They are trivially fresh: the graph is updated in memory, so a pin saved a minute ago is already walkable.
+- They are naturally personalised by the query set: different recent pins give different walks.
+
+PinSage later learned embeddings from the same graph with GCNs (graph convolutional networks), trading the freshness of raw walks for dense vectors usable in ANN retrieval.
+
+**Multi-source merging.** Production retrieval is a portfolio. The diagram below shows a typical set of sources feeding one merge step.
+
+```mermaid
+flowchart LR
+    A[Two-tower ANN] --> M[Merge with quotas and dedupe]
+    B[Item-to-item from recent engagements] --> M
+    C[Graph walks] --> M
+    D[Followed creators] --> M
+    E[Trending] --> M
+    F[Fresh-content pool] --> M
+    G[Exploration pool] --> M
+    M --> R[Pre-rank and ranker]
+```
+
+Each source gets a quota. For example, out of 2,000 candidates, two-tower ANN might get 800, item-to-item 500, graph walks 300, followed creators 200, trending 100, fresh content 50 and exploration 50. Quotas are themselves tuned by measuring each source's *contribution to final served slates* (how many of its items survive ranking) and its *marginal online value* via source-ablation experiments (turn the source off for a test group and see what metrics drop).
+
+**How to evaluate a source: ranker as oracle.** A Staff candidate should say: measure recall@K of each source against what the ranker would have picked from a large random pool (ranker-as-oracle), not just against clicks. Concretely, take a pool of 100,000 random items, score them all offline with the heavy ranker, and call its top 100 the "ideal" set. If a source's 500 candidates contain 40 of those 100, its recall@500 against the oracle is 0.40. This measures exactly what retrieval is for: supplying items the ranker would like. Measuring against clicks instead is biased toward whatever the current system already showed.
+
+### 7. Ranking and the value model
+
+**The idea in one sentence.** The ranker predicts the probability of several user actions for each candidate, and a hand-set **value model** combines those predictions into one score that encodes what the company values.
+
+**Building intuition.** Ranking itself is covered in depth in [CTR prediction](./11_ctr_prediction.md) and [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md). The recsys-specific point is that there is no single label. The ranker predicts several events (click, watch time, like, share, hide, report), and something has to decide how much a like is worth compared to ten seconds of watch time, or how bad a hide is. That decision is the value model.
+
+**The formula.**
 
 $$
 V(u, i) = \sum_k w_k \, f_k\big(\hat p_k(u,i)\big)
 $$
 
-Weights $w_k$ are policy, not learned parameters; they encode what the company values. Tuning them is a multi-objective problem usually handled by online Bayesian optimization over A/B arms, or by constrained optimization ("maximize watch time subject to hides not increasing"). The $f_k$ are often powers ($\hat p^{\alpha}$) to control the trade-off curvature.
+Here $V(u,i)$ is the final ranking score of item $i$ for user $u$, $k$ indexes the predicted events, $\hat p_k(u,i)$ is the model's prediction for event $k$ (a probability, or an expected value such as watch seconds), $w_k$ is the weight placed on that event, and $f_k$ is a transform applied to the prediction.
 
-### Re-ranking
+**A worked example.** For one candidate the ranker predicts click probability 0.1, expected watch time 30 seconds, like probability 0.02 and hide probability 0.01. With weights $w_{\text{click}} = 1$, $w_{\text{watch}} = 0.05$ per second, $w_{\text{like}} = 10$ and $w_{\text{hide}} = -50$, and $f_k$ the identity:
 
-**MMR (Carbonell and Goldstein, 1998).** Greedy: pick next item
+$$
+V = 1 \times 0.1 + 0.05 \times 30 + 10 \times 0.02 - 50 \times 0.01 = 0.1 + 1.5 + 0.2 - 0.5 = 1.3
+$$
+
+Raising $w_{\text{hide}}$ to $-100$ drops the score to $0.8$, so borderline items that people often hide fall in the ranking.
+
+**Weights are policy, not learned parameters.** The $w_k$ encode what the company values, so they are chosen, not fit by gradient descent. Tuning them is a multi-objective problem, usually handled in one of two ways:
+
+- **Online Bayesian optimisation over A/B arms:** each arm is a weight vector; a surrogate model of the metrics guides which weights to try next.
+- **Constrained optimisation:** for example, "maximise watch time subject to hides not increasing".
+
+The $f_k$ are often powers, $\hat p^{\alpha}$, to control the trade-off curvature. With $\alpha = 0.5$, a click probability of 0.1 becomes $\sqrt{0.1} \approx 0.32$ and 0.4 becomes $\approx 0.63$: quadrupling the probability only doubles its contribution, which stops one dominant event from overwhelming the others.
+
+```mermaid
+flowchart LR
+    A[Multi-task ranker] --> B[Click prediction]
+    A --> C[Watch time prediction]
+    A --> D[Like and share prediction]
+    A --> E[Hide and report prediction]
+    B --> F[Value model with policy weights]
+    C --> F
+    D --> F
+    E --> F
+    F --> G[Single ranking score]
+    H[Online tuning by A/B arms] -->|sets weights| F
+```
+
+**Why it matters in practice.** When metrics move unexpectedly after a launch, ask first whether the value-model weights changed. Small weight changes shift the whole ranking and are easy to overlook because no model was retrained.
+
+### 8. Re-ranking for diversity: MMR and DPP
+
+**The idea in one sentence.** Diversity re-rankers build the slate one item at a time, trading each item's relevance against how redundant it is with what has already been chosen.
+
+**Building intuition.** If the ranker's top 10 are ten near-identical videos of the same cat, each one is individually relevant but the slate is poor: after the first, each extra cat video adds little. Re-ranking fixes this by scoring an item *given what is already on the slate*.
+
+**MMR (Carbonell and Goldstein, 1998).** Maximal Marginal Relevance is greedy: pick the next item
 
 $$
 i^* = \arg\max_{i \notin S} \Big[\lambda\, \mathrm{rel}(i) - (1-\lambda) \max_{j \in S} \mathrm{sim}(i,j)\Big]
 $$
 
-Simple, interpretable, only penalizes the *closest* already-selected item.
+Here $S$ is the set of already-selected items, $\mathrm{rel}(i)$ is the ranker's relevance score for candidate $i$, $\mathrm{sim}(i,j)$ is the similarity between $i$ and an already-selected item $j$, and $\lambda \in [0,1]$ sets the balance: $\lambda = 1$ is pure relevance, $\lambda = 0$ is pure novelty.
 
-**DPP.** A determinantal point process with kernel $L = \mathrm{diag}(q)\, S\, \mathrm{diag}(q)$ (quality $q_i$, similarity $S$ PSD) assigns $P(Y) \propto \det(L_Y)$. Since $\det(L_Y) = \prod_{i \in Y} q_i^2 \cdot \det(S_Y)$, the log-probability splits cleanly into quality and diversity, and $\det(S_Y)$ is the squared volume spanned by the item feature vectors: near-duplicates collapse the volume. Greedy MAP with incremental Cholesky is $O(K^2 N)$ for selecting $K$ from $N$ (Chen, Zhang, Zhou, 2018, *Fast Greedy MAP Inference for DPP*). YouTube published a DPP-based diversification deployment (Wilhelm et al., 2018, *Practical Diversified Recommendations on YouTube with Determinantal Point Processes*), with a tunable trade-off via $q_i \to q_i^{\theta}$-style exponents. DPPs penalize *joint* redundancy across the set, not just nearest pairs.
+**A worked example.** With $\lambda = 0.7$, item A is already selected. Candidate B has relevance 0.9 but similarity 0.95 to A; candidate C has relevance 0.7 and similarity 0.1 to A.
 
-**Calibration (Steck, 2018, *Calibrated Recommendations*).** If a user's history is 70% drama, 30% comedy, the recommended list should reflect roughly that, not 100% drama because drama items individually score higher. Define $p(g \mid u)$ from history and $q(g \mid u)$ from the list; minimize $\mathrm{KL}(p \,\|\, \tilde q)$ with $\tilde q = (1-\beta) q + \beta p$ to avoid infinity. Greedy objective:
+- B: $0.7 \times 0.9 - 0.3 \times 0.95 = 0.63 - 0.285 = 0.345$
+- C: $0.7 \times 0.7 - 0.3 \times 0.1 = 0.49 - 0.03 = 0.46$
+
+C is picked even though B is more relevant. MMR is simple and interpretable, but it only penalises the *closest* already-selected item: the $\max$ ignores how many other selected items are also similar.
+
+**DPP: diversity as volume.** A determinantal point process (DPP) is a probability model over subsets that naturally prefers sets of high-quality, mutually different items. It uses a kernel
+
+$$
+L = \mathrm{diag}(q)\, S\, \mathrm{diag}(q)
+$$
+
+Here $q_i$ is the quality (relevance) of item $i$, and $S$ is a positive semidefinite (PSD) similarity matrix, for example $S_{ij}$ is the cosine similarity of the item feature vectors. The DPP assigns a subset $Y$ the probability $P(Y) \propto \det(L_Y)$, where $L_Y$ is the submatrix of $L$ restricted to the rows and columns in $Y$.
+
+**Deriving the quality-diversity split.** Because $L_Y = \mathrm{diag}(q_Y)\, S_Y\, \mathrm{diag}(q_Y)$ and the determinant of a product is the product of determinants,
+
+$$
+\det(L_Y) = \prod_{i \in Y} q_i^2 \cdot \det(S_Y)
+$$
+
+So the log-probability splits cleanly into a quality term, $\sum_{i \in Y} 2 \log q_i$, and a diversity term, $\log \det(S_Y)$. Geometrically, $\det(S_Y)$ is the squared volume spanned by the item feature vectors: near-duplicates point the same way and collapse the volume.
+
+**A worked example.** Take two items with qualities 0.9 and 0.8, and unit feature vectors with similarity $s$. Then $S_Y$ has 1 on the diagonal and $s$ off it, so $\det(S_Y) = 1 - s^2$, and the quality factor is $0.81 \times 0.64 = 0.518$.
+
+| Similarity $s$ | $\det(S_Y)$ | $\det(L_Y)$ |
+| --- | --- | --- |
+| 0.1 | 0.99 | 0.513 |
+| 0.5 | 0.75 | 0.389 |
+| 0.95 | 0.0975 | 0.051 |
+
+Two near-duplicates score ten times lower than two distinct items of the same quality.
+
+**Making it fast.** Exact DPP MAP inference is hard, but greedy MAP with incremental Cholesky updates is $O(K^2 N)$ for selecting $K$ from $N$ (Chen, Zhang, Zhou, 2018, *Fast Greedy MAP Inference for DPP*). Selecting 10 from 500 costs on the order of $10^2 \times 500 = 50{,}000$ operations, trivial at serving time.
+
+**In production.** YouTube published a DPP-based diversification deployment (Wilhelm et al., 2018, *Practical Diversified Recommendations on YouTube with Determinantal Point Processes*), with a tunable trade-off via $q_i \to q_i^{\theta}$-style exponents: a larger $\theta$ weights quality more relative to diversity.
+
+| Method | Penalises | Cost | Tuning knob |
+| --- | --- | --- | --- |
+| MMR | Similarity to the single closest selected item | $O(KN)$ similarity lookups | $\lambda$ |
+| DPP | *Joint* redundancy across the whole set | $O(K^2 N)$ greedy | quality exponent $\theta$ |
+
+The key difference: DPPs penalise *joint* redundancy across the set, not just nearest pairs.
+
+### 9. Re-ranking for calibration and slate optimisation
+
+**The idea in one sentence.** A calibrated list reflects the proportions of a user's interests, and slate optimisation treats the whole list, not each item, as the unit of value.
+
+**Building intuition.** If a user's history is 70% drama, 30% comedy, the recommended list should reflect roughly that, not 100% drama because drama items individually score higher. Each drama item wins its own comparison against each comedy item by a little, so a ranking that sorts by score fills every slot with drama. Nobody decided to ignore comedy; the sort did it.
+
+**Calibration (Steck, 2018, *Calibrated Recommendations*).** Define two genre distributions:
+
+- $p(g \mid u)$: the share of genre $g$ in the user's history.
+- $q(g \mid u)$: the share of genre $g$ in the recommended list.
+
+We want $q$ to look like $p$, measured by KL divergence. KL becomes infinite when $q$ is 0 for a genre the user likes, so Steck mixes in a little of $p$: $\tilde q = (1-\beta) q + \beta p$ with a small $\beta$. The goal is to minimise $\mathrm{KL}(p \,\|\, \tilde q)$, traded against relevance via the greedy objective
 
 $$
 I^* = \arg\max_{I, |I|=N} (1-\lambda) \sum_{i \in I} s(u,i) - \lambda\, \mathrm{KL}(p \,\|\, \tilde q(I))
 $$
 
-Steck notes the objective is submodular-like enough that greedy works well. The insight: accuracy-optimal ranking *amplifies* the user's majority interest, a mechanical cause of filter bubbles independent of any feedback loop.
+Here $I$ is a candidate list of $N$ items, $s(u,i)$ is the ranker's score for item $i$, $\tilde q(I)$ is the smoothed genre distribution of that list, and $\lambda$ trades relevance against calibration.
 
-**Slate optimization.** The value of a slate is not the sum of item values (position effects, substitution, complementarity). SlateQ (Ie et al., 2019) decomposes slate Q-values into item-level Q-values under a user choice model assumption, making RL over slates tractable. In practice most systems use greedy re-ranking with a learned listwise or contextual re-ranker (e.g. a transformer over the top 50) and treat full combinatorial slate optimization as research.
+**A worked example.** Take $p = (0.7, 0.3)$ for (drama, comedy) and $\beta = 0.01$.
 
-### Exploration
+- An all-drama list has $q = (1, 0)$, so $\tilde q = (0.997, 0.003)$. Then $\mathrm{KL} = 0.7 \ln(0.7/0.997) + 0.3 \ln(0.3/0.003) = -0.248 + 1.382 \approx 1.13$.
+- A list with 7 dramas and 3 comedies has $q = p$, so $\tilde q = p$ and $\mathrm{KL} = 0$.
 
-The logging policy determines what the next model can learn. With no exploration, items never shown are never labeled and their estimates never improve.
+Even with a moderate $\lambda$, a penalty of 1.13 is usually enough to swap in a few comedies whose scores are only slightly lower.
 
-- **Epsilon-greedy:** with probability $\epsilon$ show a random (or random-from-pool) item. Simple, wasteful, but propensities are trivially known, which makes it valuable for unbiased evaluation data.
-- **Thompson sampling:** sample parameters from the posterior, act greedily on the sample. For Bernoulli rewards with Beta priors: sample $\theta_i \sim \mathrm{Beta}(\alpha_i, \beta_i)$. Probability-matching; good empirical regret; with neural models approximate the posterior with ensembles, MC dropout, or a Bayesian last layer.
-- **LinUCB (Li et al., 2010, *A Contextual-Bandit Approach to Personalized News Article Recommendation*):** per arm ridge regression $A_a = D_a^\top D_a + I$, $\hat\theta_a = A_a^{-1} b_a$; choose
+Steck notes the objective is submodular-like enough that greedy works well: add one item at a time, each time picking the item that most increases the objective.
+
+**The insight.** Accuracy-optimal ranking *amplifies* the user's majority interest. This is a mechanical cause of filter bubbles independent of any feedback loop; it happens on the very first request, before the user's behaviour has changed at all.
+
+**Slate optimisation.** The value of a slate is not the sum of item values, because of three effects:
+
+- **Position effects:** the same item gets more attention at the top.
+- **Substitution:** two similar items compete; showing both adds less than the sum.
+- **Complementarity:** some items are worth more together, such as a phone and its case.
+
+SlateQ (Ie et al., 2019) decomposes slate Q-values (the long-term value of showing a slate) into item-level Q-values under a user choice model assumption: the user picks at most one item from the slate, with probabilities given by a choice model. That makes RL over slates tractable, because you no longer have to evaluate every possible combination.
+
+In practice most systems use greedy re-ranking with a learned listwise or contextual re-ranker (for example a transformer over the top 50, which sees all candidates at once and can learn substitution effects) and treat full combinatorial slate optimisation as research.
+
+```mermaid
+flowchart LR
+    A[Ranker top 50 to 500] --> B[Integrity filters]
+    B --> C[Diversity: MMR or DPP]
+    C --> D[Calibration to user interest mix]
+    D --> E[Business rules and quotas]
+    E --> F[Optional listwise re-ranker]
+    F --> G[Final slate]
+```
+
+The diagram above shows one common ordering of re-ranking steps; real systems differ in order and often fold several steps into a single greedy objective.
+
+### 10. Exploration
+
+**The idea in one sentence.** The logging policy determines what the next model can learn, so a recommender must deliberately show some items it is unsure about, or those items will never be labelled and their estimates will never improve.
+
+**Building intuition.** A restaurant guide that only ever recommends the current top 10 will never discover that a new place down the street is better: nobody is sent there, so nobody reviews it. With no exploration, items never shown are never labelled and their estimates never improve. Exploration is the deliberate cost of learning.
+
+**Epsilon-greedy.** With probability $\epsilon$ show a random (or random-from-pool) item; otherwise show the best item. It is simple and wasteful, because random items are usually poor. But propensities (the probability that the logging policy showed each item) are trivially known, which makes it valuable for unbiased evaluation data. With $\epsilon = 0.02$ and a pool of 1,000 items, each pool item has a known exploration propensity of $0.02 / 1000 = 2 \times 10^{-5}$ per request.
+
+**Thompson sampling.** Sample parameters from the posterior, then act greedily on the sample. For Bernoulli rewards (click or no click) with Beta priors, sample $\theta_i \sim \mathrm{Beta}(\alpha_i, \beta_i)$ for every item and show the item with the largest sample. Here $\alpha_i$ counts successes plus a prior and $\beta_i$ counts failures plus a prior.
+
+A worked example, starting from a $\mathrm{Beta}(1,1)$ prior: item A has 10 clicks in 100 impressions, so its posterior is $\mathrm{Beta}(11, 91)$ with mean $11/102 \approx 0.108$, tightly concentrated. Item B has 1 click in 10 impressions, so its posterior is $\mathrm{Beta}(2, 10)$ with mean $2/12 \approx 0.167$, but very spread out. On some requests B's sample lands below A's and A is shown; on others it lands well above. Each item is shown roughly in proportion to the probability that it is the best, which is why Thompson sampling is called **probability matching**. It has good empirical regret (little reward lost to exploration). With neural models, approximate the posterior with ensembles, MC dropout, or a Bayesian last layer.
+
+**LinUCB (Li et al., 2010, *A Contextual-Bandit Approach to Personalized News Article Recommendation*).** LinUCB keeps a ridge regression per arm (per item). For arm $a$, with $D_a$ the matrix of context vectors seen so far and $b_a$ the vector of context vectors weighted by observed rewards:
+
+$$
+A_a = D_a^\top D_a + I, \qquad \hat\theta_a = A_a^{-1} b_a
+$$
+
+Then choose
 
 $$
 a_t = \arg\max_a \; x_{t,a}^\top \hat\theta_a + \alpha \sqrt{x_{t,a}^\top A_a^{-1} x_{t,a}}
 $$
 
-The bonus is the standard deviation of the prediction in the direction of $x$; it shrinks as that direction accumulates data.
+Here $x_{t,a}$ is the context feature vector for arm $a$ at time $t$, $\hat\theta_a$ is the arm's estimated weight vector, the first term is the predicted reward, and $\alpha$ scales the exploration bonus. The bonus is the standard deviation of the prediction in the direction of $x$; it shrinks as that direction accumulates data.
 
-- **Neural bandits:** NeuralUCB / NeuralTS use gradient features $g(x;\theta)$ as the "context" in a linear-UCB-like bonus; in practice, last-layer Bayesian linear regression on the penultimate embedding is the robust industrial choice.
+To see the shrinkage, take a one-dimensional context with $x = 1$. With no data, $A = 1$ and the bonus is $\alpha \sqrt{1} = \alpha$. After 99 observations, $A = 100$ and the bonus is $\alpha \sqrt{1/100} = 0.1\alpha$. Under-explored arms carry a big bonus; well-explored ones do not.
 
-Production pattern: a small exploration slot (1-5% of impressions or one position in a slate) with logged propensities, a fresh-item boost with decaying uncertainty bonus, and strict guardrails (exploration still passes integrity filters).
+**Neural bandits.** NeuralUCB and NeuralTS use gradient features $g(x;\theta)$ (the gradient of the network output with respect to its parameters) as the "context" in a linear-UCB-like bonus. In practice, last-layer Bayesian linear regression on the penultimate embedding is the robust industrial choice: keep the deep network as a feature extractor and put LinUCB or Thompson sampling on top.
 
-### Cold start
+| Method | How it explores | Propensities | Best for |
+| --- | --- | --- | --- |
+| Epsilon-greedy | Uniform random slot | Trivially known | Unbiased evaluation data |
+| Thompson sampling | Sample from posterior | Must be computed or estimated | Good regret, simple with Beta priors |
+| LinUCB | Optimism bonus from uncertainty | Deterministic policy | Contextual, linear features |
+| Neural bandits | Bonus or sampling on learned features | Must be estimated | Large-scale neural rankers |
 
-- **New items:** content embeddings (text, image, audio encoders) mapped into the CF space via a learned mapping or a two-tower whose item tower takes content features (so the ID embedding is optional); dedicated fresh-content candidate source; exploration boost with a budget; creator priors (the creator's historical performance); and ID-embedding warm-up via meta-learning (initialize new IDs from content, e.g. "Meta-Embedding" style generators).
-- **New users:** onboarding signals (topic selection), context (geo, device, referral, time), population priors by cohort, fast session-level adaptation (session encoders that need no user ID), and aggressive bandit exploration in the first sessions, because early sessions determine retention.
+**Production pattern.** A small exploration slot (1-5% of impressions, or one position in a slate) with logged propensities, a fresh-item boost with a decaying uncertainty bonus, and strict guardrails: exploration still passes integrity filters.
 
-### Popularity bias, feedback loops, filter bubbles
+```mermaid
+flowchart LR
+    A[Exploration slot] --> B[Item shown with logged propensity]
+    B --> C[User feedback labelled]
+    C --> D[Better estimate for that item]
+    D --> E[Next model ranks it correctly]
+    E --> F[Less uncertainty, smaller bonus]
+    F --> A
+```
 
-Exposure is a confounder: $P(\text{click}) = P(\text{exposed}) \cdot P(\text{click} \mid \text{exposed})$, and the logged data only shows the second factor for exposed items. Popular items are exposed more, get more labels, get better estimates, rank higher: a rich-get-richer loop. Mitigations: inverse propensity weighting of training examples ($w = 1/\pi(\text{exposure})$, clipped), position-bias modeling (shallow tower for position at training, dropped at serving), logQ correction, exploration traffic, and calibration/diversity at re-rank. Filter bubbles arise from two distinct mechanisms that candidates often conflate: (a) the static amplification shown by Steck (accuracy-optimal lists overrepresent the majority interest), and (b) the dynamic loop (the user's history becomes more homogeneous because of what was shown). The fixes differ: calibration addresses (a); exploration and long-term objectives address (b).
+### 11. Cold start
 
-### Long-term value and RL
+**The idea in one sentence.** New items and new users have no interaction history, so the system must borrow signal from content, context, priors and fast adaptation until real engagement data arrives.
 
-Short-term proxies (click, immediate watch) are myopic. Approaches in increasing ambition:
+**Building intuition.** Collaborative filtering and ID embeddings learn from co-interaction. A video uploaded one minute ago has no co-interactions, and its ID embedding is random noise. A user who just signed up has no history. Both are exactly the moments that matter most: a creator's first video decides whether they keep uploading, and a user's first sessions decide whether they come back.
 
-1. **Surrogate metrics:** predict long-term outcomes (30-day retention) from short-term signals, validated across many historical experiments; optimize the surrogate.
-2. **Value-model terms for delayed outcomes:** e.g. predict "user returns tomorrow" as a ranker head.
-3. **RL with off-policy learning.** Chen et al. (2019), *Top-K Off-Policy Correction for a REINFORCE Recommender System*, deployed at YouTube. The policy $\pi_\theta(a \mid s)$ is a softmax over a huge action space (items) given a state from an RNN over history. Data comes from a behavior policy $\beta$ (the mix of production systems). The off-policy REINFORCE gradient:
+**A worked example: a creator prior.** A new video has no clicks yet. Its creator's past videos averaged a 4% click-through rate, against a platform average of 2%. Starting the new video's estimate at 4% instead of 2%, with low confidence (say, the equivalent of 50 impressions), means it gets a fair initial ranking. After 1,000 real impressions with 30 clicks, its estimate blends to $(0.04 \times 50 + 30)/(50 + 1000) = 32/1050 \approx 3.0\%$, dominated by its own data.
+
+**New items.**
+
+- **Content embeddings:** text, image and audio encoders produce vectors from the item itself, mapped into the CF space via a learned mapping, or fed to a two-tower model whose item tower takes content features (so the ID embedding is optional).
+- **A dedicated fresh-content candidate source**, so new items are retrieved at all.
+- **An exploration boost with a budget**, so new items get enough impressions to be estimated.
+- **Creator priors:** the creator's historical performance, as in the example above.
+- **ID-embedding warm-up via meta-learning:** initialise new IDs from content rather than at random, for example with "Meta-Embedding" style generators that learn to produce a good starting ID embedding from content features.
+
+**New users.**
+
+- **Onboarding signals**, such as topic selection on sign-up.
+- **Context:** geo, device, referral source, time of day.
+- **Population priors by cohort:** what similar new users (same country, same device, same referral) engaged with.
+- **Fast session-level adaptation:** session encoders that need no user ID, so the first few clicks immediately reshape recommendations.
+- **Aggressive bandit exploration in the first sessions,** because early sessions determine retention.
+
+The diagram below shows how a new item moves from cold to warm.
+
+```mermaid
+flowchart LR
+    A[New item uploaded] --> B[Content encoders produce embedding]
+    B --> C[Fresh-content source and exploration boost]
+    C --> D[First impressions and feedback]
+    D --> E[ID embedding warms up]
+    E --> F[Joins main retrieval and ranking]
+```
+
+### 12. Popularity bias, feedback loops and filter bubbles
+
+**The idea in one sentence.** Exposure is a confounder: the system only learns about items it shows, it shows popular items more, so popular items look better and get shown even more.
+
+**Building intuition.** Whether a user clicks an item depends on two things: whether they were shown it, and whether they like it once shown:
+
+$$
+P(\text{click}) = P(\text{exposed}) \cdot P(\text{click} \mid \text{exposed})
+$$
+
+The logged data only shows the second factor for exposed items; for unexposed items there is no data at all.
+
+**A worked example.** Two items are equally appealing: $P(\text{click} \mid \text{exposed}) = 0.1$ for both. Item A is exposed to 50% of users, item B to 5%. Across all users, A collects 0.05 clicks per user and B collects 0.005. A naive model trained on raw clicks concludes A is ten times better. Inverse propensity weighting fixes this: weight each of A's examples by $1/0.5 = 2$ and each of B's by $1/0.05 = 20$, and both recover the same underlying rate. In practice weights are clipped (for example at 10) to control variance, accepting a little bias.
+
+**The rich-get-richer loop.** Popular items are exposed more, get more labels, get better estimates, rank higher, and are exposed even more.
+
+```mermaid
+flowchart LR
+    A[Item is popular] --> B[Exposed more]
+    B --> C[More labels]
+    C --> D[More confident, higher estimate]
+    D --> E[Ranked higher]
+    E --> A
+```
+
+**Mitigations.**
+
+- **Inverse propensity weighting** of training examples, $w = 1/\pi(\text{exposure})$, clipped. Here $\pi(\text{exposure})$ is the probability the item was exposed.
+- **Position-bias modelling:** a shallow tower takes position as input at training so that the main model does not have to explain "top items get clicked more"; it is dropped at serving.
+- **logQ correction** in retrieval (Section 5).
+- **Exploration traffic** (Section 10).
+- **Calibration and diversity at re-rank** (Sections 8 and 9).
+
+**A common confusion: two kinds of filter bubble.** Filter bubbles arise from two distinct mechanisms that candidates often conflate:
+
+| Mechanism | What happens | Fix |
+| --- | --- | --- |
+| (a) Static amplification, shown by Steck | Accuracy-optimal lists over-represent the majority interest, even on the first request | Calibration |
+| (b) Dynamic loop | The user's history becomes more homogeneous because of what was shown, which narrows the next list | Exploration and long-term objectives |
+
+The fixes differ: calibration addresses (a); exploration and long-term objectives address (b). Naming both mechanisms, and matching each to its fix, is a strong interview signal.
+
+### 13. Long-term value and reinforcement learning
+
+**The idea in one sentence.** Clicks and immediate watch time are myopic proxies, so mature systems optimise for long-term outcomes, with approaches that range from predicting a surrogate metric to full off-policy reinforcement learning.
+
+**Building intuition.** A clickbait thumbnail wins today's click and costs next week's visit. A feed that maximises each session's engagement can slowly burn out its users. The goal is the user's long-run value, but that outcome arrives weeks later, long after the decision that caused it.
+
+Approaches, in increasing ambition:
+
+1. **Surrogate metrics:** predict long-term outcomes (such as 30-day retention) from short-term signals, validated across many historical experiments, then optimise the surrogate. For example, if across 200 past A/B tests a weighted mix of "returned within 3 days" and "sessions with a like" predicted the 30-day retention change well, you can use that mix as a fast-reading target.
+2. **Value-model terms for delayed outcomes:** for example, predict "user returns tomorrow" as an extra ranker head and give it a weight in the value model (Section 7).
+3. **RL with off-policy learning,** described next.
+
+```mermaid
+flowchart TD
+    A[Short-term proxy only] --> B[Surrogate metric for long-term outcome]
+    B --> C[Delayed-outcome head in value model]
+    C --> D[Off-policy RL with propensity correction]
+```
+
+**Top-K off-policy REINFORCE.** Chen et al. (2019), *Top-K Off-Policy Correction for a REINFORCE Recommender System*, was deployed at YouTube. The policy $\pi_\theta(a \mid s)$ is a softmax over a huge action space (items) given a state $s$ produced by an RNN over the user's history. Data comes from a behaviour policy $\beta$ (the mix of production systems that actually chose what to show). The off-policy REINFORCE gradient is
 
 $$
 \nabla_\theta J \approx \sum_{(s_t,a_t)} \frac{\pi_\theta(a_t \mid s_t)}{\beta(a_t \mid s_t)} \, R_t \, \nabla_\theta \log \pi_\theta(a_t \mid s_t)
 $$
 
-using a per-step importance weight rather than the full trajectory product (lower variance, biased). Three practical innovations: (i) **estimate $\beta$** with a separate softmax head sharing the state representation but with stop-gradient into the state, since the behavior policy is a mixture of uncontrolled systems; (ii) **top-K correction**: the system shows $K$ items, sampled without replacement approximately as $K$ independent draws, so the probability an item appears is $\alpha(a \mid s) = 1 - (1 - \pi(a \mid s))^K$; differentiating gives an extra multiplier
+Here $\theta$ are the policy's parameters, $J$ is the expected return, $s_t$ and $a_t$ are the state and action (item shown) at step $t$, $R_t$ is the return from step $t$ onwards, and the ratio $\pi_\theta / \beta$ is the importance weight that reweights logged data as if the new policy had collected it. It uses a per-step importance weight rather than the full trajectory product: lower variance, but biased.
+
+For example, if the logging system showed an item with probability $\beta = 0.01$ and the new policy would show it with probability $\pi = 0.02$, that example's weight is 2: the new policy would choose it twice as often, so its reward counts double.
+
+**Three practical innovations.**
+
+1. **Estimate $\beta$.** The behaviour policy is a mixture of uncontrolled systems, so its probabilities are not logged. A separate softmax head estimates $\beta$, sharing the state representation but with a stop-gradient into the state, so that fitting $\beta$ does not distort the representation the policy uses.
+2. **Top-K correction.** The system shows $K$ items, sampled without replacement but approximately treated as $K$ independent draws, so the probability an item appears in the slate is
+
+$$
+\alpha(a \mid s) = 1 - (1 - \pi(a \mid s))^K
+$$
+
+Differentiating with respect to $\pi$ gives an extra multiplier on the gradient:
 
 $$
 \lambda_K(s_t, a_t) = K\,(1 - \pi_\theta(a_t \mid s_t))^{K-1}
 $$
 
-which is near $K$ when $\pi$ is small (push hard to get the item into the top K) and near 0 when $\pi$ is already large (it is already in the slate, stop pushing); (iii) **variance reduction** by weight capping and normalized importance sampling. Rewards were discounted future engagement over the trajectory. The bigger lesson for interviews: RL in recsys is mostly *off-policy policy-gradient with careful propensity handling*, not Atari-style online exploration.
+This is near $K$ when $\pi$ is small (push hard to get the item into the top $K$) and near 0 when $\pi$ is already large (it is already in the slate, stop pushing). With $K = 16$: if $\pi = 0.001$, then $\lambda_K = 16 \times 0.999^{15} \approx 15.8$; if $\pi = 0.5$, then $\lambda_K = 16 \times 0.5^{15} \approx 0.0005$.
 
-### Session-based and sequential recommendation
+3. **Variance reduction** by weight capping and normalised importance sampling, because a few huge importance weights can otherwise dominate the gradient.
 
-GRU4Rec (Hidasi et al., 2016) applied RNNs to sessions with session-parallel mini-batches and ranking losses. SASRec (Kang and McAuley, 2018) uses causal self-attention over the item sequence; BERT4Rec (Sun et al., 2019) uses bidirectional masked item prediction (later work showed well-tuned SASRec with full softmax or many negatives is often as good; the comparison is debated and sensitive to negative sampling). Industrial versions add side information (action type, dwell, timestamps) and scale to thousands of events; see [User modeling and embeddings](./13_user_modeling_and_embeddings.md).
+Rewards were discounted future engagement over the trajectory.
 
-### Real-time signals
+**Why it matters in interviews.** The bigger lesson is that RL in recsys is mostly *off-policy policy-gradient with careful propensity handling*, not Atari-style online exploration. You learn from logs produced by other systems, and the hard parts are estimating those systems' propensities and controlling variance.
 
-The largest step-change many systems ever see is going from daily to minute-level freshness of user state. Architecture: event stream (Kafka-like) to a stream processor computing counters and recent-item lists, written to a low-latency feature store; the ranker reads "last N engaged items", "category counts in last 30 minutes", "negative feedback in this session". Item-side real-time features (CTR in last hour, velocity) matter for trending content. Hazards: training-serving skew if training uses batch-recomputed features (log features at serving time and train on the logs), feedback-loop amplification of velocity features, and incident blast radius when the stream lags (always have a staleness-aware fallback).
+### 14. Session-based and sequential recommendation
 
-### Multi-surface and multi-scenario models
+**The idea in one sentence.** Sequential recommenders treat a user's history as an ordered sequence, like a sentence of items, and predict the next item with the same architectures used for language.
 
-A company has home feed, related items, search, notifications, each with different distributions but shared users and items. Options: separate models (no transfer), one shared model with a scenario feature (negative transfer, dominated by the largest scenario), or structured sharing. **STAR (Sheng et al., 2021, *One Model to Serve All: Star Topology Adaptive Recommender for Multi-Domain CTR Prediction*)**: each FC layer has shared weights $W$ and domain-specific weights $W_p$, combined elementwise $W \odot W_p$ with biases added; **partitioned normalization** keeps domain-specific BN statistics and affine parameters; an **auxiliary network** takes the domain indicator to add a domain-specific logit. MMoE/PLE-style gating (see [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md)) is the other common pattern.
+**Building intuition.** Order carries information that a bag of items loses. A user who just watched episode 3 of a series most likely wants episode 4, not episode 1. A shopper who just bought a camera wants a memory card, not another camera. Sequence models read the history left to right and predict what comes next, exactly as a language model predicts the next word.
 
-### Counterfactual evaluation
+**A small example.** A session reads: running shoes, running socks, ... A model that treats this as a set might recommend more shoes. A sequential model has learned that "shoes then socks" is often followed by a fitness watch or shorts, and ranks those higher.
 
-To evaluate a new policy $\pi$ from logs of $\beta$ without deploying:
+**The main models.**
 
-- **IPS:** $\hat V_{\mathrm{IPS}} = \frac{1}{n} \sum_i \frac{\pi(a_i \mid x_i)}{\beta(a_i \mid x_i)} r_i$. Unbiased if $\beta > 0$ wherever $\pi > 0$ and propensities are correct; variance explodes with large weights.
-- **SNIPS:** divide by $\sum_i w_i$ instead of $n$; slightly biased, much lower variance.
-- **Doubly robust:** $\hat V_{\mathrm{DR}} = \frac{1}{n}\sum_i \Big[\hat r(x_i, \pi) + w_i \big(r_i - \hat r(x_i, a_i)\big)\Big]$; unbiased if either the propensities or the reward model are correct.
-- **Replay** (Li et al., 2011): with uniformly random logging, keep only events where the new policy agrees with the logged action.
+- **GRU4Rec (Hidasi et al., 2016)** applied RNNs to sessions, with **session-parallel mini-batches** (each row of the batch follows a different session, and when one session ends the next one takes its place) and ranking losses.
+- **SASRec (Kang and McAuley, 2018)** uses causal self-attention over the item sequence: each position can attend only to earlier items, and predicts the next one.
+- **BERT4Rec (Sun et al., 2019)** uses bidirectional masked item prediction: hide some items in the sequence and predict them from both sides.
 
-For slates, the action space is combinatorial; pseudo-inverse estimators (Swaminathan et al., 2017) assume additive slate rewards. The practical truth: counterfactual evaluation is a filter for candidates to A/B test, not a replacement. See [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md).
+**A common confusion.** BERT4Rec was reported to beat SASRec, but later work showed well-tuned SASRec with full softmax or many negatives is often as good. The comparison is debated and sensitive to negative sampling: with few sampled negatives, SASRec is handicapped, which inflated the reported gap.
 
-### Marketplace and creator-side objectives
+| Model | Architecture | Training objective |
+| --- | --- | --- |
+| GRU4Rec | RNN | Next item with ranking losses, session-parallel batches |
+| SASRec | Causal self-attention | Next item |
+| BERT4Rec | Bidirectional self-attention | Masked item prediction |
 
-Two-sided platforms must keep supply healthy. Signals: fraction of creators receiving at least $N$ impressions, Gini coefficient of exposure, new-creator survival, creator retention. These trade off with short-term consumer engagement. Common mechanisms: exposure floors for new creators, boost terms in the value model with decaying weights, and constrained optimization (maximize consumer value subject to exposure distribution constraints, solved via dual variables that act as per-group boosts). Creator-side experiments suffer interference: an A/B test treating 50% of users cannot show what happens to creators when 100% of traffic changes; you need creator-side randomization or two-sided designs.
+**Industrial versions.** They add side information (action type, dwell time, timestamps) to each event and scale to thousands of events per user; see [User modeling and embeddings](./13_user_modeling_and_embeddings.md).
 
-### Trust, safety and integrity constraints
+### 15. Real-time signals
 
-Integrity is a constraint layer, not a feature weight. Pattern: hard filters (policy-violating content removed at retrieval and before serving), soft demotions (borderline content multiplied by a penalty from a classifier), and distribution limits (no more than $k$ borderline items per session). Crucially, integrity classifiers must be applied on *every* source including exploration and fresh-content pools, because those are where violating content first appears. Value-model tuning experiments must report integrity metrics as guardrails, otherwise optimization will slowly trade integrity for engagement since borderline content often engages more.
+**The idea in one sentence.** Updating user and item features within minutes instead of once a day is often the largest single quality gain a system ever sees, but it brings new risks of skew, feedback loops and outages.
+
+**Building intuition.** With daily features, a user who spent the last 20 minutes watching cooking videos and then hid three gaming videos still sees yesterday's profile: mostly gaming. With minute-level features, the very next request knows about the cooking binge and the hides. The largest step-change many systems ever see is going from daily to minute-level freshness of user state.
+
+**Architecture.** Events flow through a stream (Kafka-like) to a stream processor that computes counters and recent-item lists and writes them to a low-latency feature store. The ranker reads features such as:
+
+- "last N engaged items",
+- "category counts in last 30 minutes",
+- "negative feedback in this session".
+
+Item-side real-time features, such as CTR in the last hour and velocity (how fast engagement is growing), matter for trending content.
+
+```mermaid
+flowchart LR
+    A[User actions] --> B[Event stream]
+    B --> C[Stream processor: counters and recent lists]
+    C --> D[Low-latency feature store]
+    D --> E[Ranker at serving]
+    E --> F[Log features as served]
+    F --> G[Training data]
+```
+
+**Hazards.**
+
+- **Training-serving skew.** If training uses batch-recomputed features, they differ from what the stream actually delivered at serving time (late events, different windows, bugs). The fix: log features at serving time and train on the logs.
+- **Feedback-loop amplification of velocity features.** An item gaining velocity gets ranked higher, which increases its velocity further, and so on.
+- **Incident blast radius when the stream lags.** If the stream falls an hour behind, "last 30 minutes" features silently go stale or empty, and the ranker misbehaves. Always have a staleness-aware fallback, for example switching to batch features when the stream's lag exceeds a threshold.
+
+### 16. Multi-surface and multi-scenario models
+
+**The idea in one sentence.** When one company runs several recommendation surfaces with shared users and items, the best models share what is common across surfaces while keeping a small, explicit set of surface-specific parameters.
+
+**Building intuition.** A company has a home feed, related items, search and notifications. Each surface has a different distribution (a notification click is not a feed click), but the users and items are the same. Three options:
+
+| Option | What happens | Problem |
+| --- | --- | --- |
+| Separate models | Each surface trains alone | No transfer; small surfaces starve |
+| One shared model with a scenario feature | All data in one model | Negative transfer, dominated by the largest scenario |
+| Structured sharing | Shared core plus per-surface parameters | More engineering, but usually best |
+
+**STAR (Sheng et al., 2021, *One Model to Serve All: Star Topology Adaptive Recommender for Multi-Domain CTR Prediction*).** STAR is a structured-sharing design with three parts:
+
+- **Star-topology FC layers.** Each fully connected layer has shared weights $W$ and domain-specific weights $W_p$, combined elementwise as $W \odot W_p$, with the shared and domain-specific biases added. Here $p$ indexes the domain and $\odot$ is elementwise multiplication. For example, if a shared weight is 0.5 and domain A's matching weight is 1.2, domain A uses $0.6$; if domain B's is 0.8, domain B uses $0.4$. The shared weight carries common knowledge; the domain weight rescales it.
+- **Partitioned normalisation.** Batch normalisation keeps domain-specific statistics and affine parameters, because feature distributions differ by domain and mixing them would normalise every domain wrongly.
+- **An auxiliary network** takes the domain indicator (and related features) to add a domain-specific logit to the output.
+
+```mermaid
+flowchart TD
+    A[Shared embeddings] --> B[Partitioned normalisation per domain]
+    B --> C[Star FC: shared weights times domain weights]
+    C --> D[Main logit]
+    E[Domain indicator] --> F[Auxiliary network]
+    F --> G[Domain logit]
+    D --> H[Sum then sigmoid]
+    G --> H
+```
+
+MMoE/PLE-style gating (see [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md)) is the other common pattern: shared experts, with a per-scenario gate choosing how to mix them.
+
+### 17. Counterfactual evaluation
+
+**The idea in one sentence.** Counterfactual (off-policy) evaluation estimates how a new policy would have performed by reweighting logs collected under the old policy, which lets you filter ideas before spending A/B traffic on them.
+
+**Building intuition.** The logs record what the old policy $\beta$ showed and what happened. A new policy $\pi$ would have shown different things. For the events where $\pi$ would likely have made the same choice, the log tells us the outcome; we upweight the actions $\pi$ likes more than $\beta$ did, and downweight the rest. The estimators below differ in how they trade bias against variance.
+
+**IPS (inverse propensity scoring).**
+
+$$
+\hat V_{\mathrm{IPS}} = \frac{1}{n} \sum_i \frac{\pi(a_i \mid x_i)}{\beta(a_i \mid x_i)} r_i
+$$
+
+Here $n$ is the number of logged events, $x_i$ is the context, $a_i$ is the logged action, $r_i$ is the observed reward, and $w_i = \pi(a_i \mid x_i) / \beta(a_i \mid x_i)$ is the importance weight. It is unbiased if $\beta > 0$ wherever $\pi > 0$ and the propensities are correct; variance explodes with large weights.
+
+**SNIPS (self-normalised IPS).** Divide by $\sum_i w_i$ instead of $n$. It is slightly biased but has much lower variance.
+
+**A worked example.** Four logged events with logging propensities $\beta = (0.5, 0.5, 0.25, 0.5)$. A deterministic new policy would pick the logged action in events 1 and 3 only, so $\pi = (1, 0, 1, 0)$ and the weights are $w = (2, 0, 4, 0)$. Rewards (clicks) are $r = (1, 1, 1, 0)$.
+
+- IPS: $(2 \times 1 + 4 \times 1)/4 = 1.5$. A click-through rate of 1.5 is impossible: one rare, heavily weighted event has blown up the estimate.
+- SNIPS: $(2 + 4)/(2 + 4) = 1.0$, which at least stays in the valid range.
+
+**Doubly robust (DR).**
+
+$$
+\hat V_{\mathrm{DR}} = \frac{1}{n}\sum_i \Big[\hat r(x_i, \pi) + w_i \big(r_i - \hat r(x_i, a_i)\big)\Big]
+$$
+
+Here $\hat r(x, a)$ is a learned reward model, and $\hat r(x_i, \pi)$ is its predicted reward for whatever $\pi$ would do in context $x_i$. The first term is the model's direct estimate; the second corrects the model's error on the logged action, weighted by importance. DR is unbiased if either the propensities or the reward model is correct, and its variance is lower than IPS when the reward model is decent, because the weighted term is only a residual.
+
+**Replay (Li et al., 2011).** With uniformly random logging, keep only events where the new policy agrees with the logged action, and average their rewards. With 10 equally likely actions, about 10% of the logs survive, so you need a lot of random traffic.
+
+```mermaid
+flowchart TD
+    A[Logged data with propensities] --> B[Reward model available]
+    B -->|no| C[IPS or SNIPS]
+    B -->|yes| D[Doubly robust]
+    A --> E[Logging was uniform random]
+    E -->|yes| F[Replay]
+    C --> G[Shortlist for A/B test]
+    D --> G
+    F --> G
+```
+
+| Estimator | Bias | Variance | Needs |
+| --- | --- | --- | --- |
+| IPS | Unbiased with correct propensities and support | High | Propensities |
+| SNIPS | Slightly biased | Much lower | Propensities |
+| Doubly robust | Unbiased if either component is correct | Lower than IPS | Propensities and reward model |
+| Replay | Unbiased | Depends on match rate | Uniform random logging |
+
+**Slates.** For slates, the action space is combinatorial: with 1,000 candidates and 10 slots, almost every slate is unique, so per-slate propensities are tiny and weights explode. Pseudo-inverse estimators (Swaminathan et al., 2017) avoid this by assuming additive slate rewards (the slate's reward is a sum of per-slot contributions).
+
+**Why it matters in practice.** The practical truth: counterfactual evaluation is a filter for candidates to A/B test, not a replacement. See [Evaluation, metrics and the online-offline gap](./21_evaluation_metrics_and_the_online_offline_gap.md).
+
+### 18. Marketplace and creator-side objectives
+
+**The idea in one sentence.** On a two-sided platform the recommender also decides which creators get an audience, so it must keep supply healthy even when that costs some short-term consumer engagement.
+
+**Building intuition.** If the feed sends almost all exposure to established creators, new creators get no views, stop uploading, and in a year the catalogue is stale. Consumers would not notice this in any single session, so a consumer-only objective will never protect against it. Two-sided platforms must keep supply healthy.
+
+**Signals of supply health.**
+
+- Fraction of creators receiving at least $N$ impressions.
+- **Gini coefficient of exposure:** 0 means every creator gets the same exposure; values near 1 mean a few creators get almost all of it.
+- New-creator survival (do new creators keep posting?).
+- Creator retention.
+
+**A worked Gini example.** Four creators share exposure as $(0.7, 0.1, 0.1, 0.1)$. The Gini coefficient is the average absolute difference between all pairs divided by twice the mean:
+
+$$
+G = \frac{\sum_i \sum_j |x_i - x_j|}{2 n^2 \bar x}
+$$
+
+Here $x_i$ is creator $i$'s exposure share, $n$ is the number of creators and $\bar x$ is the mean share. The top creator differs by 0.6 from each of the other three, and those 3 pairs count twice in the double sum, giving $3.6$. The denominator is $2 \times 16 \times 0.25 = 8$, so $G = 0.45$. An equal split $(0.25, 0.25, 0.25, 0.25)$ gives $G = 0$.
+
+These signals trade off with short-term consumer engagement.
+
+**Common mechanisms.**
+
+- **Exposure floors** for new creators: guarantee each new creator a minimum number of impressions.
+- **Boost terms in the value model with decaying weights:** a new creator's items get a bonus that fades as they accumulate data.
+- **Constrained optimisation:** maximise consumer value subject to exposure distribution constraints, solved via dual variables that act as per-group boosts. If the constraint "new creators get at least 10% of exposure" is binding, its dual variable is a number, say 0.3, added to the score of every new-creator item; the optimiser raises it until the constraint is met.
+
+**A common confusion: creator-side experiments.** Creator-side experiments suffer interference. An A/B test treating 50% of users cannot show what happens to creators when 100% of traffic changes: each creator still receives half their traffic from control, so their behaviour barely changes. You need creator-side randomisation (randomise which creators get the treatment) or two-sided designs that randomise both sides.
+
+```mermaid
+flowchart LR
+    A[Policy shifts exposure] --> B[Creator impressions change]
+    B --> C[Creator motivation and uploads]
+    C --> D[Catalogue freshness and supply]
+    D --> E[Long-term consumer value]
+    E --> A
+```
+
+### 19. Trust, safety and integrity constraints
+
+**The idea in one sentence.** Integrity is a constraint layer that every candidate must pass, not a feature weight that engagement can outbid.
+
+**Building intuition.** If integrity were just one more term in the value model, a sufficiently engaging piece of borderline content could always buy its way to the top. Treating integrity as a constraint means some content is never shown regardless of its predicted engagement, and other content is capped no matter how well it scores.
+
+**The pattern has three layers.**
+
+- **Hard filters:** policy-violating content is removed at retrieval and again before serving.
+- **Soft demotions:** borderline content has its score multiplied by a penalty from a classifier. For example, an item with value 2.0 and a borderline penalty of 0.3 ranks as if its value were 0.6.
+- **Distribution limits:** no more than $k$ borderline items per session, enforced at re-rank.
+
+```mermaid
+flowchart LR
+    A[All candidate sources including exploration and fresh pools] --> B[Hard filter: remove violating content]
+    B --> C[Ranker and value model]
+    C --> D[Soft demotion: borderline penalty]
+    D --> E[Distribution limit per session]
+    E --> F[Final hard filter before serving]
+    F --> G[Slate]
+```
+
+**Why every source matters.** Crucially, integrity classifiers must be applied on *every* source, including exploration and fresh-content pools, because those are where violating content first appears: new uploads have not yet been reported, and exploration deliberately shows items the system knows little about.
+
+**Why guardrails matter.** Value-model tuning experiments must report integrity metrics as guardrails. Otherwise optimisation will slowly trade integrity for engagement, since borderline content often engages more. Each individual weight change looks like a small engagement win; only the integrity guardrail shows the accumulated cost.
+
+### Key takeaways
+
+- The funnel exists because of a per-request compute budget and because each stage optimises something different; the most common quality loss is **stage misalignment**, so measure retrieval against what the ranker wants (ranker-as-oracle recall), not just clicks.
+- Classic methods remain strong baselines: item-item CF is explainable and cheap, biases carry much of matrix factorisation's gain, and implicit ALS scales linearly thanks to $Y^\top C^u Y = Y^\top Y + Y^\top (C^u - I) Y$.
+- Neural retrieval is extreme classification served by ANN; in-batch negatives need **logQ correction** unless de-popularisation is a deliberate choice.
+- Ranking predicts many events; the **value model** weights are policy, tuned by online experiments or constrained optimisation.
+- Re-ranking handles slate-level goals: MMR penalises the nearest neighbour, DPPs penalise joint redundancy, and **calibration** fixes the static amplification of a user's majority interest.
+- Exploration, propensity logging and inverse propensity weighting break the rich-get-richer loop; calibration fixes static filter bubbles, exploration and long-term objectives fix the dynamic loop.
+- Long-term optimisation in recsys is mostly **off-policy policy gradient** with estimated behaviour propensities and top-K correction, and counterfactual estimators (IPS, SNIPS, DR, replay) shortlist ideas for A/B tests rather than replace them.
+- Real-time features, multi-surface sharing (STAR, MMoE/PLE), creator-side health and integrity constraints are where production systems win or fail; each needs its own guardrails and, for creators, its own experiment design.
 
 ## Question bank
 

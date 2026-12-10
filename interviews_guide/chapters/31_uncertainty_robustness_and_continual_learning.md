@@ -29,38 +29,104 @@ Where senior candidates plateau: they know the words (MC dropout, ECE, conformal
 
 ## Primer: what you must own
 
-### Two kinds of uncertainty
+This primer covers how a production model knows what it does not know, and what to do about it. It starts with the two kinds of uncertainty and the practical ways to estimate them, moves to calibration and conformal prediction (turning scores into trustworthy probabilities and sets), then to distribution shift (how to name it, detect it and correct for it), and ends with continual learning, robust training, adversarial pressure and uncertainty in LLMs. Each section opens with the idea in one sentence, builds intuition with a small worked example, and only then gives the formulas, with every symbol defined.
 
-**Aleatoric** uncertainty is noise in the data-generating process: given a perfectly known model, the outcome is still random. Whether a user clicks an ad is aleatoric to a large extent; a CTR of 2% means 98% of identical impressions do not click, and no amount of data removes that. **Epistemic** uncertainty is uncertainty about the model itself, from limited data; it shrinks as data grows. A new advertiser with 300 impressions has large epistemic uncertainty about its CTR; a head advertiser with 300 million has almost none, even though both have the same aleatoric noise.
+### 1. Two kinds of uncertainty
 
-The decision consequences differ. Aleatoric uncertainty should be predicted (the probability itself is the answer) and priced in. Epistemic uncertainty should be reduced: explore, collect labels, abstain, or fall back to a prior.
+**The idea in one sentence.** Some uncertainty is randomness in the world that no model can remove (aleatoric), and some is ignorance in the model that more data would remove (epistemic), and the two call for different actions.
 
-With a posterior (or any distribution) over parameters $p(\theta \mid \mathcal{D})$, the predictive distribution is $p(y \mid x) = \mathbb{E}_{\theta}[p(y \mid x, \theta)]$. Its entropy decomposes exactly:
+**Building intuition.** **Aleatoric** uncertainty is noise in the data-generating process: given a perfectly known model, the outcome is still random. Whether a user clicks an ad is aleatoric to a large extent; a CTR of 2% means 98% of identical impressions do not click, and no amount of data removes that.
+
+**Epistemic** uncertainty is uncertainty about the model itself, from limited data; it shrinks as data grows. A new advertiser with 300 impressions has large epistemic uncertainty about its CTR; a head advertiser with 300 million has almost none, even though both have the same aleatoric noise.
+
+Put numbers on it. Suppose both advertisers truly have a 2% CTR. The standard error of an observed click rate is $\sqrt{p(1-p)/n}$:
+
+- New advertiser, $n = 300$: $\sqrt{0.02 \times 0.98 / 300} \approx 0.0081$. The estimate is "2% plus or minus 0.8 points", about 40% relative error. That is epistemic.
+- Head advertiser, $n = 300{,}000{,}000$: $\sqrt{0.0196 / 3 \times 10^{8}} \approx 0.000008$. The estimate is essentially exact.
+
+Yet for both, any single impression is a coin flip that lands "click" 2% of the time. That part is aleatoric and identical.
+
+**The decision consequences differ.** Aleatoric uncertainty should be predicted (the probability itself is the answer) and priced in. Epistemic uncertainty should be reduced: explore, collect labels, abstain, or fall back to a prior.
+
+The diagram below shows the two branches.
+
+```mermaid
+flowchart LR
+    A[Uncertain prediction] --> B[Which kind]
+    B -->|aleatoric: noise in outcome| C[Predict the probability and price it in]
+    B -->|epistemic: too little data| D[Reduce it]
+    D --> E[Explore or collect labels]
+    D --> F[Abstain or fall back to a prior]
+```
+
+**The formula: splitting total uncertainty.** Suppose we have a posterior, or any distribution, over parameters $p(\theta \mid \mathcal{D})$. Here $\theta$ are the model parameters and $\mathcal{D}$ is the training data. In practice "a distribution over parameters" can simply mean "the members of an ensemble". The predictive distribution averages the predictions of every plausible model:
+
+$$
+p(y \mid x) = \mathbb{E}_{\theta}[p(y \mid x, \theta)]
+$$
+
+Here $x$ is the input, $y$ the label, and $\mathbb{E}_\theta$ an average over parameter draws. Its entropy (a measure of spread, written $\mathcal{H}$) decomposes exactly:
 
 $$
 \underbrace{\mathcal{H}\big[\mathbb{E}_{\theta} p(y \mid x,\theta)\big]}_{\text{total}} = \underbrace{\mathbb{E}_{\theta}\, \mathcal{H}\big[p(y \mid x,\theta)\big]}_{\text{aleatoric}} + \underbrace{\mathcal{I}(y; \theta \mid x, \mathcal{D})}_{\text{epistemic}}.
 $$
 
-The mutual information term (the "BALD" score of Houlsby et al., 2011) is large when ensemble members or posterior samples are individually confident but disagree. For regression with Gaussian heads, the law of total variance gives the analogue: $\operatorname{Var}[y] = \mathbb{E}_\theta[\sigma^2_\theta(x)] + \operatorname{Var}_\theta[\mu_\theta(x)]$.
+The left side is the entropy of the averaged prediction. The first term on the right is the average entropy of each individual model, which is the noise every model agrees on. The second term, $\mathcal{I}$, is the mutual information between the label and the parameters: how much learning the true $\theta$ would tell you about $y$.
 
-A single softmax output is total uncertainty under one point estimate; it contains no epistemic term. A ReLU network can be arbitrarily confident far from the training data, because its logits grow linearly along rays away from the data (Hein et al., 2019). This is why "max softmax probability" is a weak OOD signal on its own.
+**Worked example.** Take a click model and a two-member ensemble. Entropies are in nats (natural log); a fair coin has entropy $\ln 2 \approx 0.693$.
 
-### Approximate Bayesian deep learning
+| Case | Member predictions | Averaged prediction | Total | Aleatoric | Epistemic |
+|---|---|---|---|---|---|
+| Agree, both unsure | 0.5, 0.5 | 0.5 | 0.693 | 0.693 | 0 |
+| Disagree, both confident | 0.95, 0.05 | 0.5 | 0.693 | 0.199 | 0.494 |
 
-Exact posteriors over millions of weights are intractable. The approximations used in practice:
+Both cases output the same averaged probability, 0.5, and the same total entropy. But in the second case each member is confident: $\mathcal{H}(0.95) = -0.95\ln 0.95 - 0.05 \ln 0.05 \approx 0.049 + 0.150 = 0.199$. The rest of the total, $0.693 - 0.199 = 0.494$, is disagreement, which is epistemic. This is exactly what the mutual information term detects. It is known as the **"BALD" score** of Houlsby et al., 2011, and it is large when ensemble members or posterior samples are individually confident but disagree.
 
-- **MC dropout** (Gal and Ghahramani, 2016). Keep dropout on at inference and average $T$ stochastic passes. Interpretable as variational inference with a particular Bernoulli family. Cheap to add, but the posterior is crude: the uncertainty scale is tied to the dropout rate chosen for regularisation, and it often underestimates epistemic uncertainty off-distribution. Costs $T$ forward passes.
-- **Deep ensembles** (Lakshminarayanan et al., 2017). Train $M$ (typically 3 to 10) networks from different random initialisations and data orders; average predictions. Not formally Bayesian, but empirically the strongest baseline for both calibration and shift robustness (Ovadia et al., 2019), because different initialisations land in different modes of the loss landscape, which local approximations cannot capture. Costs $M\times$ training and serving. Cheaper variants: BatchEnsemble (rank-one perturbations), multi-head ensembles sharing a trunk, snapshot ensembles from a cyclic learning rate.
-- **Laplace approximation** (MacKay, 1992; Daxberger et al., 2021). Fit a Gaussian at the MAP estimate with precision equal to the Hessian of the negative log posterior: $p(\theta \mid \mathcal{D}) \approx \mathcal{N}(\theta^*, H^{-1})$, $H = \nabla^2_\theta[-\log p(\mathcal{D} \mid \theta) - \log p(\theta)]_{\theta^*}$. Post hoc: no retraining. In practice use the generalised Gauss-Newton or Fisher in place of the Hessian, in a Kronecker-factored or diagonal form, and often only on the last layer.
-- **Last-layer Bayesian** ("neural linear"; Riquelme et al., 2018; Snoek et al., 2015). Freeze the network as a feature extractor $\phi(x)$ and put an exact Bayesian linear (or GLM with Laplace) model on top. For Bayesian linear regression with prior $\mathcal{N}(0, \lambda^{-1} I)$ and noise $\sigma^2$:
+**The regression analogue.** For regression with Gaussian heads, where each model $\theta$ predicts a mean $\mu_\theta(x)$ and a variance $\sigma^2_\theta(x)$, the law of total variance gives the analogue:
+
+$$
+\operatorname{Var}[y] = \mathbb{E}_\theta[\sigma^2_\theta(x)] + \operatorname{Var}_\theta[\mu_\theta(x)]
+$$
+
+The first term is the average predicted noise (aleatoric); the second is how much the members' means disagree (epistemic). For example, three members predicting means 1, 2 and 3, each with noise variance 0.5, give aleatoric $0.5$, epistemic $\tfrac{1}{3}(1 + 0 + 1) \approx 0.667$, and total $\approx 1.167$.
+
+**A common confusion.** A single softmax output is total uncertainty under one point estimate; it contains no epistemic term. There is only one model, so there is nothing to disagree. Worse, a ReLU network can be arbitrarily confident far from the training data, because its logits grow linearly along rays away from the data (Hein et al., 2019). Walk far enough in any direction and one logit dominates, so softmax approaches 1. This is why "max softmax probability" is a weak out-of-distribution (OOD) signal on its own.
+
+### 2. Approximate Bayesian deep learning
+
+**The idea in one sentence.** Since we cannot compute an exact posterior over millions of weights, we use cheap stand-ins (dropout sampling, ensembles, a Gaussian around the trained weights, or an exact Bayesian model on the last layer) to get a usable epistemic signal.
+
+**Building intuition.** Section 1 needed "a distribution over parameters". Exact posteriors over millions of weights are intractable. Each practical method below answers the question "what are some other plausible models?" in a different way: randomly switch off neurons, train several networks, bend a Gaussian around the one we have, or stay exact but only on the last layer.
+
+**MC dropout** (Gal and Ghahramani, 2016). Keep dropout on at inference and average $T$ stochastic passes. Each pass drops a different random set of neurons, so each pass is a slightly different model. It is interpretable as variational inference with a particular Bernoulli family. It is cheap to add, but the posterior is crude: the uncertainty scale is tied to the dropout rate chosen for regularisation, and it often underestimates epistemic uncertainty off-distribution. It costs $T$ forward passes.
+
+**Deep ensembles** (Lakshminarayanan et al., 2017). Train $M$ (typically 3 to 10) networks from different random initialisations and data orders; average predictions. They are not formally Bayesian, but empirically they are the strongest baseline for both calibration and shift robustness (Ovadia et al., 2019). The reason: different initialisations land in different modes of the loss landscape (different valleys that fit the data equally well), which local approximations cannot capture. They cost $M\times$ training and serving. Cheaper variants are BatchEnsemble (rank-one perturbations of shared weights), multi-head ensembles sharing a trunk, and snapshot ensembles from a cyclic learning rate (save a checkpoint at each low point of the cycle).
+
+**Laplace approximation** (MacKay, 1992; Daxberger et al., 2021). Fit a Gaussian at the MAP estimate (the trained weights $\theta^*$) with precision (inverse covariance) equal to the Hessian of the negative log posterior:
+
+$$
+p(\theta \mid \mathcal{D}) \approx \mathcal{N}(\theta^*, H^{-1}), \qquad H = \nabla^2_\theta\big[-\log p(\mathcal{D} \mid \theta) - \log p(\theta)\big]_{\theta^*}
+$$
+
+Here $H$ measures the curvature of the loss at $\theta^*$. A sharply curved direction means the data pins that weight down tightly, so the Gaussian is narrow there; a flat direction means the weight could move freely, so the Gaussian is wide. The method is post hoc: no retraining. In practice use the generalised Gauss-Newton or Fisher matrix in place of the Hessian, in a Kronecker-factored or diagonal form, and often only on the last layer.
+
+**Last-layer Bayesian, or "neural linear"** (Riquelme et al., 2018; Snoek et al., 2015). Freeze the network as a feature extractor $\phi(x)$ and put an exact Bayesian linear (or GLM with Laplace) model on top. For Bayesian linear regression with prior $\mathcal{N}(0, \lambda^{-1} I)$ and noise $\sigma^2$:
 
 $$
 A = \lambda I + \sigma^{-2}\sum_i \phi_i \phi_i^\top, \qquad \mu_w = \sigma^{-2} A^{-1}\sum_i \phi_i y_i, \qquad \operatorname{Var}[f(x)] = \phi(x)^\top A^{-1} \phi(x).
 $$
 
-  This is the same quantity LinUCB uses as its exploration bonus. It is cheap ($d \times d$ with $d$ of a few hundred), updatable online with rank-one updates, and captures epistemic uncertainty in the directions of feature space the data has not covered. It misses uncertainty in the representation itself.
+Here $\phi_i = \phi(x_i)$ is the feature vector of training example $i$, $y_i$ its label, $\lambda$ the prior precision (how strongly weights are pulled to zero), $A$ the posterior precision matrix, $\mu_w$ the posterior mean of the last-layer weights, and $\operatorname{Var}[f(x)]$ the epistemic variance of the prediction at a new input.
 
-**Epistemic neural networks** (Osband et al., 2023) generalise the idea: a network $f_\theta(x, z)$ takes an epistemic index $z$ sampled from a reference distribution, and the joint predictions across inputs for a fixed $z$ express epistemic uncertainty. Ensembles are the case where $z$ selects a member; the **epinet** is a small additive network on top of a frozen base that takes $z$ and the base features, giving ensemble-quality joint predictions at a fraction of the cost. The key insight is that marginal calibration is not enough for decision-making; what matters for exploration is the quality of **joint** predictions (how beliefs about one item change after observing another), which they evaluate with joint log-loss.
+*Worked example.* Take 2-dimensional features, $\lambda = 1$, $\sigma^2 = 1$, and 100 training points, all with $\phi = (1, 0)$. Then $A = \operatorname{diag}(1 + 100, 1) = \operatorname{diag}(101, 1)$. For a new input with $\phi = (1, 0)$, the variance is $1/101 \approx 0.01$: well covered, confident. For a new input with $\phi = (0, 1)$, the variance is $1/1 = 1$: a direction the data never explored, so the model is as uncertain as its prior. This is the sense in which neural linear captures epistemic uncertainty in the directions of feature space the data has not covered.
+
+This is the same quantity LinUCB uses as its exploration bonus. It is cheap ($d \times d$ with $d$ of a few hundred), updatable online with rank-one updates (each new example adds $\phi\phi^\top$ to $A$), and captures uncovered directions well. Its limitation is that it misses uncertainty in the representation itself: if $\phi$ maps a novel input onto familiar features, the last layer cannot tell.
+
+**Epistemic neural networks** (Osband et al., 2023) generalise the idea. A network $f_\theta(x, z)$ takes an epistemic index $z$ sampled from a reference distribution, and the joint predictions across inputs for a fixed $z$ express epistemic uncertainty. Ensembles are the case where $z$ selects a member. The **epinet** is a small additive network on top of a frozen base that takes $z$ and the base features, giving ensemble-quality joint predictions at a fraction of the cost.
+
+The key insight is that marginal calibration is not enough for decision-making. What matters for exploration is the quality of **joint** predictions: how beliefs about one item change after observing another. For example, if two ads share a creative style, a click on one should raise beliefs about the other; a model with good per-item probabilities but no joint structure cannot express that. They evaluate this with joint log-loss.
+
+**Comparing the methods.**
 
 | Method | Training cost | Serving cost | Captures multimodality | Typical use |
 |---|---|---|---|---|
@@ -70,21 +136,64 @@ $$
 | Neural linear | ~1x | ~1x plus a d-by-d product | No | Contextual bandits, exploration |
 | Epinet | ~1x plus small head | ~1x plus small head | Partially | Exploration at scale |
 
-### Calibration and proper scoring rules
+The decision flow below is a reasonable default for picking one.
 
-A probabilistic classifier is **calibrated** if $P(y = 1 \mid \hat p(x) = p) = p$ for all $p$. Calibration is not accuracy: a model that always predicts the base rate is perfectly calibrated and useless. What we want is calibration plus **sharpness** (resolution).
+```mermaid
+flowchart TD
+    A[Need epistemic uncertainty] --> B[Can you afford M times training and serving]
+    B -->|yes| C[Deep ensemble]
+    B -->|no| D[Is the model already trained and frozen]
+    D -->|yes| E[Last-layer Laplace]
+    D -->|no| F[Is the use exploration or bandits]
+    F -->|yes, small budget| G[Neural linear]
+    F -->|yes, at scale| H[Epinet]
+    F -->|no, quick test| I[MC dropout]
+```
 
-A scoring rule $S(\hat p, y)$ is **proper** if the expected score under the true distribution $q$ is optimised by reporting $\hat p = q$, and strictly proper if uniquely so. Log loss $-y\log\hat p - (1-y)\log(1-\hat p)$ and the Brier score $(\hat p - y)^2$ are strictly proper. For Brier, $\mathbb{E}_{y\sim q}[(\hat p - y)^2] = (\hat p - q)^2 + q(1-q)$, minimised at $\hat p = q$. Accuracy and AUC are not proper: AUC is invariant to any monotone transform, so it is blind to calibration.
+### 3. Calibration and proper scoring rules
 
-The Murphy decomposition of the Brier score, binned by predicted value, makes the trade-off explicit:
+**The idea in one sentence.** A calibrated model's "30%" really happens 30% of the time, and proper scoring rules are the losses that reward a model for reporting its true belief.
+
+**Building intuition.** A probabilistic classifier is **calibrated** if
+
+$$
+P(y = 1 \mid \hat p(x) = p) = p \quad \text{for all } p
+$$
+
+Here $\hat p(x)$ is the model's predicted probability. In words: among all impressions where the model said 0.3, 30% should click. Calibration is not accuracy: a model that always predicts the base rate is perfectly calibrated and useless. What we want is calibration plus **sharpness** (resolution): predictions that are both honest and spread out, separating likely clickers from unlikely ones.
+
+**Proper scoring rules.** A scoring rule $S(\hat p, y)$ is **proper** if the expected score under the true distribution $q$ is optimised by reporting $\hat p = q$, and strictly proper if uniquely so. Log loss $-y\log\hat p - (1-y)\log(1-\hat p)$ and the Brier score $(\hat p - y)^2$ are strictly proper. For Brier:
+
+$$
+\mathbb{E}_{y\sim q}[(\hat p - y)^2] = (\hat p - q)^2 + q(1-q)
+$$
+
+which is minimised at $\hat p = q$. For example, if the true rate is $q = 0.3$, reporting 0.3 scores $0 + 0.21 = 0.21$, while reporting 0.5 scores $0.04 + 0.21 = 0.25$. Lying costs you. Accuracy and AUC are not proper: AUC is invariant to any monotone transform, so it is blind to calibration. Squaring every prediction leaves AUC unchanged and wrecks calibration.
+
+**The Murphy decomposition.** Binning the Brier score by predicted value makes the trade-off explicit:
 
 $$
 \text{Brier} = \underbrace{\sum_b \tfrac{n_b}{N}(\bar p_b - \bar y_b)^2}_{\text{reliability (lower better)}} - \underbrace{\sum_b \tfrac{n_b}{N}(\bar y_b - \bar y)^2}_{\text{resolution (higher better)}} + \underbrace{\bar y(1-\bar y)}_{\text{uncertainty}}.
 $$
 
+Here $b$ indexes bins, $n_b$ is the count in bin $b$, $N$ the total, $\bar p_b$ the mean prediction in the bin, $\bar y_b$ the observed rate in the bin and $\bar y$ the overall rate. Reliability is miscalibration; resolution is how far the bins' outcomes spread from the base rate; uncertainty is fixed by the data.
+
+*Worked example.* 100 impressions. Bin 1: 80 predicted at 0.1, 4 clicks ($\bar y_1 = 0.05$). Bin 2: 20 predicted at 0.6, 14 clicks ($\bar y_2 = 0.7$). Overall $\bar y = 0.18$.
+
+- Reliability: $0.8 \times 0.05^2 + 0.2 \times 0.1^2 = 0.002 + 0.002 = 0.004$.
+- Resolution: $0.8 \times 0.13^2 + 0.2 \times 0.52^2 = 0.0135 + 0.0541 = 0.0676$.
+- Uncertainty: $0.18 \times 0.82 = 0.1476$.
+- Brier: $0.004 - 0.0676 + 0.1476 = 0.084$, matching the direct computation $(4 \times 0.81 + 76 \times 0.01 + 14 \times 0.16 + 6 \times 0.36)/100 = 0.084$.
+
 Log loss admits the analogous decomposition into a calibration term and a refinement term. This is why minimising log loss on held-out data gives calibration "for free" in distribution, and why CTR models trained with log loss on unbiased samples are usually well calibrated in aggregate.
 
-**Expected calibration error** bins predictions into $B$ bins and computes $\text{ECE} = \sum_b \frac{n_b}{N}\lvert \bar y_b - \bar p_b \rvert$. Pitfalls that a Staff candidate should list unprompted:
+**Expected calibration error.** ECE bins predictions into $B$ bins and computes
+
+$$
+\text{ECE} = \sum_b \frac{n_b}{N}\lvert \bar y_b - \bar p_b \rvert
+$$
+
+In the example above, $\text{ECE} = 0.8 \times 0.05 + 0.2 \times 0.1 = 0.06$. Pitfalls that a Staff candidate should list unprompted:
 
 - It is binning-dependent; equal-width bins on a CTR model put 99% of the mass in the first bin. Use equal-mass (adaptive) bins.
 - It is biased upward for small bins (estimation noise looks like miscalibration) and can be gamed: predicting the base rate gives ECE near zero.
@@ -92,33 +201,88 @@ Log loss admits the analogous decomposition into a calibration term and a refine
 - Top-label ECE for multiclass hides miscalibration in non-argmax classes; classwise ECE is stricter.
 - Aggregate calibration hides slice miscalibration. In ads, the auction cares about calibration per advertiser, per placement and per bid range, and errors cancel in aggregate.
 
-For ads the standard metric is the **calibration ratio** $\sum_i \hat p_i / \sum_i y_i$ (predicted over observed clicks), reported per slice, with a target band such as 0.95 to 1.05.
+**The ads metric.** For ads the standard metric is the **calibration ratio** $\sum_i \hat p_i / \sum_i y_i$ (predicted over observed clicks), reported per slice, with a target band such as 0.95 to 1.05. In the example, predicted clicks are $80 \times 0.1 + 20 \times 0.6 = 20$ against 18 observed, a ratio of 1.11: over-predicting, outside the band. Because the auction charges on predicted CTR, an 11% over-prediction means systematically overbidding for these impressions.
 
-**Post hoc recalibration.** Platt scaling fits $\sigma(a z + b)$ on logits $z$ over a held-out set. **Temperature scaling** (Guo et al., 2017) is the one-parameter multiclass version, $\operatorname{softmax}(z/T)$, fitted by minimising NLL on a validation set; it does not change the argmax or any ranking, only confidence. Modern deep nets trained to near-zero training loss are typically overconfident, so $T > 1$. **Isotonic regression** is non-parametric and monotone; flexible but overfits with little data and creates flat steps (ties) that hurt ranking within a step. Histogram binning and beta calibration sit in between. In production ranking, a calibration layer is often a small piecewise-linear or isotonic map per slice, trained on the most recent hours of data.
+### 4. Recalibration, and calibration under shift
 
-**Calibration under shift.** Post hoc calibration is fitted on one distribution and does not transfer. Ovadia et al. (2019) showed that temperature-scaled models degrade in calibration under covariate shift, while ensembles degrade more gracefully. Two shifts have closed-form corrections:
+**The idea in one sentence.** A small monotone map fitted after training can fix a model's confidence without touching its ranking, but that fix only holds on the distribution it was fitted on, except for a few shifts with exact closed-form corrections.
 
-- **Negative downsampling.** If negatives are kept with rate $w$ during training, the model learns odds inflated by $1/w$. The correction is
+**Post hoc recalibration methods.**
+
+- **Platt scaling** fits $\sigma(a z + b)$ on logits $z$ over a held-out set, where $\sigma$ is the sigmoid and $a, b$ are two learned scalars.
+- **Temperature scaling** (Guo et al., 2017) is the one-parameter multiclass version, $\operatorname{softmax}(z/T)$, fitted by minimising NLL on a validation set. It does not change the argmax or any ranking, only confidence. Modern deep nets trained to near-zero training loss are typically overconfident, so $T > 1$. Example: logits $(3, 1, 0)$ give top probability $0.84$ at $T = 1$ and $0.63$ at $T = 2$; the top class is unchanged.
+- **Isotonic regression** is non-parametric and monotone; flexible but overfits with little data and creates flat steps (ties) that hurt ranking within a step.
+- **Histogram binning and beta calibration** sit in between.
+
+In production ranking, a calibration layer is often a small piecewise-linear or isotonic map per slice, trained on the most recent hours of data.
+
+**Calibration under shift.** Post hoc calibration is fitted on one distribution and does not transfer. Ovadia et al. (2019) showed that temperature-scaled models degrade in calibration under covariate shift, while ensembles degrade more gracefully. Two shifts have closed-form corrections.
+
+**Negative downsampling.** If negatives are kept with rate $w$ during training, the model learns odds inflated by $1/w$. The correction is
 
 $$
 p = \frac{q}{q + (1-q)/w},
 $$
 
-  where $q$ is the model output. Forgetting this after changing $w$ is one of the most common calibration incidents in ads.
-- **Label (prior) shift.** If $p(x \mid y)$ is fixed and the class prior moves from $\pi_s$ to $\pi_t$, then $p_t(y \mid x) \propto p_s(y \mid x)\,\pi_t(y)/\pi_s(y)$. For binary, multiply the odds by $\frac{\pi_t/(1-\pi_t)}{\pi_s/(1-\pi_s)}$, which is a bias shift on the logit.
+where $q$ is the model output and $p$ the corrected probability. Example: with $w = 0.1$ (keep 10% of non-clicks), a raw output $q = 0.5$ means odds of 1 in the training data, which is odds of 0.1 in reality, so $p = 0.5 / (0.5 + 5) \approx 0.091$. Forgetting this after changing $w$ is one of the most common calibration incidents in ads.
 
-### Conformal prediction
+**Label (prior) shift.** If $p(x \mid y)$ is fixed and the class prior moves from $\pi_s$ to $\pi_t$, then
 
-Conformal prediction turns any model into one that outputs **sets** (or intervals) with a finite-sample, distribution-free coverage guarantee. Split conformal (Vovk et al., 2005; Lei et al., 2018; Angelopoulos and Bates, 2021, *A Gentle Introduction to Conformal Prediction*):
+$$
+p_t(y \mid x) \propto p_s(y \mid x)\,\frac{\pi_t(y)}{\pi_s(y)}
+$$
+
+For binary, multiply the odds by $\frac{\pi_t/(1-\pi_t)}{\pi_s/(1-\pi_s)}$, which is a bias shift on the logit. Example: spam prevalence doubles from 1% to 2%. The odds multiplier is $(0.02/0.98)/(0.01/0.99) \approx 2.02$, a logit shift of $\ln 2.02 \approx 0.70$. A message the model scored at 0.10 (odds 0.111) becomes odds 0.224, probability about 0.18.
+
+The pipeline below shows where these corrections sit in a typical ads stack.
+
+```mermaid
+flowchart LR
+    A[Model trained on downsampled data] --> B[Raw score q]
+    B --> C[Downsampling correction with rate w]
+    C --> D[Prior shift logit offset if needed]
+    D --> E[Per-slice isotonic or piecewise-linear map]
+    E --> F[Calibrated pCTR to auction]
+    F --> G[Monitor calibration ratio per slice]
+    G -->|refit on recent hours| E
+```
+
+### 5. Conformal prediction
+
+**The idea in one sentence.** Conformal prediction wraps any model so it outputs a set or interval that contains the truth with a guaranteed probability, using only a held-out calibration set and no assumptions about the model or the data distribution.
+
+**Building intuition.** Imagine you score 99 held-out examples by how "surprised" the model was by the true label. If you draw a line at the 90th most surprising score, then a new example, exchangeable with the others, has at least a 90% chance of falling below that line. Every label that would fall below the line goes into the prediction set. That is the whole method; the formal version is split conformal (Vovk et al., 2005; Lei et al., 2018; Angelopoulos and Bates, 2021, *A Gentle Introduction to Conformal Prediction*):
 
 1. Train the model on one split.
 2. On a calibration split of $n$ exchangeable points, compute non-conformity scores $s_i = s(x_i, y_i)$, for example $1 - \hat p(y_i \mid x_i)$ for classification or $\lvert y_i - \hat\mu(x_i)\rvert$ for regression.
 3. Let $\hat q$ be the $\lceil (n+1)(1-\alpha) \rceil$-th smallest score.
 4. Output $C(x) = \{y : s(x, y) \le \hat q\}$.
 
-**Guarantee:** $1 - \alpha \le P(y_{n+1} \in C(x_{n+1})) \le 1 - \alpha + \frac{1}{n+1}$ (upper bound when scores have no ties). The proof is an exchangeability argument: the test score $s_{n+1}$ is equally likely to occupy any of the $n+1$ ranks among $\{s_1, \dots, s_{n+1}\}$, so $P(s_{n+1} \le \text{the } k\text{-th smallest of the calibration scores}) \ge k/(n+1)$; choosing $k = \lceil (n+1)(1-\alpha)\rceil$ gives at least $1-\alpha$.
+Here $\alpha$ is the allowed miscoverage (0.1 for 90% coverage), $\hat p(y \mid x)$ is the model's class probability, $\hat\mu(x)$ its regression prediction, and "exchangeable" means the order of the points carries no information (i.i.d. is a special case).
 
-What the guarantee is not: it is **marginal**, averaged over $x$ and over the calibration draw, not conditional on $x$. A model can over-cover easy inputs and under-cover a minority slice while meeting $1-\alpha$ overall. Exact conditional coverage is impossible in general without assumptions; practical remedies are group-conditional (Mondrian) conformal, which calibrates separately per slice, and adaptive scores such as APS (Romano et al., 2020), which accumulate sorted class probabilities so sets grow for ambiguous inputs. Set size, not coverage, is the efficiency metric: a bad model gets the same coverage with larger sets.
+The flow below shows the split.
+
+```mermaid
+flowchart LR
+    A[Training split] --> B[Fit any model]
+    B --> C[Score calibration split]
+    C --> D[Non-conformity scores]
+    D --> E[Take the quantile q-hat]
+    E --> F[New input]
+    F --> G[Prediction set: all labels with score at most q-hat]
+```
+
+*Worked example.* With $n = 99$ and $\alpha = 0.1$, $\lceil 100 \times 0.9 \rceil = 90$, so $\hat q$ is the 90th smallest score. Suppose it is 0.75. For classification with $s = 1 - \hat p$, a label is in the set if $\hat p \ge 0.25$. An input with probabilities $(0.6, 0.3, 0.1)$ gets the set {A, B}; an input with $(0.95, 0.03, 0.02)$ gets {A}. Ambiguous inputs get bigger sets automatically.
+
+**The guarantee.**
+
+$$
+1 - \alpha \le P\big(y_{n+1} \in C(x_{n+1})\big) \le 1 - \alpha + \frac{1}{n+1}
+$$
+
+The upper bound holds when scores have no ties. In the example, coverage is between 90% and 91%. The proof is an exchangeability argument: the test score $s_{n+1}$ is equally likely to occupy any of the $n+1$ ranks among $\{s_1, \dots, s_{n+1}\}$, so $P(s_{n+1} \le \text{the } k\text{-th smallest of the calibration scores}) \ge k/(n+1)$; choosing $k = \lceil (n+1)(1-\alpha)\rceil$ gives at least $1-\alpha$.
+
+**What the guarantee is not.** It is **marginal**, averaged over $x$ and over the calibration draw, not conditional on $x$. A model can over-cover easy inputs and under-cover a minority slice while meeting $1-\alpha$ overall. Exact conditional coverage is impossible in general without assumptions. Practical remedies are group-conditional (Mondrian) conformal, which calibrates separately per slice, and adaptive scores such as APS (Romano et al., 2020), which accumulate sorted class probabilities so sets grow for ambiguous inputs. Set size, not coverage, is the efficiency metric: a bad model gets the same coverage with larger sets.
 
 **Conformal for ranking and retrieval.** The natural object is "how deep do we need to retrieve so that the relevant item is included with probability $1-\alpha$", or "which score threshold keeps recall above $1-\alpha$". Conformal risk control (Angelopoulos et al., 2022) generalises the quantile step to any bounded loss monotone in a threshold $\lambda$ (such as false negative rate of a retrieved set): choose
 
@@ -126,84 +290,163 @@ $$
 \hat\lambda = \inf\Big\{\lambda : \tfrac{n}{n+1}\hat R_n(\lambda) + \tfrac{B}{n+1} \le \alpha \Big\},
 $$
 
-where $\hat R_n$ is the empirical risk on calibration queries and $B$ the loss upper bound. Then $\mathbb{E}[L_{n+1}(\hat\lambda)] \le \alpha$. Applied to retrieval: per-query adaptive depth (retrieve until the score falls below $\hat\lambda$), or a RAG system that passes a variable number of passages so that the answer-bearing passage is included with 90% probability.
+where $\hat R_n$ is the empirical risk on calibration queries and $B$ the loss upper bound. Then $\mathbb{E}[L_{n+1}(\hat\lambda)] \le \alpha$, where $L_{n+1}$ is the loss on a new query. For example, with $n = 99$ queries, $B = 1$ and $\alpha = 0.1$, we need $0.99\,\hat R_n + 0.01 \le 0.1$, so the empirical miss rate must be at most about 9.1%. Applied to retrieval: per-query adaptive depth (retrieve until the score falls below $\hat\lambda$), or a RAG system that passes a variable number of passages so that the answer-bearing passage is included with 90% probability.
 
-**Adaptive conformal under drift.** Exchangeability breaks under shift. Adaptive conformal inference (Gibbs and Candès, 2021) adjusts the miscoverage level online: with $\text{err}_t = 1$ if $y_t \notin C_t(x_t)$,
+**Adaptive conformal under drift.** Exchangeability breaks under shift. Adaptive conformal inference (Gibbs and Candès, 2021) adjusts the miscoverage level online. With $\text{err}_t = 1$ if $y_t \notin C_t(x_t)$ and 0 otherwise,
 
 $$
 \alpha_{t+1} = \alpha_t + \gamma\,(\alpha - \text{err}_t).
 $$
 
-It guarantees long-run average miscoverage $\left\lvert \frac{1}{T}\sum_t \text{err}_t - \alpha \right\rvert \le \frac{\max(\alpha_1, 1-\alpha_1) + \gamma}{\gamma T}$ for any sequence, adversarial included. The step size $\gamma$ trades adaptation speed against volatility of set size. Weighted conformal (Tibshirani et al., 2019) handles known covariate shift by reweighting calibration scores with $w(x) = p_t(x)/p_s(x)$.
+Here $\alpha$ is the target, $\alpha_t$ the level actually used at step $t$, and $\gamma$ a step size. With $\alpha = 0.1$ and $\gamma = 0.01$, a miss lowers $\alpha_t$ by 0.009 (bigger sets next time) and a hit raises it by 0.001; these balance exactly when misses occur 10% of the time. It guarantees long-run average miscoverage
 
-### Distribution shift: taxonomy
+$$
+\left\lvert \frac{1}{T}\sum_t \text{err}_t - \alpha \right\rvert \le \frac{\max(\alpha_1, 1-\alpha_1) + \gamma}{\gamma T}
+$$
 
-Write the joint as $p(x, y)$, source $s$ (training) and target $t$ (serving).
+for any sequence, adversarial included. With $\alpha_1 = 0.1$, $\gamma = 0.01$ and $T = 10{,}000$, the bound is $0.91 / 100 \approx 0.009$. The step size $\gamma$ trades adaptation speed against volatility of set size. Weighted conformal (Tibshirani et al., 2019) handles known covariate shift by reweighting calibration scores with $w(x) = p_t(x)/p_s(x)$.
+
+### 6. Distribution shift: taxonomy
+
+**The idea in one sentence.** Shift means serving data no longer looks like training data, and naming which part of the joint distribution moved tells you which fix can work.
+
+**Building intuition.** Write the joint as $p(x, y)$, with source $s$ (training) and target $t$ (serving). The joint factors two ways, $p(x)\,p(y \mid x)$ or $p(y)\,p(x \mid y)$, and each named shift holds one factor fixed while the other moves.
 
 - **Covariate shift:** $p_t(x) \ne p_s(x)$ but $p_t(y \mid x) = p_s(y \mid x)$. New traffic mix: a marketing campaign brings new-user traffic; a new country launches. A well-specified model is still right where it has data; the problem is regions with little data and the training loss weighting.
-- **Label or prior shift:** $p_t(y) \ne p_s(y)$ but $p_t(x \mid y) = p_s(x \mid y)$. Spam prevalence doubles during an attack; fraud base rate moves. Correctable with the prior-ratio formula above if the new prior is estimated, for example by black-box shift estimation (BBSE; Lipton et al., 2018), which solves $\hat\mu_t = C\,\pi_t$ where $C_{ij} = P_s(\hat y = i, y = j)$ is the source confusion matrix and $\hat\mu_t$ the target distribution of predictions.
+- **Label or prior shift:** $p_t(y) \ne p_s(y)$ but $p_t(x \mid y) = p_s(x \mid y)$. Spam prevalence doubles during an attack; fraud base rate moves. Correctable with the prior-ratio formula of Section 4 if the new prior is estimated, for example by black-box shift estimation (BBSE; Lipton et al., 2018).
 - **Concept shift:** $p_t(y \mid x) \ne p_s(y \mid x)$. The meaning of the label changes: "Black Friday" queries change intent; a policy change redefines what counts as a conversion; a UI change moves where clicks land. Only new labels fix this.
 
-Two others matter in practice. **Feedback-loop shift**: the model's own ranking changes the exposure distribution and therefore future training data (see [Production ML systems](./22_production_ml_systems.md)). **Pipeline shift**: a feature's semantics change upstream (a unit change, a default value flipped, a logging bug). The last one causes more incidents than all statistical shifts combined.
+**How BBSE estimates the new prior.** We do not have target labels, but we can see the target distribution of *predictions*, $\hat\mu_t$. Under label shift, the classifier's confusion behaviour per true class is unchanged, so predictions are a known mixture of the classes. With $C_{ij} = P_s(\hat y = i \mid y = j)$, the column-normalised confusion matrix, BBSE solves $\hat\mu_t = C\,\pi_t$ for $\pi_t$. (Equivalently, with the joint confusion matrix $C_{ij} = P_s(\hat y = i, y = j)$ one solves $\hat\mu_t = C\,w$ for the weights $w_j = \pi_t(j)/\pi_s(j)$, as in Lipton et al.)
 
-### Detecting shift
+*Worked example.* A spam classifier has recall $P(\hat y = 1 \mid y = 1) = 0.9$ and false positive rate $P(\hat y = 1 \mid y = 0) = 0.1$, measured on source data where spam was 10%. In production it now flags 26% of messages. Solve $0.9\,\pi + 0.1\,(1 - \pi) = 0.26$, giving $0.1 + 0.8\pi = 0.26$ and $\pi = 0.2$. Spam prevalence has doubled to 20%, and the Section 4 odds correction can now be applied.
 
-- **Population stability index** on a binned feature or score: $\text{PSI} = \sum_b (t_b - s_b)\ln(t_b/s_b)$, the symmetrised KL divergence on bins. Rules of thumb: below 0.1 stable, 0.1 to 0.25 moderate, above 0.25 significant. Cheap and interpretable per feature, but binning-dependent, univariate, and with millions of rows almost every feature is "statistically" shifted; thresholds must be tuned to impact, not significance.
-- **Univariate tests:** Kolmogorov-Smirnov for continuous, chi-squared for categorical. With large $n$, they reject on trivial differences; use effect sizes.
-- **Maximum mean discrepancy** (Gretton et al., 2012): distance between kernel mean embeddings,
+**Two others matter in practice.** **Feedback-loop shift**: the model's own ranking changes the exposure distribution and therefore future training data (see [Production ML systems](./22_production_ml_systems.md)). **Pipeline shift**: a feature's semantics change upstream (a unit change, a default value flipped, a logging bug). The last one causes more incidents than all statistical shifts combined.
+
+The diagram below is a triage tree for "the metrics moved".
+
+```mermaid
+flowchart TD
+    A[Metrics moved] --> B[Did a feature definition or pipeline change]
+    B -->|yes| C[Pipeline shift: fix the data, roll back]
+    B -->|no| D[Did the input mix change]
+    D -->|yes, same meaning of labels| E[Covariate shift: reweight, collect data in thin regions]
+    D -->|no| F[Did the base rate change]
+    F -->|yes| G[Label shift: estimate prior with BBSE, shift logit]
+    F -->|no| H[Did the meaning of the label change]
+    H -->|yes| I[Concept shift: need new labels]
+    H -->|no| J[Check feedback loop from own ranking]
+```
+
+### 7. Detecting shift
+
+**The idea in one sentence.** Compare the serving data to a reference window with tests that are cheap, interpretable and tuned to business impact, because with millions of rows everything is statistically different.
+
+**Population stability index.** On a binned feature or score:
+
+$$
+\text{PSI} = \sum_b (t_b - s_b)\ln(t_b/s_b)
+$$
+
+Here $s_b$ and $t_b$ are the fractions of source and target rows in bin $b$. It is the symmetrised KL divergence on bins. Rules of thumb: below 0.1 stable, 0.1 to 0.25 moderate, above 0.25 significant. *Example:* source bins $(0.5, 0.3, 0.2)$, target $(0.4, 0.3, 0.3)$. PSI $= (-0.1)\ln 0.8 + 0 + 0.1 \ln 1.5 = 0.022 + 0.041 = 0.063$: stable. PSI is cheap and interpretable per feature, but binning-dependent, univariate, and with millions of rows almost every feature is "statistically" shifted; thresholds must be tuned to impact, not significance.
+
+**Univariate tests.** Kolmogorov-Smirnov for continuous, chi-squared for categorical. With large $n$, they reject on trivial differences; use effect sizes.
+
+**Maximum mean discrepancy** (Gretton et al., 2012) is a distance between kernel mean embeddings, that is, between the average "kernel fingerprints" of the two samples:
 
 $$
 \text{MMD}^2 = \mathbb{E}[k(x, x')] + \mathbb{E}[k(z, z')] - 2\,\mathbb{E}[k(x, z)], \qquad x, x' \sim p_s,\ z, z' \sim p_t.
 $$
 
-  Unbiased estimate in $O(n^2)$ (linear-time variants exist); calibrate the null by permutation. Multivariate, works well on embeddings after dimensionality reduction (Rabanser et al., 2019, *Failing Loudly*, found reduce-then-test with MMD or univariate tests on a classifier's softmax among the strongest).
-- **Classifier two-sample test:** label source rows 0 and target rows 1, train a classifier, check whether held-out AUC exceeds 0.5 (null distribution by permutation or a binomial test on accuracy). A bonus: the classifier's odds estimate the density ratio, $\frac{p_t(x)}{p_s(x)} = \frac{P(1 \mid x)}{P(0 \mid x)}\cdot\frac{n_s}{n_t}$, which feeds directly into importance weighting, and its feature importances say *what* shifted.
-- **Label-free performance proxies:** prediction-distribution drift, mean predicted CTR versus realised CTR (once labels arrive), ensemble disagreement, and average confidence.
+Here $k$ is a kernel (a similarity function such as a Gaussian). If the two samples come from the same distribution, within-sample and cross-sample similarities match and MMD is zero. It has an unbiased estimate in $O(n^2)$ (linear-time variants exist); calibrate the null by permutation. It is multivariate and works well on embeddings after dimensionality reduction (Rabanser et al., 2019, *Failing Loudly*, found reduce-then-test with MMD or univariate tests on a classifier's softmax among the strongest).
 
-The operational lesson: monitor model outputs and a handful of high-importance features with impact-calibrated thresholds, and run multivariate tests for diagnosis, not paging.
+**Classifier two-sample test.** Label source rows 0 and target rows 1, train a classifier, and check whether held-out AUC exceeds 0.5 (null distribution by permutation or a binomial test on accuracy). A bonus: the classifier's odds estimate the density ratio,
 
-### Importance weighting and domain adaptation
+$$
+\frac{p_t(x)}{p_s(x)} = \frac{P(1 \mid x)}{P(0 \mid x)}\cdot\frac{n_s}{n_t}
+$$
 
-Under covariate shift, the target risk is a reweighted source risk:
+where $n_s, n_t$ are the sample sizes. With equal sizes and $P(1 \mid x) = 0.75$, the point is 3 times more common in serving than in training. This feeds directly into importance weighting (Section 8), and the classifier's feature importances say *what* shifted.
+
+**Label-free performance proxies.** Prediction-distribution drift, mean predicted CTR versus realised CTR (once labels arrive), ensemble disagreement, and average confidence.
+
+**The operational lesson.** Monitor model outputs and a handful of high-importance features with impact-calibrated thresholds, and run multivariate tests for diagnosis, not paging.
+
+```mermaid
+flowchart LR
+    subgraph Paging
+        A[Prediction distribution] --> C[Impact-calibrated alert]
+        B[Top features PSI] --> C
+    end
+    subgraph Diagnosis
+        D[MMD on embeddings]
+        E[Classifier two-sample test]
+        E --> F[Feature importances: what shifted]
+        E --> G[Density ratio for reweighting]
+    end
+    C --> D
+    C --> E
+```
+
+### 8. Importance weighting and domain adaptation
+
+**The idea in one sentence.** Under covariate shift you can estimate target performance from source data by upweighting examples that are common in the target, but heavy weights burn your effective sample size.
+
+**Building intuition.** If new users are 10% of training traffic but 40% of serving traffic, each new-user training example should count 4 times as much. Formally, the target risk is a reweighted source risk:
 
 $$
 R_t(f) = \mathbb{E}_{p_t}[\ell(f(x), y)] = \mathbb{E}_{p_s}\big[w(x)\,\ell(f(x), y)\big], \qquad w(x) = \frac{p_t(x)}{p_s(x)}.
 $$
 
-The weights come from a domain classifier, KMM, or KLIEP. The price is variance. With normalised weights, the **effective sample size** is
+Here $f$ is the model, $\ell$ the loss and $w(x)$ the density ratio. The identity holds because $p(y \mid x)$ is the same in both domains. The weights come from a domain classifier (Section 7), KMM (kernel mean matching) or KLIEP (a KL-based density-ratio fit).
+
+**The price is variance.** With normalised weights, the **effective sample size** is
 
 $$
 n_{\text{eff}} = \frac{\left(\sum_i w_i\right)^2}{\sum_i w_i^2},
 $$
 
-which collapses when a few source points carry most of the target mass. If 1% of source points have weight 50 and the rest weight about 0.5, $n_{\text{eff}}$ drops to roughly a fifth of $n$. Remedies: clip or temper weights ($w^\beta$ with $\beta \in (0,1)$), self-normalise, and accept some bias. For well-specified high-capacity models, reweighting matters less for the optimum (the model fits $p(y \mid x)$ everywhere it has data) and mostly matters for model selection and evaluation; Shimodaira (2000) made this point for misspecified models.
+which collapses when a few source points carry most of the target mass. *Worked example.* If 1% of source points have weight 50 and the rest weight 0.5, then per unit of $n$: $\sum w = 0.5 + 0.495 = 0.995$ and $\sum w^2 = 25 + 0.2475 = 25.25$, so $n_{\text{eff}} \approx 0.99/25.25 \approx 0.04\,n$, roughly a twenty-fifth of $n$. Your 1 million rows behave like 40,000.
 
-Representation-level adaptation (DANN, Ganin et al., 2016: a gradient-reversal adversary that makes features domain-invariant) can help when label-relevant information survives, but invariance can destroy information when the label prior differs across domains. In recommendation, practical "domain adaptation" is usually multi-domain training with shared and domain-specific towers (see [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md)) plus fine-tuning, not adversarial invariance.
+**Remedies.** Clip or temper weights ($w^\beta$ with $\beta \in (0,1)$), self-normalise (divide by $\sum w_i$), and accept some bias. Tempering with $\beta = 0.5$ in the example turns weights into about 7.07 and 0.71 and lifts $n_{\text{eff}}$ to about $0.6\,n$, at the cost of only partly correcting the shift.
 
-### Out-of-distribution detection
+**When reweighting matters.** For well-specified high-capacity models, reweighting matters less for the optimum (the model fits $p(y \mid x)$ everywhere it has data) and mostly matters for model selection and evaluation; Shimodaira (2000) made this point for misspecified models, where reweighting does change the optimum.
 
-Score each input; flag the ones beyond a threshold set on in-distribution validation data at, say, 95% true positive rate.
+**Representation-level adaptation.** DANN (Ganin et al., 2016) adds a gradient-reversal adversary that tries to tell domains apart from the features, which pushes features to become domain-invariant. It can help when label-relevant information survives, but invariance can destroy information when the label prior differs across domains. In recommendation, practical "domain adaptation" is usually multi-domain training with shared and domain-specific towers (see [CVR and multi-task learning](./12_cvr_and_multi_task_learning.md)) plus fine-tuning, not adversarial invariance.
 
-- **Max softmax probability** (Hendrycks and Gimpel, 2017): $\max_k \operatorname{softmax}(f(x))_k$. A baseline that works surprisingly often, but overconfident far from data.
+### 9. Out-of-distribution detection
+
+**The idea in one sentence.** Give each input a "how familiar is this?" score, set a threshold on in-distribution validation data, and route unfamiliar inputs to a safe fallback.
+
+**Building intuition.** Score each input; flag the ones beyond a threshold set on in-distribution validation data at, say, 95% true positive rate (95% of normal inputs pass). The common comparison metric is the false positive rate at that threshold (FPR at 95% TPR): how many OOD inputs slip through.
+
+- **Max softmax probability** (Hendrycks and Gimpel, 2017): $\max_k \operatorname{softmax}(f(x))_k$, where $f_k(x)$ is the logit for class $k$. A baseline that works surprisingly often, but overconfident far from data (Section 1).
 - **Energy score** (Liu et al., 2020): $E(x) = -T \log\sum_k \exp(f_k(x)/T)$. Lower energy means more in-distribution. It is proportional to the log of the unnormalised density $\log p(x)$ under the classifier-as-energy-model view and, unlike MSP, does not discard logit magnitude through the softmax normalisation. Same cost, usually better FPR at 95% TPR.
-- **Mahalanobis** (Lee et al., 2018): fit class-conditional Gaussians on penultimate features with a shared covariance $\Sigma$; score $\min_k (h(x) - \mu_k)^\top\Sigma^{-1}(h(x) - \mu_k)$. Works well on embeddings from pretrained encoders; a single-Gaussian version (no classes) is a natural OOD score for retrieval query embeddings. kNN distance in embedding space (Sun et al., 2022) is a strong non-parametric alternative.
-- Epistemic measures from ensembles (mutual information) are principled but expensive.
+- **Mahalanobis** (Lee et al., 2018): fit class-conditional Gaussians on penultimate features $h(x)$ with class means $\mu_k$ and a shared covariance $\Sigma$; score $\min_k (h(x) - \mu_k)^\top\Sigma^{-1}(h(x) - \mu_k)$. Works well on embeddings from pretrained encoders; a single-Gaussian version (no classes) is a natural OOD score for retrieval query embeddings. kNN distance in embedding space (Sun et al., 2022) is a strong non-parametric alternative.
+- **Epistemic measures from ensembles** (mutual information, Section 1) are principled but expensive.
 
-For search and recommendation, "OOD" is usually a new query type, a new market, a new item category, or garbage input (bot traffic, injection strings). The decision is a fallback: lexical retrieval, a popularity prior, a conservative bid, or an abstention.
+*Worked example: why energy beats MSP.* Two inputs with logits $(10, 8)$ and $(3, 1)$. Both have the same gap, so the same MSP: $1/(1 + e^{-2}) \approx 0.88$. Their energies at $T = 1$ are $-(10 + \ln(1 + e^{-2})) \approx -10.13$ and $-(3 + 0.13) \approx -3.13$. Energy says the first input, with large logits, looks much more like training data; MSP cannot tell them apart.
 
-### Uncertainty for exploration
+**In search and recommendation**, "OOD" is usually a new query type, a new market, a new item category, or garbage input (bot traffic, injection strings). The decision is a fallback: lexical retrieval, a popularity prior, a conservative bid, or an abstention.
 
-Thompson sampling chooses an action by sampling a model from the posterior and acting greedily on the sample. With neural models the posterior is approximated:
+### 10. Uncertainty for exploration
+
+**The idea in one sentence.** Thompson sampling explores by acting on a plausible model drawn from the posterior, so uncertain items get shown in proportion to the chance they are actually best.
+
+**Building intuition.** Thompson sampling chooses an action by sampling a model from the posterior and acting greedily on the sample. Suppose ad A has a well-known CTR of 2.0%, and new ad B has a posterior mean of 1.5% with standard deviation 1.0 point. B's sampled CTR beats 2.0% when a standard normal exceeds $(2.0 - 1.5)/1.0 = 0.5$, which happens about 31% of the time. So B gets about 31% of the traffic at first. As data arrives, B's posterior narrows and its share moves toward 0% or 100%.
+
+With neural models the posterior is approximated:
 
 - **Ensembles or bootstrapped heads** (Osband et al., 2016, *Bootstrapped DQN*): pick a random member per request or per session.
-- **Neural linear:** sample $w \sim \mathcal{N}(\mu_w, \sigma^2 A^{-1})$ on the last layer; cheap, updatable in real time.
+- **Neural linear:** sample $w \sim \mathcal{N}(\mu_w, \sigma^2 A^{-1})$ on the last layer (Section 2); cheap, updatable in real time.
 - **Epinets:** sample $z$, score all candidates with the same $z$ to keep the joint consistent within a request.
 
-Two production truths. First, consistency: sample once per request (or session), not per candidate, or the "exploration" is noise that does not commit to hypotheses. Second, budget: exploration has a measurable cost in short-term revenue; it should be targeted at items where epistemic uncertainty is high and the upside is large, and its value measured via long-term holdouts (see [Recommender systems end to end](./14_recommender_systems_end_to_end.md)).
+**Two production truths.** First, consistency: sample once per request (or session), not per candidate, or the "exploration" is noise that does not commit to hypotheses. Second, budget: exploration has a measurable cost in short-term revenue; it should be targeted at items where epistemic uncertainty is high and the upside is large, and its value measured via long-term holdouts (see [Recommender systems end to end](./14_recommender_systems_end_to_end.md)). [Chapter 26](./26_reinforcement_learning_for_recommendation.md) covers bandits and reinforcement learning in more depth.
 
-### Continual and online learning for rankers
+### 11. Continual and online learning for rankers
 
-Industrial CTR and ranking models are rarely trained once. The common regimes:
+**The idea in one sentence.** Industrial rankers are updated continuously from the newest data, which keeps them fresh but risks forgetting older patterns, so production loops mix new data, replayed old data and periodic full retrains.
+
+**Building intuition.** Industrial CTR and ranking models are rarely trained once. The loop below shows a typical production cycle: logs become labelled examples, the model warm-starts from its last checkpoint, passes gates, gets recalibrated and ships, and the new model's traffic produces the next logs.
 
 ```mermaid
 flowchart LR
@@ -218,73 +461,173 @@ flowchart LR
     I[Periodic retrain from scratch] --> E
 ```
 
-- **Retrain from scratch** on a sliding window (for example the last 30 to 90 days) on a schedule. Clean, reproducible, expensive, and freshness-limited by training time.
-- **Warm-start incremental training**: start from the previous checkpoint and train on the newest data only, hourly or continuously. Cheap and fresh. This is what most large ads and feed rankers do for the dense and embedding parameters, with a periodic full retrain to reset accumulated drift.
-- **True online learning** (FTRL-Proximal for logistic models, McMahan et al., 2013; streaming updates of embedding tables): seconds to minutes of latency, used for the parts that most need freshness, such as ID embeddings of new items and ads.
+**The common regimes.**
+
+| Regime | How | Latency | Strengths and costs |
+|---|---|---|---|
+| Retrain from scratch | Sliding window, for example the last 30 to 90 days, on a schedule | Hours to days | Clean, reproducible, expensive, freshness-limited by training time |
+| Warm-start incremental | Start from the previous checkpoint, train on the newest data only, hourly or continuously | Minutes to hours | Cheap and fresh; what most large ads and feed rankers do for dense and embedding parameters, with a periodic full retrain to reset accumulated drift |
+| True online learning | FTRL-Proximal for logistic models (McMahan et al., 2013); streaming updates of embedding tables | Seconds to minutes | Used for the parts that most need freshness, such as ID embeddings of new items and ads |
 
 **Catastrophic forgetting** is the loss of performance on older distributions when training on new ones, because gradient updates on the new data overwrite parameters important for the old. In rankers it shows up as: weekend behaviour forgotten by Thursday, the tail of the catalogue degraded after a burst of head-heavy traffic, and holiday patterns that must be relearned every year. Remedies:
 
-- **Replay**: mix a fraction of older data into each incremental batch (reservoir sampling for a uniform sample of history, or stratified by segment or by season). A 10% to 30% replay fraction is a typical starting point. Replay is boring, robust and usually the right answer.
-- **Regularisation toward the old solution.** Elastic weight consolidation (Kirkpatrick et al., 2017) adds a quadratic penalty weighted by the diagonal Fisher information of the old task:
+**Replay.** Mix a fraction of older data into each incremental batch (reservoir sampling for a uniform sample of history, or stratified by segment or by season). A 10% to 30% replay fraction is a typical starting point. Replay is boring, robust and usually the right answer.
+
+**Regularisation toward the old solution.** Elastic weight consolidation (EWC; Kirkpatrick et al., 2017) adds a quadratic penalty weighted by the diagonal Fisher information of the old task:
 
 $$
 \mathcal{L}(\theta) = \mathcal{L}_{\text{new}}(\theta) + \frac{\lambda}{2}\sum_i F_i\,(\theta_i - \theta^*_{\text{old},i})^2.
 $$
 
-  The intuition is a Laplace approximation: the old posterior is approximately Gaussian at $\theta^*_{\text{old}}$ with precision $F$, so this is Bayesian updating with the old posterior as the new prior. Parameters the old data pinned down tightly are expensive to move; uninformative ones are free. In recommendation, EWC is rarely used as is (sparse embeddings, non-stationary targets where forgetting old behaviour is partly *desired*), but the intuition is useful: penalise movement in proportion to confidence. Knowledge distillation from the previous model (LwF, Li and Hoiem, 2017) is the functional-space analogue.
-- **Architecture**: separate fast-moving parameters (ID embeddings, bias terms, a calibration layer) from slow-moving ones (the dense interaction network), and give them different learning rates.
+Here $\mathcal{L}_{\text{new}}$ is the loss on new data, $\theta^*_{\text{old}}$ the old weights, $F_i$ the Fisher information of parameter $i$ (how sharply the old loss curved along it), and $\lambda$ the penalty strength. The intuition is a Laplace approximation (Section 2): the old posterior is approximately Gaussian at $\theta^*_{\text{old}}$ with precision $F$, so this is Bayesian updating with the old posterior as the new prior. Parameters the old data pinned down tightly are expensive to move; uninformative ones are free.
 
-**Learning rates for continuous training.** A cosine or linear decay schedule assumes a finite run; continuous training has no end. Adaptive optimisers with monotonically growing accumulators (AdaGrad, FTRL's per-coordinate $\sum g^2$) give effective rates $\eta/\sqrt{\sum_t g_t^2}$ that decay toward zero for frequently updated parameters; after months of warm-starting, head embeddings effectively stop learning. Fixes: constant or slowly decaying base rate with Adam-style exponential moving averages, periodic accumulator resets or caps, and learning-rate warmup after any distribution break. The deeper problem is **loss of plasticity**: networks trained for long on a non-stationary stream lose the ability to fit new targets (dormant ReLU units, growing weight norms; Ash and Adams, 2020; Dohare et al., 2024). Remedies include shrink-and-perturb (scale weights by $\lambda < 1$ and add small noise before continuing), weight decay, resetting dormant units, and periodic from-scratch retrains distilled from the incremental model.
+*Example.* With $\lambda = 1$, moving a parameter with $F = 100$ by 0.1 costs $\tfrac{1}{2} \times 100 \times 0.01 = 0.5$, while moving one with $F = 0.01$ by the same amount costs $0.00005$. The new task is steered into the second kind of parameter.
 
-### Staleness versus freshness
+In recommendation, EWC is rarely used as is (sparse embeddings, non-stationary targets where forgetting old behaviour is partly *desired*), but the intuition is useful: penalise movement in proportion to confidence. Knowledge distillation from the previous model (LwF, Li and Hoiem, 2017) is the functional-space analogue: keep the new model's *outputs* close to the old model's, rather than its weights.
 
-A model's quality decays with age. Measure the decay curve directly: take a model trained up to day $0$ and evaluate it on days $1, 2, \dots, k$ against a model retrained daily. A typical CTR model loses something like 0.1% to 0.5% relative log loss per day of staleness in a fast-moving feed, more for ads with high creative churn, much less for a stable search relevance model.
+**Architecture.** Separate fast-moving parameters (ID embeddings, bias terms, a calibration layer) from slow-moving ones (the dense interaction network), and give them different learning rates.
 
-A simple cost model: if excess loss grows linearly at rate $a$ (in business-value units per day) and each retrain costs $c$, retraining every $T$ days costs on average
+### 12. Learning rates and loss of plasticity in continuous training
+
+**The idea in one sentence.** Optimisers and schedules designed for finite runs slowly freeze a model that trains forever, so continuous training needs non-decaying rates and occasional resets.
+
+**Building intuition.** A cosine or linear decay schedule assumes a finite run; continuous training has no end. Adaptive optimisers with monotonically growing accumulators (AdaGrad, FTRL's per-coordinate $\sum g^2$) give effective rates
+
+$$
+\eta_{\text{eff}} = \frac{\eta}{\sqrt{\sum_t g_t^2}}
+$$
+
+where $\eta$ is the base rate and $g_t$ the gradient of a parameter at step $t$. These decay toward zero for frequently updated parameters. *Example:* a head-item embedding that receives a unit-size gradient every step has an effective rate of $\eta/100$ after 10,000 updates and $\eta/1000$ after a million. After months of warm-starting, head embeddings effectively stop learning, exactly the items where behaviour changes matter most.
+
+**Fixes.** Use a constant or slowly decaying base rate with Adam-style exponential moving averages (which forget old gradients instead of summing them forever), periodic accumulator resets or caps, and learning-rate warmup after any distribution break.
+
+**Loss of plasticity.** The deeper problem is that networks trained for long on a non-stationary stream lose the ability to fit new targets (dormant ReLU units that never activate, growing weight norms; Ash and Adams, 2020; Dohare et al., 2024). Remedies include:
+
+- **Shrink-and-perturb:** scale weights by $\lambda < 1$ and add small noise before continuing.
+- **Weight decay**, which keeps norms in check.
+- **Resetting dormant units.**
+- **Periodic from-scratch retrains distilled from the incremental model**, so the fresh model inherits the knowledge without the frozen state.
+
+### 13. Staleness versus freshness
+
+**The idea in one sentence.** Model quality decays with age, and the right retraining frequency balances that decay against retraining cost, which gives a square-root law.
+
+**Measure the decay curve directly.** Take a model trained up to day $0$ and evaluate it on days $1, 2, \dots, k$ against a model retrained daily. A typical CTR model loses something like 0.1% to 0.5% relative log loss per day of staleness in a fast-moving feed, more for ads with high creative churn, much less for a stable search relevance model.
+
+**A simple cost model.** If excess loss grows linearly at rate $a$ (in business-value units per day) and each retrain costs $c$, retraining every $T$ days costs on average
 
 $$
 J(T) = \frac{c}{T} + \frac{aT}{2} \quad\Longrightarrow\quad T^* = \sqrt{\frac{2c}{a}}, \qquad J(T^*) = \sqrt{2ac}.
 $$
 
+The first term is retrain cost spread over the cycle; the second is the average staleness loss, since the model's age averages $T/2$ over a cycle. Setting the derivative $-c/T^2 + a/2$ to zero gives $T^*$.
+
+*Worked example.* With $c = 2$ units per retrain and $a = 1$ unit per day, $T^* = \sqrt{4} = 2$ days and $J = 1 + 1 = 2$ units per day. Halve the retrain cost to $c = 1$: $T^* \approx 1.41$ days and $J \approx 1.41$, only a 29% cut.
+
 The square-root law says halving retrain cost buys only a 29% cut in total cost, and that freshness value and compute cost must be measured in the same unit. Real decay curves are concave (fast early decay as new items and ads appear, then a plateau), which favours a hybrid: frequent cheap incremental updates for the fast part (embeddings, calibration) and infrequent expensive retrains for the slow part.
 
-### Non-stationarity and seasonality
+### 14. Non-stationarity and seasonality
 
-Recurring patterns (time of day, day of week, paydays, holidays, sporting events) are partly predictable. Handle them by (1) features: hour, day of week, days-to-holiday, event indicators, recent-trend features computed in real time; (2) data: training windows that include last year's equivalent period, or seasonal replay; (3) calibration: a fast-updating calibration layer that absorbs level shifts in CTR within hours; (4) guardrails: freeze or slow automated retraining during known anomalous windows, or conversely speed it up. Unpredictable events (outages, news shocks) need detection plus fast recalibration, not features. The forecasting chapter of this book covers seasonality modelling in depth.
+**The idea in one sentence.** Predictable rhythms should be modelled with features and data, while unpredictable shocks need detection and fast recalibration.
 
-### Robust training: DRO and group DRO
+**Building intuition.** Recurring patterns (time of day, day of week, paydays, holidays, sporting events) are partly predictable. A model that has never seen a December will misjudge the first one; a model that knows "days to holiday" will not. Handle them by:
 
-Empirical risk minimisation optimises the average; tail segments (new users, small markets, rare languages, long-tail queries) get whatever is left. **Distributionally robust optimisation** minimises the worst-case risk over an uncertainty set $\mathcal{Q}$ around the training distribution:
+1. **Features:** hour, day of week, days-to-holiday, event indicators, recent-trend features computed in real time.
+2. **Data:** training windows that include last year's equivalent period, or seasonal replay.
+3. **Calibration:** a fast-updating calibration layer that absorbs level shifts in CTR within hours.
+4. **Guardrails:** freeze or slow automated retraining during known anomalous windows, or conversely speed it up.
+
+Unpredictable events (outages, news shocks) need detection plus fast recalibration, not features. The forecasting chapter of this book, [Forecasting for marketplaces and ads](./34_forecasting_for_marketplaces_and_ads.md), covers seasonality modelling in depth.
+
+### 15. Robust training: DRO and group DRO
+
+**The idea in one sentence.** Instead of minimising the average loss, distributionally robust optimisation minimises the loss under the worst plausible reweighting of the data, which protects tail segments.
+
+**Building intuition.** Empirical risk minimisation optimises the average; tail segments (new users, small markets, rare languages, long-tail queries) get whatever is left. A model with 0.30 loss on head users (95% of data) and 0.90 on a small market (5%) averages 0.33 and looks fine. **Distributionally robust optimisation** minimises the worst-case risk over an uncertainty set $\mathcal{Q}$ around the training distribution:
 
 $$
 \min_\theta \max_{Q \in \mathcal{Q}} \mathbb{E}_{Q}[\ell(\theta; x, y)].
 $$
 
-With a KL ball the inner max has a closed form that up-weights high-loss examples exponentially; with a CVaR set it averages the worst $\alpha$ fraction of losses. **Group DRO** (Sagawa et al., 2020) uses known groups $g \in \{1..G\}$ and minimises $\max_g R_g(\theta)$, implemented with an online mirror-ascent update on group weights $q$:
+Here $Q$ is any distribution in the set $\mathcal{Q}$ and $\ell$ the per-example loss. With a KL ball the inner max has a closed form that up-weights high-loss examples exponentially; with a CVaR set it averages the worst $\alpha$ fraction of losses.
+
+**Group DRO** (Sagawa et al., 2020) uses known groups $g \in \{1..G\}$ and minimises $\max_g R_g(\theta)$, implemented with an online mirror-ascent update on group weights $q$:
 
 $$
 q_g \leftarrow \frac{q_g \exp(\eta\, \hat R_g)}{\sum_{g'} q_{g'}\exp(\eta\, \hat R_{g'})}, \qquad \theta \leftarrow \theta - \eta_\theta \nabla_\theta \sum_g q_g \hat R_g.
 $$
 
-Two caveats: overparameterised networks drive training loss of every group to zero, so group DRO needs strong regularisation (weight decay, early stopping) to matter; and the worst group may be worst because of irreducible noise (aleatoric), in which case DRO spends capacity chasing noise. Use excess loss over a per-group baseline, or loss-level-adjusted objectives, to target reducible error.
+Here $\hat R_g$ is the current loss of group $g$, $q_g$ its weight in the training objective, $\eta$ the step size for the weights and $\eta_\theta$ the learning rate for the model.
 
-### Adversarial and spam robustness in search and ads
+*Worked example.* Three groups start with equal weights $1/3$ and losses $(0.3, 0.3, 0.9)$, with $\eta = 1$. The multipliers are $e^{0.3} \approx 1.35$ and $e^{0.9} \approx 2.46$, so the new weights are $1.35/5.16 \approx 0.26$, $0.26$ and $2.46/5.16 \approx 0.48$. The struggling group now gets nearly half the gradient.
 
-The adversaries in search and ads are not pixel-level perturbers; they are economically motivated: SEO spammers stuffing keywords or generating LLM content farms, click-fraud bots, advertisers cloaking landing pages, sellers manipulating reviews, and prompt injection against LLM-based rankers (covered in the responsible AI and LLM security chapter). Defences are layered: robust features that are costly to fake (long-term engagement, account age, verified identity, link graph signals), adversarial training data from red-teaming and caught spam, ensembles of independently trained detectors so one bypass does not open everything, rate-limiting of feedback signals (cap per-user influence on popularity features), delayed and noised feedback to slow probing, and monitoring of score distributions for sudden mass migrations. Adversaries adapt, so the defence is continual learning on adversarial labels with short turnaround.
+**Two caveats.** First, overparameterised networks drive training loss of every group to zero, so group DRO needs strong regularisation (weight decay, early stopping) to matter. Second, the worst group may be worst because of irreducible noise (aleatoric, Section 1), in which case DRO spends capacity chasing noise. Use excess loss over a per-group baseline, or loss-level-adjusted objectives, to target reducible error.
 
-### Selective prediction and uncertainty in LLMs
+### 16. Adversarial and spam robustness in search and ads
 
-**Selective prediction** pairs a predictor with a confidence score $g(x)$ and abstains when $g(x) < \tau$. The **risk-coverage curve** plots error on accepted inputs against the fraction accepted; area under it (AURC) summarises how well $g$ ranks errors. The best confidence score for abstention is one that ranks *errors* well, which is a discrimination property, distinct from calibration.
+**The idea in one sentence.** In search and ads the adversary is an economically motivated human who adapts, so defence is layered and itself a continual-learning problem.
 
-For LLMs the candidate confidence signals:
+**Who the adversaries are.** They are not pixel-level perturbers; they are economically motivated: SEO spammers stuffing keywords or generating LLM content farms, click-fraud bots, advertisers cloaking landing pages (showing reviewers one page and users another), sellers manipulating reviews, and prompt injection against LLM-based rankers (covered in the responsible AI and LLM security chapter, [Responsible AI, fairness and LLM security](./33_responsible_ai_fairness_and_llm_security.md)).
 
-- **Token log-probabilities** of the answer (sequence likelihood, length-normalised). Conflates lexical form with meaning: "Paris" and "The capital is Paris" split probability mass.
-- **Semantic entropy** (Kuhn et al., 2023; Farquhar et al., 2024): sample $N$ answers (for example 5 to 10), cluster them by bidirectional entailment with an NLI model, compute entropy over clusters $-\sum_c p(c)\log p(c)$. High semantic entropy flags confabulation. Costs $N$ generations plus pairwise NLI.
-- **Verbalised confidence**: ask the model for a probability. Instruction-tuned and RLHF models are often overconfident in verbalised form, and RLHF tends to hurt token-level calibration relative to the base model; verbalised scores can be recalibrated with a small held-out set.
-- **Self-consistency** agreement rate, P(True) self-evaluation, and trained probes on hidden states.
+**Layered defences.**
+
+- **Robust features that are costly to fake:** long-term engagement, account age, verified identity, link graph signals.
+- **Adversarial training data** from red-teaming and caught spam.
+- **Ensembles of independently trained detectors**, so one bypass does not open everything.
+- **Rate-limiting of feedback signals:** cap per-user influence on popularity features.
+- **Delayed and noised feedback** to slow probing (an attacker who sees results instantly can search for a bypass quickly).
+- **Monitoring of score distributions** for sudden mass migrations.
+
+Adversaries adapt, so the defence is continual learning on adversarial labels with short turnaround. The cycle below shows why.
+
+```mermaid
+flowchart LR
+    A[Attacker probes system] --> B[Finds a bypass]
+    B --> C[Spam volume rises]
+    C --> D[Score distribution monitor fires]
+    D --> E[Label caught spam]
+    E --> F[Retrain detectors quickly]
+    F --> G[Bypass closed]
+    G --> A
+```
+
+### 17. Selective prediction and uncertainty in LLMs
+
+**The idea in one sentence.** A system that can say "I am not sure" needs a confidence score that ranks its own errors well, and for LLMs the best such scores measure agreement in meaning across samples rather than token probabilities.
+
+**Selective prediction.** Pair a predictor with a confidence score $g(x)$ and abstain when $g(x) < \tau$, a threshold. The **risk-coverage curve** plots error on accepted inputs against the fraction accepted (coverage); area under it (AURC) summarises how well $g$ ranks errors. For example, a model with 10% error overall might reach 3% error when it answers only the 70% of questions it is most confident about. The best confidence score for abstention is one that ranks *errors* well, which is a discrimination property, distinct from calibration. A calibrated score can still be useless for abstention if it gives every input the same value.
+
+**Confidence signals for LLMs.**
+
+- **Token log-probabilities** of the answer (sequence likelihood, length-normalised). These conflate lexical form with meaning: "Paris" and "The capital is Paris" split probability mass.
+- **Semantic entropy** (Kuhn et al., 2023; Farquhar et al., 2024): sample $N$ answers (for example 5 to 10), cluster them by bidirectional entailment with an NLI model (two answers share a cluster if each implies the other), and compute entropy over clusters, $-\sum_c p(c)\log p(c)$, where $p(c)$ is the fraction of samples in cluster $c$. High semantic entropy flags confabulation. It costs $N$ generations plus pairwise NLI.
+- **Verbalised confidence:** ask the model for a probability. Instruction-tuned and RLHF models are often overconfident in verbalised form, and RLHF tends to hurt token-level calibration relative to the base model; verbalised scores can be recalibrated with a small held-out set.
+- **Self-consistency** agreement rate, **P(True)** self-evaluation, and **trained probes** on hidden states.
 - **Retrieval-side signals** for RAG: the calibrated relevance of the best retrieved passage. A cross-encoder reranker outputs scores trained for ranking (pairwise or listwise loss), which are not probabilities; calibrate them with Platt or isotonic on graded labels per query class before thresholding on them, and remember that thresholds do not transfer across reranker versions.
 
-The fallback ladder in a product: answer, answer with hedging and citations, show retrieved results without a generated answer, or decline. See [LLMs for search and recommendation](./19_llms_for_search_and_recommendation.md).
+*Worked example: semantic entropy.* Ask "What is the capital of France?" ten times. Answers "Paris", "It's Paris" and "The capital is Paris" all entail each other, so all ten land in one cluster: entropy 0, confident. Ask a question the model does not know and get 6 answers meaning "Lyon" and 4 meaning "Marseille": entropy $-0.6\ln 0.6 - 0.4 \ln 0.4 \approx 0.31 + 0.37 = 0.67$ nats, a confabulation warning. Token probabilities would have penalised the Paris case for its varied wording; semantic entropy does not.
+
+**The fallback ladder in a product.** Answer, answer with hedging and citations, show retrieved results without a generated answer, or decline. See [LLMs for search and recommendation](./19_llms_for_search_and_recommendation.md).
+
+```mermaid
+flowchart TD
+    A[Query] --> B[Generate answer and confidence]
+    B -->|high confidence| C[Answer]
+    B -->|medium| D[Answer with hedging and citations]
+    B -->|low, good retrieval| E[Show retrieved results only]
+    B -->|low, poor retrieval| F[Decline]
+```
+
+### Key takeaways
+
+- Separate aleatoric uncertainty (predict and price it) from epistemic uncertainty (reduce it by exploring, collecting labels, abstaining or falling back); a single softmax only gives total uncertainty and is overconfident far from data.
+- Deep ensembles are the empirical gold standard for calibration and shift robustness; neural linear and epinets give cheap epistemic signals for exploration, and joint predictions matter more than marginal calibration for decisions.
+- Calibration is not accuracy: judge models with proper scores (log loss, Brier), report the calibration ratio per slice, and treat ECE as a binning-sensitive diagnostic, not a selection metric.
+- Recalibration fitted on one distribution does not transfer; negative downsampling and label shift have exact corrections, and forgetting the downsampling correction is a classic ads incident.
+- Conformal prediction gives distribution-free marginal coverage; use Mondrian or adaptive scores for slices, conformal risk control for retrieval depth, and adaptive conformal under drift.
+- Name the shift (covariate, label, concept, feedback-loop, pipeline) before fixing it; pipeline shift causes the most incidents, and monitoring should page on impact, not statistical significance.
+- Continual training needs replay, separate fast and slow parameters, non-decaying learning rates and periodic full retrains to fight forgetting and loss of plasticity; retrain frequency follows a square-root law.
+- For tails, adversaries and LLMs, plan the fallback: group DRO with regularisation for weak segments, layered and fast-updating spam defences, and confidence signals such as semantic entropy that rank errors well.
 
 ## Question bank
 

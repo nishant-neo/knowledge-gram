@@ -28,61 +28,281 @@ Where senior candidates plateau: they recite the BM25 formula without being able
 
 ## Primer: what you must own
 
-### The inverted index
+This primer covers lexical retrieval, the "match the words" family of search that still powers most production search engines, and its modern descendant, learned sparse retrieval. It starts with the data structure underneath everything (the inverted index), moves through the classic scoring functions (TF-IDF, BM25, query likelihood), then explains how engines avoid scoring millions of documents (dynamic pruning). The second half covers how neural models fix lexical search's biggest weakness, vocabulary mismatch, through document expansion and learned sparse models such as SPLADE, and ends with when sparse beats dense and the unglamorous analyzer details that cause real bugs. Each section starts with the idea in one sentence, builds intuition with a small example, and only then introduces formulas.
 
-An inverted index maps each term $t$ to a **posting list**: the sorted list of document ids containing $t$, with term frequency $\text{tf}(t,d)$ and optionally positions. Supporting structures: a term dictionary (FST or hash), document lengths, collection statistics ($N$ documents, document frequency $\text{df}(t)$, average length $\text{avgdl}$).
+### 1. The inverted index: structure and compression
 
-Engineering properties that matter:
+**The idea in one sentence.** An inverted index is a lookup table from each word to the list of documents that contain it, so that a query only touches the documents that share at least one of its words.
 
-- **Compression.** Doc ids are stored as gaps (d-gaps) and compressed with variable-byte, PForDelta, SIMD-BP128 or Elias-Fano. Typical sizes: a few bits per posting. A 1B-document web index with ~300 terms per document has $3 \times 10^{11}$ postings; at ~4 bits per posting that is ~150 GB of postings before positions.
-- **Skip pointers / blocks.** Posting lists are split into blocks (e.g., 128 postings) with per-block max doc id, enabling skipping during intersection. Block-Max indexes also store the maximum score contribution per block.
-- **Zipf.** Term frequencies are Zipfian. A few stop-word-like terms have posting lists covering most documents; most terms are rare. Query cost is dominated by the longest posting lists the query touches.
-- **Segments and merges.** Production engines (Lucene and derivatives) write immutable segments and merge them in the background (LSM-like). Deletes are tombstones in a live-docs bitmap; updates are delete plus add. This is why near-real-time indexing is cheap and why segment merges cause latency spikes.
-- **Document-at-a-time (DAAT) vs term-at-a-time (TAAT).** DAAT iterates posting lists in parallel by doc id and fully scores one document at a time, keeping a top-$k$ heap; it is the basis of modern dynamic pruning. TAAT accumulates partial scores per document term by term; simple but memory-hungry.
+**Building intuition.** Think of the index at the back of a textbook. You do not read every page to find "eigenvalue"; you look the word up and get a list of page numbers. A search engine does the same thing at scale. Suppose we have three tiny documents:
 
-### TF-IDF and the information view of IDF
+- Doc 1: "solar panel cost"
+- Doc 2: "solar eclipse solar"
+- Doc 3: "panel discussion"
 
-Classic vector-space TF-IDF scores $s(q,d) = \sum_{t \in q} \text{tf}(t,d) \cdot \text{idf}(t)$, with $\text{idf}(t) = \log(N / \text{df}(t))$, usually with sublinear tf ($1 + \log \text{tf}$) and cosine normalisation.
+The inverted index flips this "document to words" view into a "word to documents" view:
 
-IDF has a clean interpretation: $-\log P(t \in d)$ where $P(t \in d) = \text{df}(t)/N$ is the probability a random document contains $t$. IDF is the self-information (surprisal) of observing the term, so matching a rare term is more evidence of relevance than matching a common one.
+| Term | Posting list (doc id, term frequency) |
+| --- | --- |
+| solar | (1, 1), (2, 2) |
+| panel | (1, 1), (3, 1) |
+| eclipse | (2, 1) |
+| cost | (1, 1) |
+| discussion | (3, 1) |
 
-### BM25: derivation of the shape
+For the query "solar panel", the engine reads only two short lists and never looks at any document that contains neither word.
 
-BM25 comes from the probabilistic relevance framework (Robertson and Sparck Jones; Robertson and Zaragoza). The ranking principle (Probability Ranking Principle) says rank by $P(R=1 \mid d, q)$, equivalently by the log-odds. Under the Binary Independence Model, for each query term the contribution is a log-likelihood ratio of the term's presence in relevant vs non-relevant documents. With no relevance information, this reduces to the **Robertson-Sparck Jones IDF**:
+Formally, an inverted index maps each term $t$ to a **posting list**: the sorted list of document ids containing $t$, with term frequency $\text{tf}(t,d)$ and optionally positions. Here $\text{tf}(t,d)$ is how many times term $t$ occurs in document $d$, and positions record *where* it occurs, which is needed for phrase queries such as "solar panel" as an exact phrase.
+
+Supporting structures sit alongside the posting lists:
+
+- A **term dictionary** that finds a term's posting list quickly, implemented as an FST (finite state transducer, a compact automaton that shares prefixes and suffixes of terms, used by Lucene) or a hash table.
+- **Document lengths** $|d|$, the number of tokens in each document.
+- **Collection statistics**: the number of documents $N$, the document frequency $\text{df}(t)$ (how many documents contain $t$), and the average document length $\text{avgdl}$.
+
+The diagram below shows how a query flows through these structures.
+
+```mermaid
+flowchart LR
+    Q[Query terms] --> D[Term dictionary: FST or hash]
+    D --> P[Posting lists per term]
+    P --> B[Compressed blocks with skip data]
+    B --> S[Scoring with tf, df, doc length]
+    S --> H[Top-k heap]
+    H --> R[Ranked results]
+```
+
+**Compression.** Posting lists are huge, so they are compressed. Because doc ids are sorted, the engine stores the *gaps* between consecutive ids (d-gaps) instead of the ids themselves. The list 1000, 1003, 1010, 1011 becomes 1000, 3, 7, 1: small numbers that need few bits. These gaps are then packed with integer codecs such as variable-byte, PForDelta, SIMD-BP128 or Elias-Fano. Typical sizes are a few bits per posting.
+
+A back-of-the-envelope calculation shows why this matters. A 1B-document web index with ~300 terms per document has $10^9 \times 300 = 3 \times 10^{11}$ postings. At ~4 bits per posting that is $1.2 \times 10^{12}$ bits, or ~150 GB of postings before positions. Without gap compression (say 32 bits per id), it would be eight times larger.
+
+**Skip pointers and blocks.** Posting lists are split into blocks (e.g., 128 postings) with a per-block max doc id. When the engine needs to jump to doc 5,000,000, it reads block headers and skips whole blocks without decompressing them. This makes intersection (finding documents that contain several terms) fast. **Block-Max** indexes also store the maximum score contribution per block, which Section 8 uses to skip even more work.
+
+**Zipf's law.** Term frequencies are Zipfian: the frequency of the $r$-th most common term is roughly proportional to $1/r$. In practice this means a few stop-word-like terms ("the", "of", "and") have posting lists covering most documents, while most terms are rare. Query cost is dominated by the longest posting lists the query touches. The query "the eclipse" costs almost entirely the "the" list, not the "eclipse" list.
+
+**Why it matters in practice.** Every efficiency argument in lexical and learned sparse retrieval comes back to posting list lengths. Anything that makes a query touch more long lists (common terms, many expansion terms) makes it slower.
+
+### 2. The inverted index in production: segments and traversal order
+
+**The idea in one sentence.** Production indexes are built from immutable pieces that are merged in the background, and queries walk the posting lists either one document at a time or one term at a time.
+
+**Building intuition.** Imagine a library that never edits a printed catalogue. When new books arrive, it prints a small supplementary catalogue. When a book is withdrawn, it adds a sticker saying "withdrawn" rather than reprinting. Every so often, it combines several small catalogues into one big one. Searching means checking every current catalogue and ignoring stickered entries. That is how Lucene and its derivatives (Elasticsearch, OpenSearch, Solr) work.
+
+**Segments and merges.** Production engines (Lucene and derivatives) write immutable **segments** and merge them in the background, in a pattern similar to an LSM tree (log-structured merge tree, the design behind many write-heavy databases). Deletes are tombstones in a live-docs bitmap: a bit per document saying whether it is still alive. Updates are delete plus add: the old version is marked dead and a new version goes into a fresh segment.
+
+This design explains two production facts:
+
+- **Near-real-time indexing is cheap.** A new document only needs a small new segment, not a rewrite of the big index.
+- **Segment merges cause latency spikes.** Merging reads and writes large amounts of data, competing with queries for CPU, disk and cache.
+
+The diagram below shows the lifecycle.
+
+```mermaid
+flowchart LR
+    A[New and updated docs] --> B[Small in-memory buffer]
+    B -->|flush| C[New immutable segment]
+    D[Delete or update] --> E[Tombstone in live-docs bitmap]
+    C --> F[Background merge]
+    E --> F
+    F --> G[Larger segment, dead docs dropped]
+    G --> H[Queries search all live segments]
+```
+
+**Document-at-a-time versus term-at-a-time.** Given the posting lists for a query, there are two ways to compute scores.
+
+- **Document-at-a-time (DAAT)** iterates all the query's posting lists in parallel by doc id, like a merge step in merge sort. It fully scores one document at a time and keeps a top-$k$ heap of the best scores so far. It is the basis of modern dynamic pruning (Section 8), because at any moment the engine knows the score a new document must beat.
+- **Term-at-a-time (TAAT)** processes one term's whole posting list, adding its contribution into a per-document accumulator, then moves on to the next term. It is simple but memory-hungry, because it must keep a partial score for every document touched by any term.
+
+A small example: query "solar panel" over the index in Section 1. DAAT opens cursors on both lists. Both cursors start at doc 1, so doc 1 gets both contributions and is scored completely. Then the "solar" cursor moves to doc 2 and the "panel" cursor to doc 3; the smaller id, doc 2, is scored next (only "solar" matches), then doc 3. TAAT instead adds "solar" contributions to accumulators for docs 1 and 2, then adds "panel" contributions to docs 1 and 3, and only at the end knows any final score.
+
+| Property | DAAT | TAAT |
+| --- | --- | --- |
+| Unit of work | One document, all terms | One term, all documents |
+| Memory | Top-$k$ heap plus one cursor per term | Accumulator per candidate document |
+| Knows final scores early | Yes, enables pruning | No, only after the last term |
+| Used for | Modern engines with dynamic pruning | Simple implementations, some impact-ordered indexes |
+
+### 3. TF-IDF and the information view of IDF
+
+**The idea in one sentence.** TF-IDF scores a document higher when it uses the query's words often (term frequency) and when those words are rare in the collection (inverse document frequency).
+
+**Building intuition.** Suppose you search a collection of $N = 1{,}000{,}000$ documents for "the eclipse". A document containing "the" tells you almost nothing, because nearly every document contains it. A document containing "eclipse" is far more telling, because only a few do. TF-IDF turns that intuition into a number.
+
+Classic vector-space TF-IDF scores a document by summing, over the query terms, how often each term occurs in the document times how rare it is:
 
 $$
-\text{idf}(t) = \log \frac{N - \text{df}(t) + 0.5}{\text{df}(t) + 0.5}.
+s(q,d) = \sum_{t \in q} \text{tf}(t,d) \cdot \text{idf}(t), \qquad \text{idf}(t) = \log \frac{N}{\text{df}(t)}
 $$
 
-This can go negative for terms in more than half the documents; Lucene uses $\log\left(1 + \frac{N - \text{df} + 0.5}{\text{df} + 0.5}\right)$ to keep it positive.
+Here $q$ is the query, $d$ the document, $\text{tf}(t,d)$ the count of term $t$ in $d$, $N$ the number of documents, and $\text{df}(t)$ the number of documents containing $t$.
 
-**Saturation from the 2-Poisson model.** Harter's eliteness model says a term's occurrences in a document come from a mixture of two Poissons: documents that are "about" the term (elite) and those that mention it incidentally. The log-odds of eliteness given tf is an increasing, concave function of tf that saturates to an asymptote: after a few occurrences, more occurrences add little evidence. The exact form is intractable, so Robertson approximated it with a simple saturating function:
+Using natural logs:
 
-$$
-w(\text{tf}) = \frac{\text{tf} \, (k_1 + 1)}{\text{tf} + k_1}.
-$$
+| Term | $\text{df}(t)$ | $\text{idf}(t) = \ln(N / \text{df})$ |
+| --- | --- | --- |
+| eclipse | 1,000 | $\ln 1000 = 6.91$ |
+| the | 500,000 | $\ln 2 = 0.69$ |
 
-Properties: $w(0) = 0$, $w(1) = 1$, $w \to k_1 + 1$ as $\text{tf} \to \infty$. $k_1$ controls how fast saturation happens: $k_1 = 0$ makes it binary (presence only), large $k_1$ approaches linear tf. Typical $k_1 \in [0.9, 2.0]$; with $k_1 = 1.2$, going from tf 1 to 2 raises weight from 1 to 1.375, tf 10 gives 1.96, the cap is 2.2.
+One occurrence of "eclipse" is worth ten times one occurrence of "the".
 
-**Length normalisation.** Longer documents have higher tf by verbosity (same topic, more words) or by scope (more topics). BM25 replaces tf with a length-normalised pseudo-frequency, equivalently scaling $k_1$:
+In practice TF-IDF is usually used with **sublinear tf**, replacing $\text{tf}$ with $1 + \log \text{tf}$ so that ten occurrences are not worth ten times one occurrence, and with **cosine normalisation**, dividing the document's TF-IDF vector by its length so long documents are not favoured just for having more words. Both of these ideas reappear, in sharper form, in BM25.
 
-$$
-K = k_1 \left(1 - b + b \frac{|d|}{\text{avgdl}}\right).
-$$
-
-$b \in [0,1]$ interpolates between no normalisation ($b = 0$) and full proportional normalisation ($b = 1$). Typical $b = 0.75$. A document twice the average length with $b = 0.75$ has $K = 1.75 k_1$, so it needs more occurrences to reach the same weight.
-
-Putting it together:
+**The information view of IDF.** IDF has a clean interpretation. The probability that a random document contains $t$ is
 
 $$
-\text{BM25}(q,d) = \sum_{t \in q} \text{idf}(t) \cdot \frac{\text{tf}(t,d)\,(k_1 + 1)}{\text{tf}(t,d) + k_1\left(1 - b + b\,\frac{|d|}{\text{avgdl}}\right)}.
+P(t \in d) = \frac{\text{df}(t)}{N}
 $$
 
-(The original has a query-term-frequency factor with $k_3$, usually dropped for short queries.)
+and IDF is its negative log, $\text{idf}(t) = -\log P(t \in d)$. In information theory, $-\log P$ is the **self-information** or **surprisal** of an event: how surprised you should be to see it. Seeing "the" in a document has probability 0.5, surprisal 0.69 nats. Seeing "eclipse" has probability 0.001, surprisal 6.91 nats. So matching a rare term is more evidence of relevance than matching a common one, and IDF measures exactly how much more. [Chapter 2](./02_linear_algebra_optimization_and_information_theory.md) covers self-information and entropy in more depth.
 
-**BM25F** handles multiple fields (title, body, anchor) correctly: combine field-weighted term frequencies *before* saturation, $\tilde{\text{tf}}(t,d) = \sum_f w_f \cdot \text{tf}_f(t,d) / B_f$ with per-field length normalisation $B_f$, then apply saturation once. Summing per-field BM25 scores instead saturates each field separately and overcounts a term that appears once in every field.
+### 4. BM25, part 1: where the IDF and the saturation come from
 
-Tuning: $k_1$ and $b$ are corpus-dependent. Short uniform documents (product titles, tweets) prefer small $b$ (length carries little verbosity signal) and smaller $k_1$; long heterogeneous documents prefer $b$ near 0.75. Tune on a labelled dev set by grid search; the gains are usually modest but real (1 to 3 points nDCG).
+**The idea in one sentence.** BM25 is TF-IDF rebuilt from probability theory: its IDF comes from comparing relevant and non-relevant documents, and its term-frequency curve flattens out because a few mentions already prove a document is about a topic.
+
+**Building intuition.** Picture two documents about solar energy. One mentions "solar" 5 times, the other 50 times. Is the second really ten times more relevant? Almost certainly not. After a handful of mentions, you are already convinced the document is about solar energy; further mentions add little. Raw TF-IDF ignores this and rewards the 50-mention document ten times as much. BM25 fixes that, and it does so with a principled argument rather than an ad hoc tweak.
+
+**The probabilistic starting point.** BM25 comes from the probabilistic relevance framework (Robertson and Sparck Jones; Robertson and Zaragoza). The **Probability Ranking Principle** says: rank documents by $P(R=1 \mid d, q)$, the probability that document $d$ is relevant ($R = 1$) to query $q$. Equivalently, rank by the log-odds $\log \frac{P(R=1 \mid d,q)}{P(R=0 \mid d,q)}$, because log-odds is an increasing function of probability and so gives the same order.
+
+Under the **Binary Independence Model**, each document is represented only by which query terms it contains, and terms are assumed independent given relevance. The log-odds then splits into a sum over query terms, and each term's contribution is a log-likelihood ratio: how much more likely the term's presence is in relevant documents than in non-relevant ones. With no relevance information (no labelled examples), estimating those probabilities from collection counts reduces each term's weight to the **Robertson-Sparck Jones IDF**:
+
+$$
+\text{idf}(t) = \log \frac{N - \text{df}(t) + 0.5}{\text{df}(t) + 0.5}
+$$
+
+Here $N$ is the number of documents, $\text{df}(t)$ the number containing $t$, and the 0.5 terms are smoothing that avoids division by zero and tames extremes.
+
+**Worked example.** With $N = 1000$:
+
+| $\text{df}(t)$ | RSJ IDF | Lucene IDF |
+| --- | --- | --- |
+| 10 | $\ln(990.5 / 10.5) = \ln 94.33 = 4.55$ | $\ln(1 + 94.33) = 4.56$ |
+| 100 | $\ln(900.5 / 100.5) = \ln 8.96 = 2.19$ | $\ln(9.96) = 2.30$ |
+| 600 | $\ln(400.5 / 600.5) = \ln 0.667 = -0.41$ | $\ln(1.667) = 0.51$ |
+
+This can go negative for terms in more than half the documents, as the last row shows: a matching term would *lower* the score. Lucene uses
+
+$$
+\text{idf}(t) = \log\left(1 + \frac{N - \text{df}(t) + 0.5}{\text{df}(t) + 0.5}\right)
+$$
+
+to keep it positive. For rare terms the two versions are almost identical.
+
+**Saturation from the 2-Poisson model.** Now the term-frequency part. Harter's **eliteness** model says a term's occurrences in a document come from a mixture of two Poisson distributions: one for documents that are "about" the term (elite), with a high average count, and one for documents that mention it incidentally, with a low average count. Seeing a term's frequency, you can ask: how likely is this document to be elite for the term? The log-odds of eliteness given tf is an increasing, concave function of tf that saturates to an asymptote: after a few occurrences, more occurrences add little evidence.
+
+The exact form is intractable (it needs the unknown Poisson parameters), so Robertson approximated it with a simple saturating function with the same shape:
+
+$$
+w(\text{tf}) = \frac{\text{tf} \, (k_1 + 1)}{\text{tf} + k_1}
+$$
+
+Here $\text{tf}$ is the term frequency in the document and $k_1 \ge 0$ is a tuning parameter.
+
+Its properties:
+
+- $w(0) = 0$: no occurrences, no contribution.
+- $w(1) = 1$: one occurrence gives weight exactly 1, so IDF alone sets the scale.
+- $w \to k_1 + 1$ as $\text{tf} \to \infty$: the weight has a ceiling.
+- $k_1$ controls how fast saturation happens. $k_1 = 0$ makes it binary (presence only); large $k_1$ approaches linear tf.
+
+Typical $k_1 \in [0.9, 2.0]$. With $k_1 = 1.2$:
+
+| tf | Computation | $w(\text{tf})$ |
+| --- | --- | --- |
+| 1 | $2.2 / 2.2$ | 1.000 |
+| 2 | $4.4 / 3.2$ | 1.375 |
+| 5 | $11 / 6.2$ | 1.774 |
+| 10 | $22 / 11.2$ | 1.964 |
+| $\infty$ | cap | 2.2 |
+
+So going from tf 1 to 2 raises weight from 1 to 1.375, tf 10 gives 1.96, and the cap is 2.2. The 50-mention document from the opening example scores barely more than a 5-mention one.
+
+### 5. BM25, part 2: length normalisation and the full formula
+
+**The idea in one sentence.** BM25 makes long documents earn their term frequencies by raising the saturation threshold in proportion to document length, then sums IDF times saturated tf over the query terms.
+
+**Building intuition.** A 5,000-word report that mentions "solar" four times and a 100-word product blurb that mentions it four times are not equally focused on solar. Longer documents have higher tf for two reasons:
+
+- **Verbosity**: the same topic, described with more words. Here tf should be discounted.
+- **Scope**: more topics covered. Here a higher tf partly reflects genuine content.
+
+BM25 handles this by replacing tf with a length-normalised pseudo-frequency, which is equivalent to scaling $k_1$ by a length factor:
+
+$$
+K = k_1 \left(1 - b + b \frac{|d|}{\text{avgdl}}\right)
+$$
+
+Here $|d|$ is the document's length in tokens, $\text{avgdl}$ the average document length in the collection, and $b \in [0,1]$ interpolates between no normalisation ($b = 0$, $K = k_1$ for every document) and full proportional normalisation ($b = 1$, $K$ grows in direct proportion to length). Typical $b = 0.75$.
+
+**Worked example.** With $k_1 = 1.2$, $b = 0.75$ and $\text{tf} = 2$:
+
+| Document length | $K$ | Weight $\frac{2 \times 2.2}{2 + K}$ |
+| --- | --- | --- |
+| Half average | $1.2 \times (0.25 + 0.375) = 0.75$ | $4.4 / 2.75 = 1.60$ |
+| Average | $1.2 \times 1 = 1.2$ | $4.4 / 3.2 = 1.375$ |
+| Twice average | $1.2 \times (0.25 + 1.5) = 2.1$ | $4.4 / 4.1 = 1.07$ |
+
+A document twice the average length with $b = 0.75$ has $K = 1.75 k_1$, so it needs more occurrences to reach the same weight. The ceiling $k_1 + 1$ stays the same; long documents just approach it more slowly.
+
+**Putting it together.**
+
+$$
+\text{BM25}(q,d) = \sum_{t \in q} \text{idf}(t) \cdot \frac{\text{tf}(t,d)\,(k_1 + 1)}{\text{tf}(t,d) + k_1\left(1 - b + b\,\frac{|d|}{\text{avgdl}}\right)}
+$$
+
+Every symbol has appeared above: $\text{idf}(t)$ is the (RSJ or Lucene) IDF, $\text{tf}(t,d)$ the term count, $k_1$ the saturation speed, $b$ the length-normalisation strength, $|d|$ and $\text{avgdl}$ the document and average lengths. (The original has a query-term-frequency factor with $k_3$, usually dropped for short queries, where each term appears once.)
+
+The diagram below shows how the pieces combine for each query term.
+
+```mermaid
+flowchart LR
+    A[df and N] --> B[IDF: rarity weight]
+    C[Doc length and avgdl] --> D[Length factor K]
+    E[Raw tf] --> F[Saturated tf]
+    D --> F
+    B --> G[Multiply]
+    F --> G
+    G --> H[Sum over query terms]
+    H --> I[BM25 score]
+```
+
+**Full worked example.** Collection of $N = 1000$ documents, $k_1 = 1.2$, $b = 0.75$, Lucene IDF. Query "solar panel", with $\text{df}(\text{solar}) = 10$ (IDF 4.56) and $\text{df}(\text{panel}) = 100$ (IDF 2.30).
+
+- **Doc A**, average length, "solar" once and "panel" three times. Solar: $4.56 \times 1 = 4.56$. Panel: $w(3) = 6.6 / 4.2 = 1.571$, so $2.30 \times 1.571 = 3.61$. Total **8.17**.
+- **Doc B**, twice the average length, "panel" six times, no "solar". $K = 2.1$, $w(6) = 13.2 / 8.1 = 1.630$, so total $2.30 \times 1.630 =$ **3.75**.
+
+Doc A wins clearly. The single rare-term match outweighs six common-term matches in a long document. That is BM25 working as intended: rarity matters most, repetition saturates, and length is discounted.
+
+### 6. BM25F, tuning and a reference implementation
+
+**The idea in one sentence.** When documents have several fields, combine the weighted term counts from all fields first and saturate once, rather than saturating each field and adding.
+
+**Building intuition.** A web page has a title, a body and anchor text (the text of links pointing to it). The word "eclipse" appearing once in the title and once in the body is good evidence, but not three times better than appearing in the title alone. If you compute BM25 separately per field and add the scores, every field gets its own fresh saturation curve, so a term that appears once in every field collects the steep "first occurrence" gain several times over.
+
+**BM25F** handles multiple fields (title, body, anchor) correctly: combine field-weighted term frequencies *before* saturation,
+
+$$
+\tilde{\text{tf}}(t,d) = \sum_f \frac{w_f \cdot \text{tf}_f(t,d)}{B_f}
+$$
+
+with per-field length normalisation $B_f$, then apply saturation once. Here $f$ ranges over fields, $w_f$ is the importance weight of field $f$, $\text{tf}_f(t,d)$ the count of $t$ in that field, and $B_f = 1 - b_f + b_f \frac{|d_f|}{\text{avgdl}_f}$ the field's own length factor with its own $b_f$. The pseudo-frequency $\tilde{\text{tf}}$ then goes through $\frac{\tilde{\text{tf}}(k_1+1)}{\tilde{\text{tf}} + k_1}$ and is multiplied by IDF.
+
+**Worked example.** "eclipse" appears once in the title (weight 3) and once in the body (weight 1); take $B_f = 1$ and $k_1 = 1.2$ for simplicity.
+
+- **BM25F:** $\tilde{\text{tf}} = 3 + 1 = 4$, saturated weight $4 \times 2.2 / 5.2 = 1.69$.
+- **Sum of per-field BM25 with field weights:** each field has $w(1) = 1$, so $3 \times 1 + 1 \times 1 = 4.0$.
+
+The per-field sum is more than twice as large and keeps growing with every extra field. Summing per-field BM25 scores instead saturates each field separately and overcounts a term that appears once in every field.
+
+**Tuning.** $k_1$ and $b$ are corpus-dependent.
+
+| Corpus type | Preferred $b$ | Preferred $k_1$ | Why |
+| --- | --- | --- | --- |
+| Short uniform documents: product titles, tweets | Small | Smaller | Length carries little verbosity signal |
+| Long heterogeneous documents: web pages, reports | Near 0.75 | Typical range | Length varies a lot and is mostly verbosity |
+
+Tune on a labelled dev set by grid search; the gains are usually modest but real (1 to 3 points nDCG).
+
+**A reference implementation.** The code below builds postings with term frequencies, precomputes Lucene-style IDF, and scores with BM25.
 
 ```python
 import math
@@ -116,90 +336,355 @@ class BM25:
         return sorted(scores.items(), key=lambda x: -x[1])[:k]
 ```
 
-This is term-at-a-time with a dense accumulator; production engines use DAAT with dynamic pruning.
+This is term-at-a-time with a dense accumulator (the `scores` dictionary holds a partial score for every touched document); production engines use DAAT with dynamic pruning (Section 8). Note also that `split()` is a stand-in for a real analyzer (Section 13).
 
-### Query likelihood language models
+### 7. Query likelihood language models
 
-An alternative probabilistic view: rank by $P(q \mid \theta_d)$, the probability that the document's language model generates the query. With a unigram model and smoothing (necessary, otherwise any missing term gives zero):
+**The idea in one sentence.** Instead of asking "how well does this document match the query?", query likelihood asks "if this document were a little machine that generates text, how likely is it to produce this query?"
 
-Dirichlet smoothing:
+**Building intuition.** Treat each document as a bag of words you draw from at random. A document about solar panels has a high chance of producing "solar" and "panel" and a low chance of producing "eclipse". Rank documents by the probability that their bag produces the query. There is one snag: if a document never contains "eclipse", its probability of producing "eclipse" is zero, and one zero wipes out the whole product. So we **smooth** each document's word distribution by blending in the collection-wide distribution. That smoothing step, it turns out, is where IDF comes from.
+
+Formally, rank by $P(q \mid \theta_d)$, the probability that the document's language model $\theta_d$ generates the query. With a unigram model (words drawn independently), $P(q \mid \theta_d) = \prod_{t \in q} P(t \mid \theta_d)$, and smoothing is necessary, otherwise any missing term gives zero.
+
+**Dirichlet smoothing** adds $\mu$ "pseudo-words" distributed like the collection:
 
 $$
-P(t \mid \theta_d) = \frac{\text{tf}(t,d) + \mu P(t \mid C)}{|d| + \mu},
+P(t \mid \theta_d) = \frac{\text{tf}(t,d) + \mu P(t \mid C)}{|d| + \mu}
 $$
 
 $$
-\log P(q \mid \theta_d) = \sum_{t \in q} \log \frac{\text{tf}(t,d) + \mu P(t \mid C)}{|d| + \mu}.
+\log P(q \mid \theta_d) = \sum_{t \in q} \log \frac{\text{tf}(t,d) + \mu P(t \mid C)}{|d| + \mu}
 $$
 
-Rewriting the sum over only matching terms (Zhai and Lafferty) reveals an IDF-like effect ($1/P(t \mid C)$ inside a log), tf saturation (through the log) and length normalisation (through the $|d| + \mu$ denominator). Smoothing *is* IDF. Typical $\mu$ is 1,000 to 2,500 for news-length documents. Jelinek-Mercer smoothing interpolates linearly with $\lambda$. Query likelihood is roughly on par with BM25 and is the conceptual ancestor of generative retrieval and of using LLM likelihoods for ranking.
+Here $\text{tf}(t,d)$ is the count of $t$ in $d$, $|d|$ the document length, $P(t \mid C)$ the term's frequency in the whole collection $C$ (its count divided by total tokens), and $\mu$ the smoothing strength. Typical $\mu$ is 1,000 to 2,500 for news-length documents.
 
-### Dynamic pruning: MaxScore, WAND, Block-Max WAND
+**Where IDF, saturation and length normalisation hide.** Rewriting the sum over only matching terms (Zhai and Lafferty) splits each term's value into a "matched" part and a "baseline" part. Step by step: for a matched term,
 
-Exhaustive DAAT scores every document matching any query term, which for a query containing a common term is millions of documents. Dynamic pruning skips documents that provably cannot enter the top-$k$. All three methods rely on per-term score **upper bounds** $U_t = \max_d s_t(d)$ precomputed at index time, and the current top-$k$ heap threshold $\theta$ (the $k$-th best score so far).
+$$
+\log \frac{\text{tf} + \mu p_t}{|d| + \mu} = \log\left(1 + \frac{\text{tf}}{\mu p_t}\right) + \log \frac{\mu p_t}{|d| + \mu}
+$$
+
+where $p_t = P(t \mid C)$. An unmatched term contributes only the second piece. Summing over all query terms gives
+
+$$
+\log P(q \mid \theta_d) = \sum_{t \in q,\ \text{tf}(t,d) > 0} \log\left(1 + \frac{\text{tf}(t,d)}{\mu\, p_t}\right) + |q| \log \frac{\mu}{|d| + \mu} + \sum_{t \in q} \log p_t
+$$
+
+Here $|q|$ is the number of query terms. The last sum is the same for every document and can be dropped for ranking. What remains reveals:
+
+- An **IDF-like effect**: $1/p_t$ inside the log, so rare terms (small $p_t$) contribute much more.
+- **tf saturation**: through the log, which grows ever more slowly in tf.
+- **Length normalisation**: through the $|d| + \mu$ denominator, which penalises long documents.
+
+Smoothing *is* IDF.
+
+**Worked example.** $\mu = 2000$, a 100-word document, and a term matched 3 times. Compare a common term ($p_t = 0.001$) with a rare one ($p_t = 0.00001$):
+
+| Term | Matched part $\log(1 + \text{tf}/(\mu p_t))$ |
+| --- | --- |
+| Common, $\mu p_t = 2$ | $\ln(1 + 1.5) = \ln 2.5 = 0.92$ |
+| Rare, $\mu p_t = 0.02$ | $\ln(1 + 150) = \ln 151 = 5.02$ |
+
+The same three matches are worth more than five times as much for the rare term, without any explicit IDF in the formula.
+
+**Jelinek-Mercer smoothing** is the alternative: it interpolates linearly, $P(t \mid \theta_d) = (1 - \lambda)\frac{\text{tf}(t,d)}{|d|} + \lambda P(t \mid C)$, with a fixed $\lambda$ rather than a length-dependent amount of smoothing.
+
+**Why it matters in practice.** Query likelihood is roughly on par with BM25 in quality. Its lasting importance is conceptual: it is the ancestor of generative retrieval (see [Chapter 9](./09_generative_retrieval.md)) and of using LLM likelihoods for ranking, where "how likely is the model to produce this query given this document?" is computed with a large language model instead of a unigram bag.
+
+### 8. Dynamic pruning: MaxScore, WAND, Block-Max WAND
+
+**The idea in one sentence.** If you know the most a term could possibly add to any document's score, you can skip every document that provably cannot make the top-$k$, without scoring it.
+
+**Building intuition.** Exhaustive DAAT scores every document matching any query term, which for a query containing a common term is millions of documents. But we only want the best 10. Imagine a hiring panel that has already shortlisted 10 candidates, the weakest scoring 8 out of 20. A new applicant whose best possible total, given which tests they passed, is 6 can be rejected without grading anything. Dynamic pruning skips documents that provably cannot enter the top-$k$.
+
+All three methods below rely on two quantities:
+
+- Per-term score **upper bounds** $U_t = \max_d s_t(d)$, precomputed at index time. Here $s_t(d)$ is term $t$'s contribution to document $d$'s score (for BM25, IDF times saturated tf), and $U_t$ is its largest value over all documents.
+- The current top-$k$ heap **threshold** $\theta$: the $k$-th best score found so far. Any document whose upper bound is not above $\theta$ can be skipped.
+
+As the scan proceeds and better documents fill the heap, $\theta$ rises and pruning becomes more aggressive.
+
+**Running example.** Query "the solar eclipse" with upper bounds $U_{\text{the}} = 1$, $U_{\text{solar}} = 5$, $U_{\text{eclipse}} = 6$, and current threshold $\theta = 8$.
 
 **MaxScore** (Turtle and Flood, 1995). Sort query terms by $U_t$ ascending. Split them into *non-essential* terms (a prefix whose bounds sum to less than $\theta$) and *essential* terms. A document matching only non-essential terms cannot beat $\theta$, so iterate only over essential terms' posting lists and probe non-essential lists (with skipping) for candidates. As $\theta$ rises, more terms become non-essential.
 
-**WAND** (Broder et al., 2003). Keep posting list cursors sorted by current doc id. Accumulate $U_t$ in cursor order until the sum exceeds $\theta$; the cursor at that point is the **pivot**, and its doc id is the smallest doc that could possibly beat the threshold. All cursors before the pivot skip forward to the pivot doc id (using skip pointers). If they all land on the pivot, fully score it; otherwise re-sort and repeat. WAND skips huge stretches of common-term postings.
+In the example, the sorted bounds are 1, 5, 6. The prefix "the" plus "solar" sums to $1 + 5 = 6 < 8$, so both are non-essential. Only "eclipse" is essential. The engine walks just the short "eclipse" list and, for each eclipse document, looks up "the" and "solar" contributions by skipping. The huge "the" list is never scanned.
 
-**Block-Max WAND** (Ding and Suel, 2011). Global $U_t$ is loose (one outlier document sets it). BMW stores per-block maxima; after finding a WAND pivot, check the sum of *block* maxima for the current blocks; if below $\theta$, skip to the end of the shallowest block without decompressing. Typical speedups over WAND are 2 to 5x on web collections. Variants: VBMW (variable-sized blocks), and MaxScore with block-max information, which recent studies find competitive or better for long queries.
+**WAND** (Broder et al., 2003). WAND stands for "weak AND". Keep posting list cursors sorted by current doc id. Accumulate $U_t$ in cursor order until the sum exceeds $\theta$; the cursor at that point is the **pivot**, and its doc id is the smallest doc that could possibly beat the threshold. All cursors before the pivot skip forward to the pivot doc id (using skip pointers). If they all land on the pivot, fully score it; otherwise re-sort and repeat. WAND skips huge stretches of common-term postings.
 
-Notes that matter in production:
+In the example, suppose the cursors are at "the" on doc 10, "solar" on doc 50, "eclipse" on doc 200. Accumulating in doc-id order: $1$, then $1 + 5 = 6$, then $6 + 6 = 12 > 8$. The pivot is "eclipse" at doc 200. No document before 200 can beat 8, because before doc 200 at most "the" and "solar" can match, worth at most 6. So the "the" and "solar" cursors jump straight to doc 200, skipping everything in between.
+
+The diagram below shows one iteration of the WAND loop.
+
+```mermaid
+flowchart TD
+    A[Sort cursors by current doc id] --> B[Add upper bounds in order until sum exceeds threshold]
+    B --> C[Pivot doc found]
+    C --> D[Earlier cursors skip to pivot doc]
+    D --> E[Check: all cursors on pivot doc]
+    E -->|yes| F[Fully score doc, update top-k heap and threshold]
+    E -->|no| A
+    F --> A
+```
+
+**Block-Max WAND** (Ding and Suel, 2011). Global $U_t$ is loose: one outlier document sets it, and most blocks of the list score far lower. BMW stores per-block maxima. After finding a WAND pivot, check the sum of *block* maxima for the current blocks; if below $\theta$, skip to the end of the shallowest block (the one that ends first) without decompressing.
+
+In the example, at doc 200 suppose the current blocks have maxima "the" 0.5, "solar" 1.0, "eclipse" 4.0. The sum is $5.5 < 8$, so no document in this stretch can qualify, and the engine jumps past the block boundary without decoding a single posting. Typical speedups over WAND are 2 to 5x on web collections. Variants: VBMW (variable-sized blocks, cut where scores change), and MaxScore with block-max information, which recent studies find competitive or better for long queries.
+
+| Method | Bound used | Key move | Strength |
+| --- | --- | --- | --- |
+| MaxScore | Global $U_t$ | Ignore lists of non-essential terms | Simple, strong for long queries, especially with block-max data |
+| WAND | Global $U_t$ | Pivot, then skip lagging cursors | Skips long common-term lists |
+| Block-Max WAND | Per-block maxima | Skip whole blocks without decompressing | 2 to 5x over WAND on web collections |
+
+**Notes that matter in production.**
 
 - Pruning is **safe** (exact top-$k$) if bounds are true upper bounds. Unsafe variants multiply $\theta$ by $F > 1$ to prune aggressively for a recall cost.
-- Pruning efficiency depends on $k$: top-10 is fast; top-1,000 for a reranker is much slower because $\theta$ stays low. This matters because retrieval for reranking needs deep $k$.
-- Long queries (many terms, as with learned expansions or doc2query-like query expansions) degrade pruning. This is exactly the SPLADE efficiency problem.
-- Index ordering (doc id reassignment by URL or clustering) improves compression and block-max tightness substantially.
+- Pruning efficiency depends on $k$: top-10 is fast; top-1,000 for a reranker is much slower because $\theta$ stays low (the 1,000th best score is small, so few documents can be ruled out). This matters because retrieval for reranking needs deep $k$.
+- Long queries (many terms, as with learned expansions or doc2query-like query expansions) degrade pruning, because many bounds add up to a large total and few terms become non-essential. This is exactly the SPLADE efficiency problem (Section 11).
+- Index ordering (doc id reassignment by URL or clustering) improves compression and block-max tightness substantially: similar documents get nearby ids, so gaps are smaller and each block's maximum better reflects its contents.
 
-### Vocabulary mismatch and document expansion
+### 9. Vocabulary mismatch and document expansion
 
-Lexical retrieval fails when the query and document use different words for the same thing ("cheap flights" vs "low-cost airfare"). Classical fixes: stemming, synonyms, query expansion via pseudo-relevance feedback (RM3: take top documents, estimate a relevance model, add top expansion terms). PRF adds latency (two-pass) and can drift.
+**The idea in one sentence.** Lexical retrieval fails when the query and the document use different words for the same thing, and the cheapest fix is to add the missing words to documents before indexing.
 
-**Document expansion with doc2query** (Nogueira et al., 2019): train a seq2seq model (doc2query, docTTTTTquery with T5) to generate queries a document might answer; append generated queries (e.g., 40 samples) to the document text before indexing. Effects: new terms (vocabulary expansion) and reweighting of important existing terms (term-frequency boosting). All cost is at index time; query latency is unchanged except for longer documents. On MS MARCO passage, docTTTTTquery raised BM25 MRR@10 from about 0.18 to about 0.28. Doc2query-- (Gospodinov et al., 2023) filters hallucinated expansions with a relevance model, improving quality and shrinking the index.
+**Building intuition.** A user types "cheap flights". The perfect page says "low-cost airfare". BM25 gives it a score of zero: not a single word overlaps. This is **vocabulary mismatch**, and it is the main weakness of lexical retrieval.
 
-### Learned sparse retrieval
+**Classical fixes.**
 
-Learned sparse models produce a weight per vocabulary term for queries and documents, stored in an inverted index. Score is a sparse dot product $s(q,d) = \sum_{t \in V} w_q(t) w_d(t)$.
+- **Stemming**: reduce words to a common root ("flights" to "flight").
+- **Synonyms**: hand-curated or mined lists ("cheap" to "low-cost").
+- **Query expansion via pseudo-relevance feedback (PRF)**. RM3 is the standard method: run the query, take the top documents, assume they are relevant, estimate a relevance model (a word distribution) from them, and add the top expansion terms to the query before searching again. PRF adds latency (two-pass) and can drift: if the first-pass top documents are off-topic, the expansion pulls the query further off-topic.
 
-**DeepCT** (Dai and Callan, 2019): BERT predicts a term importance for each document term (regressed to query-term recall), replacing tf. No expansion.
+**Document expansion with doc2query** (Nogueira et al., 2019). Flip the problem around: instead of guessing what a query *should* have said at search time, predict at index time what queries a document might answer. Train a seq2seq model (doc2query; docTTTTTquery with T5) on (passage, query) pairs to generate queries a document might answer. Then append generated queries (e.g., 40 samples) to the document text before indexing.
 
-**uniCOIL** (Lin and Ma, 2021): from COIL (contextualised exact match with token vectors) collapsed to a single scalar weight per token; combined with doc2query-T5 expansion to get new terms. Queries weighted by the same encoder or left as bag of words. Fast, effective, simple.
+For example, a passage about "low-cost airfare to Lisbon" might generate "cheap flights to lisbon", "how to find budget flights portugal" and "cheapest time to fly to lisbon". Now "cheap" and "flights" are in the index for that passage.
 
-**SPLADE** (Formal et al., 2021; SPLADE v2 and later): uses the masked language model head to project each input token's contextual embedding onto the vocabulary, giving logits $w_{ij}$ for input position $i$ and vocabulary term $j$. The term weight is
+The diagram below shows the pipeline.
+
+```mermaid
+flowchart LR
+    A[Original passage] --> B[doc2query T5 model]
+    B --> C[About 40 sampled queries]
+    C --> D[Optional relevance filter]
+    A --> E[Passage plus kept queries]
+    D --> E
+    E --> F[Standard BM25 inverted index]
+    G[User query] --> F
+    F --> H[Results]
+```
+
+**Two effects.** The appended queries do two things:
+
+- **New terms (vocabulary expansion)**: words like "cheap" that were never in the passage.
+- **Reweighting of important existing terms (term-frequency boosting)**: if "lisbon" shows up in most of the 40 generated queries, its tf rises, telling BM25 that the passage is really about Lisbon.
+
+**Cost profile.** All cost is at index time; query latency is unchanged except for longer documents (slightly longer posting lists). No neural model runs at query time.
+
+**How much it helps.** On MS MARCO passage, docTTTTTquery raised BM25 MRR@10 from about 0.18 to about 0.28, a gain of roughly 55 percent relative. **Doc2query--** (Gospodinov et al., 2023) filters hallucinated expansions (generated queries the passage does not actually answer) with a relevance model, improving quality and shrinking the index.
+
+### 10. Learned sparse retrieval: DeepCT, uniCOIL and SPLADE
+
+**The idea in one sentence.** Learned sparse models use a neural network to decide how much each vocabulary word matters for a query or document, including words that are not literally present, while still storing the result in an ordinary inverted index.
+
+**Building intuition.** BM25 decides a word's importance with fixed rules: count it, saturate, multiply by rarity. But a human reader knows that in "The film was shot in Lisbon, though the story is set in Paris", the word "Paris" matters more for the plot than "Lisbon", despite equal counts. A transformer reading the whole passage can learn such judgements. Learned sparse retrieval keeps the fast inverted-index machinery and replaces the hand-written weights with learned ones.
+
+Learned sparse models produce a weight per vocabulary term for queries and documents, stored in an inverted index (the weight replaces tf in the posting). The score is a sparse dot product:
+
+$$
+s(q,d) = \sum_{t \in V} w_q(t)\, w_d(t)
+$$
+
+Here $V$ is the vocabulary (for BERT-based models, about 30,000 word pieces), and $w_q(t)$ and $w_d(t)$ are the query's and document's weights for term $t$. Most weights are zero, so the sum only runs over terms both sides activate.
+
+**Small example.** Query weights {solar: 1.2, energy: 0.8, power: 0.3}; document weights {solar: 2.0, energy: 1.0, panel: 1.5}. Only "solar" and "energy" overlap, so $s = 1.2 \times 2.0 + 0.8 \times 1.0 = 3.2$. Note that the document might never have contained the word "energy"; the model may have added it.
+
+**DeepCT** (Dai and Callan, 2019): BERT predicts a term importance for each document term, regressed to query-term recall (the fraction of a passage's relevant queries that contain the term), replacing tf. No expansion: it can only reweight words already in the document.
+
+**uniCOIL** (Lin and Ma, 2021): derived from COIL (contextualised exact match with token vectors, where each matching token pair is scored by comparing their contextual vectors), collapsed to a single scalar weight per token. It is combined with doc2query-T5 expansion to get new terms. Queries are weighted by the same encoder or left as bag of words. Fast, effective, simple.
+
+**SPLADE** (Formal et al., 2021; SPLADE v2 and later) does reweighting and expansion in one model. It uses the masked language model (MLM) head, the part of BERT pre-trained to predict missing words, to project each input token's contextual embedding onto the vocabulary. This gives logits $w_{ij}$ for input position $i$ and vocabulary term $j$: a score for "how strongly does position $i$ suggest vocabulary word $j$?". The term weight is
 
 $$
 w_j = \max_{i} \log\left(1 + \text{ReLU}(w_{ij})\right)
 $$
 
-(SPLADE v1 used sum; v2 max pooling). The log saturation is reminiscent of BM25's tf saturation; ReLU gives exact zeros, hence sparsity. The model performs both term weighting and expansion (vocabulary terms that never appear in the text get positive weight). Training: contrastive loss with in-batch and hard negatives, distillation from a cross-encoder (margin-MSE or KL), plus sparsity regularisation.
+Here $\text{ReLU}(x) = \max(x, 0)$ and the max runs over all input positions $i$. (SPLADE v1 used sum; v2 max pooling.)
 
-**FLOPS regulariser** (Paria et al., 2020). The expected cost of a sparse dot product is proportional to the number of (query term, document term) collisions. If $\bar a_j$ is the mean activation (or probability of non-zero) of term $j$ across documents, the expected number of multiplications is about $\sum_j \bar a_j^{(q)} \bar a_j^{(d)}$, which for the same encoder is $\sum_j \bar a_j^2$. FLOPS regularisation penalises the squared mean absolute weight per term over a batch:
+**Worked example.** Suppose for vocabulary term "energy" the three input positions give logits $2.0$, $-1.0$ and $0.5$. After $\log(1 + \text{ReLU}(\cdot))$: $\ln 3 = 1.10$, $\ln 1 = 0$ and $\ln 1.5 = 0.41$. Max pooling gives $w_{\text{energy}} = 1.10$ (sum pooling, as in v1, would give 1.51). For a term like "giraffe" whose logits are negative at every position, every ReLU output is 0, so the weight is exactly 0 and the term is absent from the sparse vector.
+
+Each piece of the formula has a job:
+
+- The **log saturation** is reminiscent of BM25's tf saturation: very large logits add diminishing weight.
+- **ReLU gives exact zeros**, hence sparsity, which is what makes an inverted index possible.
+- **Expansion comes for free**: vocabulary terms that never appear in the text get positive weight if the MLM head predicts them.
+
+The diagram below shows the SPLADE encoder.
+
+```mermaid
+flowchart LR
+    A[Input text tokens] --> B[BERT encoder]
+    B --> C[Contextual embedding per position]
+    C --> D[MLM head: logits over vocabulary]
+    D --> E[ReLU then log 1 plus x]
+    E --> F[Max pool over positions]
+    F --> G[Sparse vocabulary-sized vector]
+    G --> H[Inverted index or sparse query]
+```
+
+**Training.** SPLADE is trained with a contrastive loss with in-batch and hard negatives, distillation from a cross-encoder (margin-MSE or KL divergence), plus sparsity regularisation (next section). Contrastive learning and distillation are covered in [Chapter 6](./06_bi_encoders_and_contrastive_learning.md) and [Chapter 8](./08_cross_encoders_late_interaction_and_distillation.md).
+
+| Model | Reweights existing terms | Adds new terms | Source of new terms |
+| --- | --- | --- | --- |
+| DeepCT | Yes | No | None |
+| uniCOIL | Yes | Yes | doc2query-T5, as a separate step |
+| SPLADE | Yes | Yes | The MLM head, inside the same model |
+
+### 11. Keeping learned sparse fast: the FLOPS regulariser and efficiency fixes
+
+**The idea in one sentence.** The FLOPS regulariser makes a learned sparse model cheap to search by penalising terms that are active in many documents, because those are the long posting lists that slow queries down.
+
+**Building intuition.** A learned sparse model left to itself happily adds "the", "is" and other generic words to almost every document, with small positive weights. Each such addition barely helps quality but lengthens a posting list that many queries touch. What we want to discourage is not weight in general, but weight concentrated on a few terms that fire everywhere.
+
+**Deriving the cost.** The cost of a sparse dot product is the number of multiplications, which is the number of (query term, document term) collisions: pairs where both sides have the same term non-zero. If $\bar a_j$ is the mean activation (or probability of non-zero) of term $j$ across documents, the expected number of multiplications is about
 
 $$
-\mathcal{L}_{\text{FLOPS}} = \sum_{j \in V} \left( \frac{1}{B} \sum_{i=1}^{B} |w_j^{(i)}| \right)^2.
+\sum_j \bar a_j^{(q)}\, \bar a_j^{(d)}
 $$
 
-Compared with L1 (which pushes every weight down uniformly), FLOPS specifically penalises terms that are active across many documents, i.e., long posting lists, which is exactly what hurts latency. It encourages a *balanced* index. Separate $\lambda_q$ and $\lambda_d$ allow sparser queries (latency) than documents. Schedules ramp $\lambda$ up quadratically over early training.
+where the superscripts $(q)$ and $(d)$ denote the query and document sides. For the same encoder on both sides, this is $\sum_j \bar a_j^2$.
 
-**Efficiency pathologies.** Without care, SPLADE documents have 100 to 300 non-zero terms and queries 20 to 50 expansion terms, many of them frequent (stop-word-like expansions). Query latency with standard WAND can be 10x or more BM25's. Remedies: stronger query regularisation, inference-free query encoders (query side is just tokenised bag of words with learned IDF-like weights, as in SPLADE-doc variants), pruning low-weight terms, static index pruning, term-impact quantisation (e.g., 8-bit impacts), and specialised query processing (e.g., guided traversal with BM25 and impact-ordered approaches). Efficient SPLADE variants reach latency comparable to BM25 with large quality gains.
+**FLOPS regularisation** (Paria et al., 2020) penalises exactly this quantity, estimated on a batch: the squared mean absolute weight per term.
 
-### When sparse beats dense, and vice versa
+$$
+\mathcal{L}_{\text{FLOPS}} = \sum_{j \in V} \left( \frac{1}{B} \sum_{i=1}^{B} |w_j^{(i)}| \right)^2
+$$
 
-Sparse (BM25 or learned sparse) tends to win:
+Here $B$ is the batch size, $w_j^{(i)}$ the weight of vocabulary term $j$ for the $i$-th example in the batch, and the inner average is that term's mean absolute activation.
+
+**Worked example: why FLOPS beats L1.** A batch of 4 documents, total weight mass 4 in both configurations:
+
+| Configuration | L1 penalty | FLOPS penalty |
+| --- | --- | --- |
+| One term ("the") with weight 1 in all 4 docs | 4 | $(4/4)^2 = 1$ |
+| Four different terms, each weight 1 in one doc | 4 | $4 \times (1/4)^2 = 0.25$ |
+
+L1 sees no difference. FLOPS penalises the first configuration four times as much, and the first really is more expensive: one posting list that every query using "the" must scan in full. Compared with L1 (which pushes every weight down uniformly), FLOPS specifically penalises terms that are active across many documents, i.e., long posting lists, which is exactly what hurts latency. It encourages a *balanced* index.
+
+**Practical knobs.** Separate $\lambda_q$ and $\lambda_d$ (the regulariser strengths for queries and documents) allow sparser queries (latency) than documents. Schedules ramp $\lambda$ up quadratically over early training, so the model first learns to rank and then learns to be sparse.
+
+**Efficiency pathologies.** Without care, SPLADE documents have 100 to 300 non-zero terms and queries 20 to 50 expansion terms, many of them frequent (stop-word-like expansions). Query latency with standard WAND can be 10x or more BM25's: many query terms means many cursors, large upper-bound sums and little pruning (Section 8).
+
+The diagram below traces this cause-and-effect chain and the remedies.
+
+```mermaid
+flowchart TD
+    A[Weak sparsity regularisation] --> B[Many expansion terms per query]
+    A --> C[Frequent terms in most docs]
+    B --> D[Many cursors, high bound sums]
+    C --> E[Long posting lists]
+    D --> F[WAND prunes little]
+    E --> F
+    F --> G[Latency 10x BM25 or more]
+    H[Remedies: FLOPS, inference-free queries, pruning, quantisation] --> A
+```
+
+**Remedies.**
+
+- **Stronger query regularisation**: a larger $\lambda_q$ for short, sparse queries.
+- **Inference-free query encoders**: the query side is just tokenised bag of words with learned IDF-like weights, as in SPLADE-doc variants. No transformer runs at query time.
+- **Pruning low-weight terms** from documents and queries.
+- **Static index pruning**: removing low-impact postings from the index offline.
+- **Term-impact quantisation** (e.g., 8-bit impacts): storing weights as small integers.
+- **Specialised query processing**: for example, guided traversal with BM25 (use BM25 to steer the pruning, SPLADE to score) and impact-ordered approaches.
+
+Efficient SPLADE variants reach latency comparable to BM25 with large quality gains.
+
+### 12. When sparse beats dense, and vice versa
+
+**The idea in one sentence.** Sparse retrieval wins when exact words matter and dense retrieval wins when meaning matters, and because they fail on different queries, combining them beats either alone.
+
+**Building intuition.** Two queries arrive at a laptop retailer. The first is "XPS 9530 i7-13700H". A dense model has never seen this exact string; it maps it to a blurry neighbourhood of "Dell laptops" and may return the wrong model. BM25 matches the code exactly. The second is "a light laptop for travelling students". No product page uses those words, but a dense model knows "light" relates to "1.2 kg" and "ultraportable". Each retriever is strong where the other is weak.
+
+**Sparse (BM25 or learned sparse) tends to win on:**
 
 - **Rare entities and identifiers**: product codes, error messages, names, chemical formulas. A dense model maps unseen strings to blurry neighbourhoods; exact match nails them.
 - **Out-of-domain and zero-shot**: on BEIR, BM25 beat many early dense retrievers on average across domains (Thakur et al., 2021); learned sparse models generalise better than dense models of comparable size.
 - **Long queries with many exact constraints**, and **verbatim** needs (legal, code search).
 - **Interpretability and debuggability**: you can see why a document matched; you can add a synonym and fix a bug in minutes.
-- **Updates**: adding a document requires no model call for BM25 and one forward pass for learned sparse; no ANN graph rebuild.
+- **Updates**: adding a document requires no model call for BM25 and one forward pass for learned sparse; no ANN graph rebuild (see [Chapter 7](./07_ann_search_and_vector_indexing.md)).
 
-Dense wins on paraphrase and semantic similarity, cross-lingual retrieval, multimodal retrieval, personalisation (user towers) and short, vague queries.
+**Dense wins on** paraphrase and semantic similarity, cross-lingual retrieval, multimodal retrieval, personalisation (user towers) and short, vague queries.
 
-**Hybrid** combinations are consistently better than either alone because errors are weakly correlated. The fusion choices (RRF, convex combination, learned fusion, union then rerank) are covered in [Retrieval system architecture](./04_retrieval_system_architecture.md). For hybrid at the index level, some engines support sparse and dense scoring in one pass (score $= \alpha \cdot \text{dense} + \text{sparse}$ with joint pruning), avoiding two retrievals.
+| Query need | Better first choice | Reason |
+| --- | --- | --- |
+| Product code, error string, name | Sparse | Exact match on rare tokens |
+| New domain, no training data | Sparse, especially learned sparse | Generalises better zero-shot |
+| Legal or code verbatim search | Sparse | Exact constraints |
+| Paraphrase, vague intent | Dense | Semantic similarity |
+| Cross-lingual or multimodal | Dense | Shared embedding space |
+| Personalised results | Dense | User towers |
 
-### Analyzers and the unglamorous parts
+The flow below is a starting point for choosing a retriever, not a rule.
 
-Tokenisation, normalisation (case folding, Unicode NFKC, diacritics), stemming vs lemmatisation, compound splitting (German), CJK segmentation, synonyms (index-time vs query-time), stop words (most modern systems keep them and rely on IDF plus pruning), and field boosts. The thing nobody tells you: half of lexical quality bugs are analyzer mismatches between index time and query time, and they are invisible in aggregate metrics because they hit specific query classes.
+```mermaid
+flowchart TD
+    A[Query traffic] --> B[Check: are exact tokens critical]
+    B -->|yes| C[Sparse first]
+    B -->|no| D[Check: semantic or cross-lingual need]
+    D -->|yes| E[Dense first]
+    D -->|mixed| F[Hybrid: both retrievers]
+    C --> F
+    E --> F
+    F --> G[Fusion or rerank]
+```
+
+In practice most mature systems end at the "hybrid" box anyway.
+
+**Hybrid** combinations are consistently better than either alone because errors are weakly correlated: the queries that BM25 gets wrong are mostly not the ones a dense model gets wrong. The fusion choices (RRF, convex combination, learned fusion, union then rerank) are covered in [Retrieval system architecture](./04_retrieval_system_architecture.md). For hybrid at the index level, some engines support sparse and dense scoring in one pass (score $= \alpha \cdot \text{dense} + \text{sparse}$ with joint pruning), avoiding two retrievals. Here $\alpha$ is a weight that balances the two score scales.
+
+### 13. Analyzers and the unglamorous parts
+
+**The idea in one sentence.** The analyzer, the pipeline that turns raw text into index terms, must do exactly the same thing at index time and query time, and when it does not, specific queries silently fail.
+
+**Building intuition.** A product is indexed as "Café Crème Latte". The index-time analyzer lowercases and strips accents, storing "cafe", "creme", "latte". A later change to the query-time analyzer stops stripping accents. Now the query "café" produces the term "café", which is not in the index, and every accented query returns nothing. Overall metrics barely move because accented queries are 1 percent of traffic, yet for French users the search is broken.
+
+The analyzer has many steps, each of which is a design decision:
+
+- **Tokenisation**: splitting text into tokens. Is "e-mail" one token or two? What about "C++" or "U.S.A."?
+- **Normalisation**: case folding (lowercasing), Unicode NFKC (a normal form that unifies visually equivalent characters, such as full-width and regular digits), and diacritics (accent) removal.
+- **Stemming vs lemmatisation**: stemming chops suffixes by rule ("running" to "run", but also "university" to "univers"); lemmatisation maps to the dictionary form using vocabulary and grammar ("better" to "good"). Stemming is cheaper and cruder.
+- **Compound splitting** (German): "Donaudampfschifffahrt" should match "Dampfschiff".
+- **CJK segmentation**: Chinese, Japanese and Korean text has no spaces, so words must be segmented by a dictionary or model, or indexed as character n-grams.
+- **Synonyms (index-time vs query-time)**: index-time synonyms make queries fast but require reindexing to change; query-time synonyms are flexible but lengthen queries.
+- **Stop words**: most modern systems keep them and rely on IDF plus pruning, which keeps queries like "the who" or "to be or not to be" working.
+- **Field boosts**: how much title, body and other fields count (see BM25F in Section 6).
+
+The diagram below shows a typical analyzer chain, which must be identical on both paths.
+
+```mermaid
+flowchart LR
+    A[Raw text] --> B[Tokeniser]
+    B --> C[Unicode NFKC and case folding]
+    C --> D[Diacritics removal]
+    D --> E[Compound splitting or CJK segmentation]
+    E --> F[Stemming or lemmatisation]
+    F --> G[Synonyms and stop word policy]
+    G --> H[Index terms or query terms]
+```
+
+**The thing nobody tells you.** Half of lexical quality bugs are analyzer mismatches between index time and query time, and they are invisible in aggregate metrics because they hit specific query classes. The defence is to slice evaluation by query class (accented, numeric, compound, CJK, codes) and to test the analyzer on both paths with the same inputs.
+
+### Key takeaways
+
+- The inverted index maps terms to compressed, block-structured posting lists; query cost is dominated by the longest lists a query touches, and Zipf's law guarantees a few very long ones. Segments plus background merges make indexing cheap but cause latency spikes.
+- IDF is the surprisal $-\log P(t \in d)$ of a term: rare matches are stronger evidence. BM25 derives its RSJ IDF from the Probability Ranking Principle and its saturating tf from the 2-Poisson eliteness model; Lucene's $\log(1 + \cdot)$ keeps IDF positive.
+- In BM25, $k_1$ sets how fast tf saturates (cap $k_1 + 1$) and $b$ sets length normalisation (typical $k_1 = 1.2$, $b = 0.75$). BM25F combines fields before saturating. Tuning gives 1 to 3 points nDCG.
+- Query likelihood with Dirichlet smoothing recovers IDF, saturation and length normalisation from smoothing alone, and is the ancestor of generative and LLM-likelihood ranking.
+- MaxScore, WAND and Block-Max WAND use score upper bounds and the top-$k$ threshold to skip documents safely; they degrade with deep $k$ and long queries.
+- Document expansion (docTTTTTquery: MRR@10 0.18 to 0.28 on MS MARCO) and learned sparse models (DeepCT, uniCOIL, SPLADE) fix vocabulary mismatch while keeping the inverted index.
+- SPLADE's $\max_i \log(1 + \text{ReLU}(w_{ij}))$ gives saturating, exactly sparse, expanded weights; the FLOPS regulariser targets long posting lists, and inference-free queries, pruning and quantisation bring latency close to BM25.
+- Sparse wins on identifiers, zero-shot domains, verbatim needs, debuggability and updates; dense wins on paraphrase, cross-lingual, multimodal and personalisation; hybrid beats both. Many lexical bugs are index-versus-query analyzer mismatches hidden in aggregate metrics.
 
 ## Question bank
 

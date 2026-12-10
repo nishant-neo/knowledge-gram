@@ -31,9 +31,29 @@ The thing nobody tells you: in mature systems, the largest wins usually come fro
 
 ## Primer: what you must own
 
-### The funnel and why it exists
+This primer explains how a large search, recommendation or ads system is put together: why it is split into a funnel of stages, how to budget recall, latency and cost across those stages, and how the pieces (candidate sources, fusion, sharded indexes, freshness, caching) fit together. It closes with the subtle parts that separate senior from Staff answers: how stages bias each other's training data, how to evaluate each stage honestly, and how to turn cost into a design input. Each section starts with the idea in one sentence, builds intuition with a small worked example, and only then introduces formulas, with every symbol defined where it appears.
 
-The cost of scoring $N$ items with a model of per-item cost $c$ is $N c$. A modern ranker with a few hundred features and a deep cross network costs on the order of 10 to 100 microseconds of accelerator time per item; a cross-encoder or LLM-based ranker costs milliseconds. With $N = 10^8$, exhaustive scoring is impossible inside 100 ms. The funnel trades a little expected quality for orders of magnitude of compute:
+### 1. The funnel and why it exists
+
+**The idea in one sentence.** No model good enough to produce the final page is cheap enough to score every item, so systems use a chain of progressively more expensive models, each scoring fewer items than the one before.
+
+**Building intuition.** Think of hiring for one job with 10,000 applicants. You do not interview everyone for a full day. A recruiter skims CVs for a few seconds each, a phone screen takes 30 minutes for the top 200, and only the top 10 get a full onsite. Each step is allowed to be crude, as long as it does not throw away the people the onsite panel would have loved.
+
+Now the numbers. The cost of scoring $N$ items with a model whose per-item cost is $c$ is
+
+$$
+\text{Cost} = N c
+$$
+
+Here $N$ is the number of items scored and $c$ is the compute time to score one item. A modern ranker with a few hundred features and a deep cross network costs on the order of 10 to 100 microseconds of accelerator time per item; a cross-encoder or LLM-based ranker costs milliseconds. Take a corpus of $N = 10^8$ items and the cheap end of the ranker, 10 microseconds per item:
+
+$$
+10^8 \times 10^{-5}\ \text{s} = 1000\ \text{s}
+$$
+
+That is about 17 minutes of accelerator time for one request, against a budget of roughly 100 ms. Exhaustive scoring is impossible inside 100 ms. If instead retrieval cuts the pool to 1,000 candidates first, the ranker needs $1000 \times 10^{-5} = 0.01$ s, which is 10 ms and fits. The funnel trades a little expected quality for orders of magnitude of compute.
+
+The diagram below shows the usual stages and how much each one shrinks the candidate set.
 
 ```mermaid
 flowchart LR
@@ -44,7 +64,7 @@ flowchart LR
     B --> U[Page shown to user]
 ```
 
-Typical shape:
+**Typical shape.** The table gives the usual sizes, model families and per-item costs. "Amortised" means the cost per item averaged over the whole corpus; an approximate nearest neighbour (ANN) index, for example, never touches most items, so its cost spread across the corpus is tiny.
 
 | Stage | Input size | Output size | Model class | Per-item cost |
 |---|---|---|---|---|
@@ -53,29 +73,59 @@ Typical shape:
 | Ranking | $10^2$ to $10^3$ | $10^1$ to $10^2$ | large DNN with cross features, multi-task heads | ~10 to 100 microseconds |
 | Re-ranking / blending | $10^1$ to $10^2$ | page | listwise model, diversity, business rules, auction | page-level |
 
-The key mental model: each stage is a *filter that is only required to keep the items the next stage would have liked*. Retrieval does not need to be precise; it needs to not lose the items the ranker would have placed at the top.
+A few terms from the table: BM25 is the classic keyword-matching score ([Chapter 5](./05_lexical_and_learned_sparse_retrieval.md)); a two-tower model encodes query and item separately into vectors so item vectors can be precomputed ([Chapter 6](./06_bi_encoders_and_contrastive_learning.md)); "distilled from ranker" means the small model is trained to imitate the big ranker's scores; a listwise model scores the whole page together so it can trade off diversity and position effects.
 
-### Recall and precision budgets
+**The key mental model.** Each stage is a *filter that is only required to keep the items the next stage would have liked*. Retrieval does not need to be precise; it needs to not lose the items the ranker would have placed at the top. Putting a mediocre item into the candidate set costs a little compute. Dropping a great item costs quality that no later stage can recover, because later stages never see it.
 
-Define the final top-$k$ set the system would produce if the ranker could score the entire corpus, $S^*_k$. Each stage $i$ keeps a candidate set $C_i$. The *funnel recall* of the final page is
+**A common confusion.** People often judge retrieval by its own ranking quality (for example, NDCG of the retrieval list). That is the wrong target. Order inside the retrieved set barely matters, because the ranker reorders everything. What matters is whether the right items are *in* the set.
+
+### 2. Recall and precision budgets
+
+**The idea in one sentence.** Every stage loses a few of the items the final ranker would have wanted, those losses multiply, so early stages must be tuned for recall and the loss at each stage should be budgeted and monitored like any other service level.
+
+**Building intuition.** Imagine a perfect world where the ranker could score the entire corpus. It would produce some ideal top 10. The real system shows a page of 10 that has passed through retrieval and pre-ranking. If 8 of the 10 items shown are also in the ideal top 10, the funnel has recovered 80% of what the ranker would have wanted. The other two slots went to substitutes because the ideal items were dropped somewhere upstream.
+
+**The formula.** Define $S^*_k$ as the final top-$k$ set the system would produce if the ranker could score the entire corpus. Each stage $i$ keeps a candidate set $C_i$. The *funnel recall* of the final page is
 
 $$
-\text{FunnelRecall}@k = \frac{|S_k^{\text{shown}} \cap S^*_k|}{k}.
+\text{FunnelRecall}@k = \frac{|S_k^{\text{shown}} \cap S^*_k|}{k}
 $$
 
-If stage losses were independent (they are not, but this is the right first approximation), the end-to-end recall is roughly the product of per-stage conditional recalls:
+Here $S_k^{\text{shown}}$ is the set of $k$ items actually shown, $\cap$ means "items in both sets", $|\cdot|$ counts items, and $k$ is the page size. In the example, $k = 10$ and the overlap is 8, so funnel recall is 0.8.
+
+**How losses compound.** If stage losses were independent (they are not, but this is the right first approximation), the end-to-end recall is roughly the product of per-stage conditional recalls:
 
 $$
-R_{\text{e2e}} \approx \prod_i R_i, \qquad R_i = P(\text{item survives stage } i \mid \text{item in } S^*_k, \text{ survived stages } < i).
+R_{\text{e2e}} \approx \prod_i R_i, \qquad R_i = P(\text{item survives stage } i \mid \text{item in } S^*_k, \text{ survived stages } < i)
 $$
 
-Three stages each at 0.95 give 0.86. This is why the earliest stages must be recall-heavy and the latest stages precision-heavy. Budget the loss: decide that retrieval may lose at most 5% of the ranker's top-50, pre-ranking at most 3%, and make those numbers monitored SLOs.
+Here $R_{\text{e2e}}$ is the end-to-end recall, $\prod_i$ means "multiply over all stages", and $R_i$ is the probability that an item the ranker wants survives stage $i$, given that it survived every earlier stage. "Conditional" matters: stage 2 is only judged on the items stage 1 let through.
 
-Precision matters at the early stages only through cost: every useless candidate consumes ranker capacity. The precision budget of retrieval is effectively "the ranker can afford $K$ candidates"; the job is to maximise recall at that fixed $K$.
+Worked example: three stages each at 0.95 give $0.95 \times 0.95 \times 0.95 \approx 0.86$. Each stage looks fine on its own dashboard, yet the system loses about one in seven of the items it should have shown.
 
-### Latency budgets and fan-out math
+This is why the earliest stages must be recall-heavy and the latest stages precision-heavy.
 
-A typical end-to-end budget for a recommendation feed is 150 to 250 ms at p99; for web search 200 to 500 ms; for ads auctions often 50 to 100 ms because the ad server is itself a dependency of the page. A sample breakdown for a 200 ms p99 feed:
+**Budget the loss.** Treat the allowed loss like an error budget. For example, decide that retrieval may lose at most 5% of the ranker's top-50, and pre-ranking at most 3%. Together that caps the upstream loss at roughly $1 - 0.95 \times 0.97 \approx 8\%$. Then make those numbers monitored SLOs (service level objectives: targets with dashboards and alerts), so a regression in one stage is caught even when the end-to-end A/B metric moves too little to notice.
+
+**Where precision fits.** Precision matters at the early stages only through cost: every useless candidate consumes ranker capacity. The precision budget of retrieval is effectively "the ranker can afford $K$ candidates"; the job is to maximise recall at that fixed $K$. In other words, retrieval is not asked "how many of your items are good?" but "given exactly $K$ slots, how many of the ranker's favourites did you include?"
+
+**Why it matters in practice.** This framing turns vague debates ("is the new retriever better?") into a measurable question with a clear unit: recall of the ranker's top-$k$ at production depth. Section 10 shows how to measure it.
+
+### 3. Latency budgets
+
+**The idea in one sentence.** The whole request has a fixed time limit at the 99th percentile, and that limit must be divided up in advance among the stages, with explicit slack for the network and the unexpected.
+
+**Building intuition.** A latency budget works like a household budget. If rent, food and transport are not given fixed amounts, whichever team spends first leaves nothing for the rest. In serving, the team that adds 20 ms to feature fetching quietly takes those 20 ms from the ranker.
+
+Budgets are set at **p99**, the 99th percentile latency: 99% of requests must finish faster than this. Averages hide the slow requests that users actually notice, and at large traffic volumes 1% of requests is still millions of page views a day.
+
+Typical end-to-end p99 budgets:
+
+- Recommendation feed: 150 to 250 ms.
+- Web search: 200 to 500 ms.
+- Ads auctions: often 50 to 100 ms, because the ad server is itself a dependency of the page. The page cannot render its ad slots until the ad server answers, so the ad server gets only a slice of the page's own budget.
+
+**A sample breakdown for a 200 ms p99 feed.** "Candidate feature hydration" means fetching the features of each candidate item (counts, embeddings, metadata) from feature stores before the models can score them.
 
 | Component | p99 budget |
 |---|---|
@@ -87,121 +137,386 @@ A typical end-to-end budget for a recommendation feed is 150 to 250 ms at p99; f
 | Re-ranking, blending, rules | 15 ms |
 | Network and slack | 50 ms |
 
+The rows add up to exactly 200 ms. Note two things. Ranking gets the largest single share, because it is where model quality pays off most. And a full quarter of the budget is network and slack: percentiles do not add up neatly (the p99 of a sum is not the sum of p99s), and the system needs room for retries, garbage collection pauses and noisy neighbours.
+
+### 4. Fan-out math: tail amplification and parallel sources
+
+**The idea in one sentence.** When a request waits for many servers at once, it is as slow as the slowest of them, so a rare slow event on one server becomes a common slow event for the whole request.
+
 Two pieces of math every candidate must own.
 
-**Fan-out tail amplification.** If a request fans out to $n$ shards and waits for all of them, and each shard independently exceeds latency $t$ with probability $p$, the request exceeds $t$ with probability
+**Fan-out tail amplification: building intuition.** Roll one die: the chance of a six is 1 in 6. Roll ten dice and wait to see whether *any* shows a six: that happens about 84% of the time. A sharded index is the same. Each shard is usually fast, but a query that must hear back from every shard almost always meets at least one slow one.
+
+**The formula.** If a request fans out to $n$ shards and waits for all of them, and each shard independently exceeds latency $t$ with probability $p$, the request exceeds $t$ with probability
 
 $$
-P(\text{request slow}) = 1 - (1-p)^n \approx np \quad \text{for small } np.
+P(\text{request slow}) = 1 - (1-p)^n \approx np \quad \text{for small } np
 $$
 
-With $n = 100$ shards and per-shard $p = 0.01$ (each shard's p99), the request exceeds that latency 63% of the time. The shard p99 becomes roughly the request p37. To keep request p99 at $t$, each shard needs $p \le 1 - 0.99^{1/n} \approx 0.01/n$, that is shard p99.99 for $n=100$.
+Here $n$ is the number of shards, $p$ is one shard's probability of being slower than $t$, and $(1-p)^n$ is the probability that all $n$ shards are fast. The approximation $np$ holds only when $np$ is well below 1.
 
-Mitigations, in order of how often they matter: hedged requests (send a backup after the shard p95; costs ~5% extra load and removes most of the tail), partial results with a deadline (return what arrived; acceptable for retrieval because recall degrades gracefully), reduce fan-out by bigger shards or replica-level routing, tied requests with cancellation, and micro-partitioning so stragglers can be rebalanced.
+**Worked example.** With $n = 100$ shards and per-shard $p = 0.01$ (each shard's p99), the request exceeds that latency with probability $1 - 0.99^{100} \approx 1 - 0.366 = 0.634$, so 63% of the time. The shard p99 becomes roughly the request p37. (Here $np = 1$, so the simple $np$ approximation is already badly off; use the exact form.)
 
-**Parallel sources.** Retrieval sources run in parallel, so stage latency is the max over sources, which is dominated by the slowest source's tail. A single slow source (for example a graph walk with variable degree) sets the stage p99. Give each source its own deadline and drop late sources rather than waiting.
+**Working backwards.** To keep request p99 at $t$, we need $1 - (1-p)^n \le 0.01$. Solving gives
 
-### Candidate sources and mixing
+$$
+p \le 1 - 0.99^{1/n} \approx \frac{0.01}{n}
+$$
 
-No single retriever covers all intents. Mature systems run a portfolio:
+For $n = 100$, that is $p \le 10^{-4}$: each shard must meet $t$ at its p99.99. Every tenfold increase in fan-out demands roughly one more "nine" from each shard.
+
+**Mitigations**, in order of how often they matter:
+
+1. **Hedged requests.** Send a backup request to another replica if the first has not answered by the shard p95. This costs ~5% extra load (only the slowest 5% of calls get a duplicate) and removes most of the tail, because both copies being slow is far less likely than one.
+2. **Partial results with a deadline.** Return whatever has arrived when the deadline hits. This is acceptable for retrieval because recall degrades gracefully: missing one shard out of 100 loses about 1% of candidates, not the whole answer.
+3. **Reduce fan-out** by using bigger shards or replica-level routing.
+4. **Tied requests with cancellation.** Send to two replicas at once, and whichever starts work first tells the other to cancel.
+5. **Micro-partitioning.** Cut data into many more pieces than machines, so pieces on a straggling machine can be rebalanced to others.
+
+The diagram shows the scatter-gather pattern and where hedging and deadlines plug in.
+
+```mermaid
+flowchart LR
+    Q[Query] --> S1[Shard 1]
+    Q --> S2[Shard 2]
+    Q --> S3[Shard 100]
+    S3 -->|slow past p95| H[Hedged copy on replica]
+    S1 --> M[Merge with deadline]
+    S2 --> M
+    H --> M
+    M --> R[Top-K candidates]
+```
+
+**Parallel sources.** Retrieval sources (Section 5) run in parallel, so stage latency is the max over sources, which is dominated by the slowest source's tail. A single slow source (for example a graph walk with variable degree, where a popular node may have millions of neighbours) sets the stage p99. Give each source its own deadline and drop late sources rather than waiting. Losing one source for one request costs a little recall; waiting for it costs every request's latency.
+
+### 5. Candidate sources and mixing
+
+**The idea in one sentence.** No single retriever covers all user intents, so mature systems run a portfolio of retrievers in parallel and need a policy for how many candidates each one contributes.
+
+**Building intuition.** Picture a shopping search for "Sony WH-1000XM5". An embedding retriever may return lots of similar noise-cancelling headphones but miss the exact model, because it matches meaning, not exact strings. A keyword retriever nails the exact model. For the vague query "something relaxing for a long flight", the keyword retriever finds little and the embedding retriever shines. For the home feed, with no query at all, the best candidates may come from "people who bought what you bought" co-engagement graphs. Each source has blind spots that others cover.
+
+**The portfolio.**
 
 - **Lexical** (BM25, learned sparse): exact match, rare entities, SKUs, names, out-of-domain queries. See [Lexical and learned sparse retrieval](./05_lexical_and_learned_sparse_retrieval.md).
 - **Embedding** (two-tower, ANN): semantic match, personalisation, long-tail paraphrases. See [Bi-encoders and contrastive learning](./06_bi_encoders_and_contrastive_learning.md) and [ANN search and vector indexing](./07_ann_search_and_vector_indexing.md).
-- **Graph and collaborative**: item-to-item co-engagement ("users who engaged with X engaged with Y"), random walks (Pixie-style), session-based neighbours. Strong for recommendations, cheap, and very fresh if built on streaming co-occurrence counts.
+- **Graph and collaborative**: item-to-item co-engagement ("users who engaged with X engaged with Y"), random walks (Pixie-style, after Pinterest's system that walks a user-item graph from the user's recent items), session-based neighbours. Strong for recommendations, cheap, and very fresh if built on streaming co-occurrence counts.
 - **Rules and business**: followed creators, subscriptions, re-engagement, sponsored inventory, legally mandated items.
 - **Trending / fresh / exploration**: popularity in a time window, new items needing exposure, explicit exploration slots.
-- **Generative retrieval**: decoding semantic IDs; see [Generative retrieval](./09_generative_retrieval.md).
+- **Generative retrieval**: a sequence model decodes semantic IDs (short token codes that name items) directly; see [Generative retrieval](./09_generative_retrieval.md).
 
-Mixing strategies:
+The diagram shows the sources feeding a mixer that hands one deduplicated set to the next stage.
 
-1. **Quota merge**: each source gets a fixed slot count, dedupe, pass the union to the ranker. Simple, debuggable, and robust. Weakness: quotas are static and are rarely revisited.
-2. **Score fusion**: normalise scores and combine (RRF or weighted). Useful when the next stage is cheap or when the union is larger than the ranker budget.
-3. **Learned candidate allocation**: a light model or bandit decides per request how many slots each source gets based on context (query type, user tenure). This is where Staff candidates should land for mature systems.
+```mermaid
+flowchart LR
+    U[Request] --> L[Lexical]
+    U --> E[Embedding ANN]
+    U --> G[Graph and co-engagement]
+    U --> B[Rules and business]
+    U --> T[Trending and exploration]
+    U --> V[Generative retrieval]
+    L --> M[Mixer: dedupe and allocate slots]
+    E --> M
+    G --> M
+    B --> M
+    T --> M
+    V --> M
+    M --> P[Pre-ranker]
+```
+
+**Mixing strategies.** Suppose the ranker can afford 1,000 candidates. How should they be split?
+
+1. **Quota merge**: each source gets a fixed slot count (say lexical 300, embedding 400, graph 200, trending 100), dedupe, pass the union to the ranker. Simple, debuggable, and robust. Weakness: quotas are static and are rarely revisited, so they drift away from optimal as sources improve or traffic changes.
+2. **Score fusion**: normalise scores and combine (RRF or weighted; see Section 6). Useful when the next stage is cheap or when the union is larger than the ranker budget.
+3. **Learned candidate allocation**: a light model or bandit (an online learner that balances trying options with exploiting the best known one) decides per request how many slots each source gets based on context (query type, user tenure). A brand-new user might get more trending slots; a navigational query more lexical slots. This is where Staff candidates should land for mature systems.
 4. **Let the ranker decide**: pass the union through a pre-ranker that is source-agnostic, with source id as a feature. This is the dominant pattern in large recommendation systems.
 
-The thing nobody tells you: source-id as a ranker feature is both helpful and dangerous. It lets the ranker learn source quality, but it also memorises historical source mix and penalises new sources that have no exposure history. Give new sources a warm-up exposure budget.
+| Strategy | Adapts per request | Complexity | Main risk |
+|---|---|---|---|
+| Quota merge | No | Low | Stale quotas |
+| Score fusion | Partly | Low to medium | Score scales not comparable |
+| Learned allocation | Yes | Medium to high | Needs good counterfactual data |
+| Ranker decides | Yes | Medium | Source-id feature bias, below |
 
-### Hybrid retrieval and fusion
+**The thing nobody tells you.** Source-id as a ranker feature is both helpful and dangerous. It lets the ranker learn source quality, but it also memorises historical source mix and penalises new sources that have no exposure history. A new retriever arrives, its items carry a source id the ranker has never seen win, so they score low, rarely get shown, and never collect the clicks that would prove their worth. Give new sources a warm-up exposure budget: a guaranteed small share of impressions until the ranker has enough data to judge them fairly.
 
-When lexical and dense retrievers both return ranked lists, the question is how to combine them before the expensive stage.
+### 6. Hybrid retrieval and fusion
+
+**The idea in one sentence.** When a lexical and a dense retriever each return a ranked list, you must combine them before the expensive stage, either by rank (RRF), by normalised score, by a learned model, or simply by taking the union and letting the reranker sort it out.
+
+**Building intuition.** BM25 scores might range from 0 to 40; cosine scores sit in $[-1, 1]$. Adding them directly is like adding prices in yen to prices in dollars. You either convert both to a common scale (normalisation) or throw away the scores and use only positions in each list (rank fusion).
 
 **Reciprocal Rank Fusion** (Cormack et al., 2009):
 
 $$
-\text{RRF}(d) = \sum_{r \in \text{retrievers}} \frac{1}{k + \text{rank}_r(d)}, \qquad k \approx 60.
+\text{RRF}(d) = \sum_{r \in \text{retrievers}} \frac{1}{k + \text{rank}_r(d)}, \qquad k \approx 60
 $$
 
+Here $d$ is a document, $r$ ranges over the retrievers, $\text{rank}_r(d)$ is the position of $d$ in retriever $r$'s list (1 for the top), and $k$ is a smoothing constant.
+
 RRF is rank-based, so it needs no score calibration across retrievers whose scores live on different scales (BM25 is unbounded, cosine is in $[-1,1]$). The constant $k$ flattens the head: with $k = 60$, rank 1 gives $1/61$ and rank 10 gives $1/70$, so agreement between retrievers matters more than any single retriever's top position. Missing documents contribute zero (or a rank of list length plus one).
+
+**Worked example.** Three documents, $k = 60$:
+
+| Document | Lexical rank | Dense rank | RRF score |
+|---|---|---|---|
+| A | 1 | 20 | $1/61 + 1/80 \approx 0.0164 + 0.0125 = 0.0289$ |
+| B | 5 | 5 | $1/65 + 1/65 \approx 0.0308$ |
+| C | 1 | missing | $1/61 \approx 0.0164$ |
+
+Document B, which both retrievers liked moderately, beats A, which one retriever loved. C, found by only one retriever, falls far behind. That is the "agreement matters" behaviour in numbers.
 
 **Convex combination of normalised scores**:
 
 $$
-s(d) = \alpha \, \tilde s_{\text{dense}}(d) + (1-\alpha) \, \tilde s_{\text{sparse}}(d),
+s(d) = \alpha \, \tilde s_{\text{dense}}(d) + (1-\alpha) \, \tilde s_{\text{sparse}}(d)
 $$
 
-with min-max or z-score normalisation per query. Bruch et al. (2023) showed that tuned convex combination generally beats RRF in-domain and is more sample-efficient to tune, while RRF is a strong zero-shot default. Normalisation is per query and is sensitive to list depth, so a fixed $\alpha$ can behave very differently across query types.
+Here $\tilde s_{\text{dense}}$ and $\tilde s_{\text{sparse}}$ are the dense and sparse scores after normalisation, and $\alpha$ between 0 and 1 is the weight on dense. Normalisation is min-max (rescale so the query's best score is 1 and worst is 0) or z-score (subtract the mean and divide by the standard deviation), done per query. For example, with $\alpha = 0.7$, a document with normalised dense 0.9 and sparse 0.2 scores $0.63 + 0.06 = 0.69$, while one with dense 0.4 and sparse 1.0 scores $0.28 + 0.30 = 0.58$.
 
-**Learned fusion**: a small model (GBDT or MLP) over features such as each retriever's score, rank, presence flags, query length, query-type classifiers and document priors. Trained against the downstream ranker's labels or human relevance. This is the Staff answer for a mature system, because the optimal weight is query-dependent (navigational queries want lexical, vague exploratory queries want dense).
+Bruch et al. (2023) showed that tuned convex combination generally beats RRF in-domain and is more sample-efficient to tune, while RRF is a strong zero-shot default. Normalisation is per query and is sensitive to list depth, so a fixed $\alpha$ can behave very differently across query types. For instance, min-max over the top 10 and over the top 1,000 give the same document very different normalised values, because the minimum changes.
+
+**Learned fusion**: a small model (GBDT, gradient-boosted decision trees, or MLP) over features such as each retriever's score, rank, presence flags, query length, query-type classifiers and document priors. Trained against the downstream ranker's labels or human relevance. This is the Staff answer for a mature system, because the optimal weight is query-dependent (navigational queries want lexical, vague exploratory queries want dense).
 
 **Union then rerank**: often the simplest and best. If the reranker can afford the union of top-$K$ from each retriever, fusion only needs to decide *membership*, not order.
 
-### Index sharding and replication
+The decision tree below summarises when to use which.
 
-Two orthogonal axes:
+```mermaid
+flowchart TD
+    A[Can the reranker afford the full union] -->|yes| B[Union then rerank]
+    A -->|no| C[Have in-domain labels]
+    C -->|no| D[RRF with k about 60]
+    C -->|some| E[Tuned convex combination]
+    C -->|plenty, varied query types| F[Learned fusion model]
+```
 
-- **Document (horizontal) sharding**: split the corpus into $S$ shards; every query goes to every shard (scatter-gather); merge top-$K$ from each. Latency scales with shard size, tail scales with $S$.
+| Method | Needs labels | Handles scale mismatch | Query-dependent weights |
+|---|---|---|---|
+| RRF | No | Yes, uses ranks only | No |
+| Convex combination | A few, to tune $\alpha$ | Via per-query normalisation | No, single $\alpha$ |
+| Learned fusion | Yes | Yes | Yes |
+| Union then rerank | No extra | Not needed | Reranker handles it |
+
+### 7. Index sharding and replication
+
+**The idea in one sentence.** Sharding splits the index so each machine holds a manageable piece and answers fast, while replication copies each piece so the system can handle more queries per second.
+
+**Building intuition.** A library with one enormous catalogue is slow to search. Split the catalogue across 50 librarians, each searching their own drawer at the same time, and each search is quick (that is sharding). If too many patrons queue up, hire several librarians per drawer, each with an identical copy (that is replication). Sharding buys latency and memory; replication buys throughput and fault tolerance.
+
+**Two orthogonal axes.**
+
+- **Document (horizontal) sharding**: split the corpus into $S$ shards; every query goes to every shard (scatter-gather); merge top-$K$ from each. Latency scales with shard size, tail scales with $S$ (Section 4).
 - **Replication**: each shard has $R$ replicas; queries load-balance across replicas. Throughput scales with $R$.
 
-Capacity math: if one replica of a shard handles $q$ QPS at target latency, and peak traffic is $Q$, then $R \ge Q / q$ plus headroom (N+2 for maintenance and failure, or 30 to 50% headroom). Total machines $= S \times R$.
+**Capacity math.** If one replica of a shard handles $q$ QPS at target latency, and peak traffic is $Q$, then
 
-Term (or cluster) partitioning, where each shard owns a region of the vector space or a set of terms, reduces fan-out (route queries to only the relevant partitions) at the cost of load imbalance and recall loss when routing misses. IVF-style routed sharding is common for very large ANN deployments.
+$$
+R \ge \frac{Q}{q} \ \text{plus headroom}, \qquad \text{total machines} = S \times R
+$$
 
-Per-shard top-$K'$ matters: to get global top-$K$ exactly from $S$ shards you need $K' = K$ from each, which is wasteful. If documents are randomly assigned, the number of global top-$K$ items on one shard is approximately $\text{Binomial}(K, 1/S)$, so $K' = K/S + c\sqrt{K/S}$ with $c \approx 3$ to 4 loses almost nothing. With $K = 1000$, $S = 50$: $K' = 20 + 4 \times 4.5 \approx 38$ rather than 1000.
+Here $q$ is the queries per second one replica can serve within the latency target, $Q$ is peak queries per second, and headroom is either N+2 (two spare replicas for maintenance and failure) or 30 to 50% extra. Worked example: $Q = 20{,}000$ QPS, $q = 500$ QPS per replica, so $R \ge 40$; with 30% headroom, $R = 52$. With $S = 10$ shards that is $10 \times 52 = 520$ machines.
 
-### Freshness and real-time indexing
+**Term or cluster partitioning.** Instead of random document sharding, each shard can own a region of the vector space or a set of terms. This reduces fan-out (route queries to only the relevant partitions) at the cost of load imbalance (popular regions get hammered) and recall loss when routing misses (the right item sits in a partition the router did not pick). IVF-style routed sharding, where IVF (inverted file) clusters vectors around centroids and the query visits only the nearest clusters, is common for very large ANN deployments; see [Chapter 7](./07_ann_search_and_vector_indexing.md).
 
-Freshness requirements differ by product: news and social need seconds to minutes; e-commerce price and availability need seconds; long-tail catalogues tolerate hours. Standard architecture is **lambda-style**: a large, optimised base index rebuilt periodically (daily or hourly), plus a small real-time delta index for new and updated items, queried together and merged. Deletes use tombstones (a bitmap filter checked at query time) because physically removing from most ANN graphs or compressed postings is expensive.
+| Partitioning | Fan-out | Load balance | Recall risk |
+|---|---|---|---|
+| Document, random | All shards | Even | None from routing |
+| Term or cluster, routed | Few shards | Uneven | Misses when routing is wrong |
 
-Three freshness gaps to separate:
+**How many results to ask each shard for.** Per-shard top-$K'$ matters: to get global top-$K$ exactly from $S$ shards you need $K' = K$ from each, which is wasteful, since in the worst case all $K$ winners could sit on one shard. If documents are randomly assigned, the number of global top-$K$ items on one shard is approximately $\text{Binomial}(K, 1/S)$: each of the $K$ winners independently lands on a given shard with probability $1/S$. Its mean is $K/S$ and its standard deviation is about $\sqrt{K/S}$. Asking each shard for the mean plus a few standard deviations is enough:
 
-1. **Index freshness**: how long until a new item is retrievable.
-2. **Embedding freshness**: the item embedding needs content features (fine) or engagement features (not available yet for new items; cold-start).
-3. **Model freshness**: the query tower and item tower must be from the same model version. Mixing versions silently breaks dot-product compatibility.
+$$
+K' = \frac{K}{S} + c\sqrt{\frac{K}{S}}, \qquad c \approx 3 \text{ to } 4
+$$
 
-### Caching
+Here $c$ is how many standard deviations of safety margin to add. With this choice, a shard holds more than $K'$ global winners only very rarely, so the merge loses almost nothing.
 
-Caches exist at several levels: result cache (query to final page; high hit rate in web search for head queries, near zero in personalised feeds), retrieval candidate cache (user to candidates, refreshed every few minutes, which turns retrieval into an offline or nearline job), embedding cache (user embedding computed once per session), and feature cache. Personalised systems often precompute candidates nearline for active users and only run real-time retrieval for the incremental part. Cache invalidation is a freshness and correctness problem: blocked or deleted items must be filtered after the cache, never only before it.
+**Worked example.** With $K = 1000$ and $S = 50$: $K/S = 20$, $\sqrt{20} \approx 4.5$, so $K' = 20 + 4 \times 4.5 \approx 38$ rather than 1000. That is a 26-fold cut in data each shard serialises, sends and the merger sorts.
 
-Query result cache hit rate follows the query frequency distribution, typically Zipfian. With exponent near 1, caching the top 1% of distinct queries can cover 30 to 60% of traffic in web search, which is why head-query caching is so effective and why tail-query latency defines the capacity plan.
+### 8. Freshness and real-time indexing
 
-### Stage consistency and selection bias
+**The idea in one sentence.** Rebuilding a big optimised index is slow, so systems pair a large periodically rebuilt base index with a small real-time index for recent changes and query both together.
 
-Each later stage is trained on data produced by the earlier stages: the ranker only ever sees labels on items that retrieval surfaced and the previous ranker showed. This creates:
+**Building intuition.** A printed encyclopedia is reprinted once a year, but a newspaper insert brings the latest news each day. You read both and trust the insert when they disagree. A search index works the same way: the base index is the encyclopedia, the delta index is the insert.
 
-- **Sample selection bias** (the classic ESMM motivation): the ranker learns $P(\text{click} \mid \text{shown})$ but is applied to items that were never shown, including retrieval candidates far from historical exposure.
+**How fresh is fresh enough.** Freshness requirements differ by product:
+
+| Product | Typical freshness need |
+|---|---|
+| News and social | seconds to minutes |
+| E-commerce price and availability | seconds |
+| Long-tail catalogues | hours tolerated |
+
+**The standard architecture** is **lambda-style**: a large, optimised base index rebuilt periodically (daily or hourly), plus a small real-time delta index for new and updated items, queried together and merged. Deletes use tombstones (a bitmap filter checked at query time, one bit per item meaning "do not return this") because physically removing from most ANN graphs or compressed postings is expensive: an item in a graph index is wired to many neighbours, and compressed posting lists must be rewritten.
+
+The diagram shows the two paths and the query-time merge.
+
+```mermaid
+flowchart LR
+    S[Item updates stream] --> D[Real-time delta index]
+    W[Full catalogue snapshot] --> B[Base index rebuilt hourly or daily]
+    Q[Query] --> D
+    Q --> B
+    D --> M[Merge results]
+    B --> M
+    T[Tombstone bitmap] --> M
+    M --> R[Fresh candidates]
+```
+
+When the base index is rebuilt, everything in the delta up to the snapshot time folds into it and the delta is cleared, so the delta stays small.
+
+**Three freshness gaps to separate.** "The item is not showing up" can have three quite different causes:
+
+1. **Index freshness**: how long until a new item is retrievable at all.
+2. **Embedding freshness**: the item embedding needs content features (fine, available at upload) or engagement features (not available yet for new items; cold-start). A new video can be embedded from its title and frames immediately, but a "co-watched with" signal only exists after people watch it.
+3. **Model freshness**: the query tower and item tower must be from the same model version. Mixing versions silently breaks dot-product compatibility. Each model version learns its own coordinate system; a query vector from version 2 dotted with item vectors from version 1 produces numbers that look plausible but mean nothing. No error is raised, only quality drops. Roll out new towers together, for example by building the new item index fully, then switching query traffic and index in one step.
+
+### 9. Caching
+
+**The idea in one sentence.** Caching reuses work across requests, which pays off enormously when many requests look alike (head queries in web search) and much less when every request is personal (a home feed).
+
+**Building intuition.** A coffee shop that sells mostly lattes can pre-steam milk; one that makes a custom drink for every customer cannot. Search traffic has a few very common queries ("weather", "facebook") that make up a large share of volume, so caching their answers works well. A personalised feed is a custom drink for every user, so a whole-page cache almost never hits, but parts of the work (the user's embedding, their candidate list) can still be reused for a few minutes.
+
+**Caches exist at several levels.**
+
+| Cache | Key to value | Hit rate and use |
+|---|---|---|
+| Result cache | query to final page | high hit rate in web search for head queries, near zero in personalised feeds |
+| Retrieval candidate cache | user to candidates | refreshed every few minutes, which turns retrieval into an offline or nearline job |
+| Embedding cache | user to user embedding | computed once per session |
+| Feature cache | entity to features | avoids repeated feature-store reads |
+
+"Nearline" means computed shortly before it is needed by a background job, rather than on the request path (online) or in a daily batch (offline). Personalised systems often precompute candidates nearline for active users and only run real-time retrieval for the incremental part, such as items published in the last few minutes or signals from the current session.
+
+The diagram shows where the caches sit on the request path, and the safety filter that must come after them.
+
+```mermaid
+flowchart LR
+    Q[Request] --> RC[Result cache]
+    RC -->|miss| EC[Embedding cache]
+    EC --> CC[Candidate cache plus real-time delta]
+    CC --> RK[Ranking with feature cache]
+    RK --> F[Block and delete filter]
+    RC -->|hit| F
+    F --> U[Page]
+```
+
+**Correctness, not just speed.** Cache invalidation is a freshness and correctness problem: blocked or deleted items must be filtered after the cache, never only before it. If a creator is banned at 10:00 and a cached page from 09:58 still contains their post, only a filter applied at serve time stops it from being shown.
+
+**Why head-query caching works.** Query result cache hit rate follows the query frequency distribution, typically Zipfian: the $r$-th most popular query has frequency roughly proportional to $1/r^{s}$, where $s$ is the exponent. With exponent near 1, caching the top 1% of distinct queries can cover 30 to 60% of traffic in web search, which is why head-query caching is so effective and why tail-query latency defines the capacity plan.
+
+**Worked example.** Suppose peak traffic is 100,000 QPS and the cache covers 40% of it. The backend still serves 60,000 QPS, and those are the rare, long-tail queries that are hardest to answer and slowest to score. So the backend must be sized for the tail, not for the average: the cache lowers cost but does not let you skip planning for uncached traffic, and a cache flush (for example after a deploy) briefly sends all 100,000 QPS to the backend.
+
+### 10. Stage consistency and selection bias
+
+**The idea in one sentence.** Each stage learns only from what earlier stages let through, so the stages bias each other's training data, and unless you design against it the funnel slowly narrows onto what it already shows.
+
+**Building intuition.** A restaurant critic who only ever eats at restaurants their friend recommends will form opinions only about those restaurants. Asked to rate a new place, they are guessing. Worse, if the friend then reads the critic's reviews to decide what to recommend next, the two reinforce each other and never discover anywhere new. Retrieval and ranking are the friend and the critic.
+
+Each later stage is trained on data produced by the earlier stages: the ranker only ever sees labels on items that retrieval surfaced and the previous ranker showed. This creates four problems.
+
+- **Sample selection bias** (the classic ESMM motivation; ESMM, Entire Space Multi-task Model, is covered in [Chapter 12](./12_cvr_and_multi_task_learning.md)): the ranker learns $P(\text{click} \mid \text{shown})$, the probability of a click given that the item was shown, but is applied to items that were never shown, including retrieval candidates far from historical exposure. Its predictions there are extrapolations.
 - **Feedback loops**: retrieval trained on clicks learns to retrieve what the ranker showed; the ranker learns from what retrieval retrieved. Diversity collapses unless exploration is injected.
-- **Objective misalignment**: retrieval optimised for clicks while ranking optimises for watch time or revenue. Retrieval then wastes budget on items the ranker will demote.
-- **Feature skew between stages**: pre-ranker computes features differently from the ranker, so distillation transfers a different function.
+- **Objective misalignment**: retrieval optimised for clicks while ranking optimises for watch time or revenue. Retrieval then wastes budget on items the ranker will demote, for example clickbait that gets clicks but short watch time.
+- **Feature skew between stages**: pre-ranker computes features differently from the ranker (say, a 7-day click count from a different pipeline with different lag), so distillation transfers a different function.
 
-Remedies: train retrieval and pre-ranking against the *ranker's* outputs (distillation, or labels defined as "in ranker top-$k$"), log the full candidate set with ranker scores for a sampled fraction of traffic (not only what was shown), use unexposed candidates as negatives with care, inject exploration traffic, and keep one feature store for all stages.
+The diagram shows the feedback loop.
 
-### Evaluating each stage
+```mermaid
+flowchart LR
+    R[Retrieval model] --> C[Candidates]
+    C --> K[Ranker]
+    K --> S[Shown items]
+    S --> L[Click logs]
+    L -->|trains| R
+    L -->|trains| K
+    X[Exploration traffic] -.->|breaks the loop| S
+```
 
-Offline: measure **recall against the downstream ranker**, not only against clicks. Procedure: for sampled requests, take a large candidate pool (union of all sources at large depth, say 10k), score all with the production ranker, define $S^*_k$ as the ranker's top-$k$, and compute the fraction recovered by the stage under test at its production depth. This metric directly answers "does this stage lose items the ranker wanted?" Complement with recall against engaged items (which suffers from exposure bias) and human-judged relevance for search.
+**A small example of the damage.** Suppose 1,000 candidates are retrieved per request but only 10 are shown. The ranker's training labels come from those 10, which is 1% of what it scores at serve time. The other 99% of candidates, including every item a new retriever contributes, have no labels at all.
 
-Online: A/B test end to end, but also log per-stage diagnostics: share of final page from each source, number of new unique items reaching ranking, ranker score distribution of new candidates, and latency per stage. A retrieval change that adds candidates the ranker never promotes is a pure cost.
+**Remedies.**
 
-Attribution across stages is hard because stages interact; use ablations (turn a source off for 1% of traffic) to measure marginal contribution. The marginal contribution of a source is almost always smaller than its "share of final page" because other sources would have filled the slots with substitutes.
+1. **Train retrieval and pre-ranking against the ranker's outputs**: distillation, or labels defined as "in ranker top-$k$". This aligns early stages with what the later stage actually wants (Section 2) instead of with sparse clicks.
+2. **Log the full candidate set with ranker scores** for a sampled fraction of traffic, not only what was shown. This gives early stages labels on unshown items and powers the evaluation in Section 11.
+3. **Use unexposed candidates as negatives with care**: an unshown item is not necessarily bad; it may simply have lost a close race.
+4. **Inject exploration traffic**: a small share of slots for items the system is uncertain about, so the logs contain outcomes beyond the current policy.
+5. **Keep one feature store for all stages**, so a feature means the same thing everywhere.
 
-### Cost modelling
+### 11. Evaluating each stage
 
-Cost is a design input, not an afterthought. A simple model per stage:
+**The idea in one sentence.** Judge an early stage by how many of the ranker's favourite items it recovers, then confirm end to end online, using ablations to learn what each source really adds.
+
+**Building intuition.** If you want to know whether a talent scout is any good, check how many of the players the head coach would have picked appear on the scout's shortlist. Checking only against players who already made the team is biased, because those players were picked from earlier shortlists.
+
+**Offline: recall against the downstream ranker.** Measure **recall against the downstream ranker**, not only against clicks. Procedure:
+
+1. For sampled requests, take a large candidate pool: the union of all sources at large depth, say 10k.
+2. Score all of them with the production ranker.
+3. Define $S^*_k$ as the ranker's top-$k$ in that pool.
+4. Compute the fraction of $S^*_k$ recovered by the stage under test at its production depth.
+
+The diagram shows the procedure.
+
+```mermaid
+flowchart TD
+    A[Sampled requests] --> B[Union of all sources at depth 10k]
+    B --> C[Score all with production ranker]
+    C --> D[Ranker top-k is the target set]
+    A --> E[Stage under test at production depth]
+    D --> F[Recall: share of target set recovered]
+    E --> F
+```
+
+**Worked example.** With $k = 50$, suppose the new embedding retriever at its production depth of 500 returns 44 of the ranker's top 50. Its recall against the ranker is $44 / 50 = 0.88$. If the old retriever returned 41, the new one recovers 3 more of the ranker's favourites per request.
+
+This metric directly answers "does this stage lose items the ranker wanted?" Complement with recall against engaged items (which suffers from exposure bias: users can only engage with what they were shown) and human-judged relevance for search.
+
+**Online: A/B and per-stage diagnostics.** A/B test end to end, but also log per-stage diagnostics:
+
+- share of final page from each source;
+- number of new unique items reaching ranking;
+- ranker score distribution of new candidates;
+- latency per stage.
+
+A retrieval change that adds candidates the ranker never promotes is a pure cost.
+
+**Attribution across stages.** Attribution is hard because stages interact; use ablations (turn a source off for 1% of traffic) to measure marginal contribution. The marginal contribution of a source is almost always smaller than its "share of final page" because other sources would have filled the slots with substitutes. For example, a graph source may supply 20% of shown items, yet turning it off may lower engagement by only 2%, because the embedding source fills most of those slots with similar items.
+
+### 12. Cost modelling
+
+**The idea in one sentence.** Cost is a design input, not an afterthought: a one-line formula turns candidate counts and model sizes into accelerator counts, and the right design sits at the knee of the quality-versus-cost curve.
+
+**Building intuition.** Every extra candidate you send to the ranker is paid for on every request, all day, every day. Small per-item numbers multiplied by tens of thousands of requests per second become hundreds of GPUs.
+
+**A simple model per stage:**
 
 $$
-\text{Cost} = \text{QPS} \times \left( c_{\text{fixed}} + N_{\text{in}} \cdot c_{\text{item}} \right) \times \text{seconds per month},
+\text{Cost} = \text{QPS} \times \left( c_{\text{fixed}} + N_{\text{in}} \cdot c_{\text{item}} \right) \times \text{seconds per month}
 $$
 
-priced in accelerator-seconds or CPU-core-seconds, plus memory for indexes (replicated $R$ times). Example: 50k QPS peak, ranker scores 500 items at 20 microseconds GPU time each = 10 ms GPU per request, so 500 GPU-seconds per second, i.e. 500 GPUs at full utilisation, ~1000 at realistic 50% utilisation. Halving candidates from 500 to 250 saves 500 GPUs; the question is how much quality it costs, which is exactly the recall-at-depth curve against the ranker. Plot "business metric vs cost" for candidate count and ranker size; the knee of that curve is where the system should sit.
+Here QPS is queries per second, $c_{\text{fixed}}$ is the per-request cost that does not depend on candidate count (parsing, user embedding), $N_{\text{in}}$ is the number of candidates entering the stage, $c_{\text{item}}$ is the compute per candidate, and seconds per month (about $2.6 \times 10^6$) converts a rate into a monthly bill. Cost is priced in accelerator-seconds or CPU-core-seconds, plus memory for indexes (replicated $R$ times, Section 7).
+
+**Worked example.** 50k QPS peak; the ranker scores 500 items at 20 microseconds GPU time each:
+
+1. Per request: $500 \times 20\ \mu\text{s} = 10$ ms of GPU time.
+2. Per second: $50{,}000 \times 0.01\ \text{s} = 500$ GPU-seconds per second, i.e. 500 GPUs at full utilisation.
+3. At a realistic 50% utilisation: ~1000 GPUs.
+
+Halving candidates from 500 to 250 saves 500 GPUs. The question is how much quality it costs, which is exactly the recall-at-depth curve against the ranker (Section 11): if recall of the ranker's top-50 barely drops between depth 500 and 250, the saving is nearly free.
+
+**Find the knee.** Plot "business metric vs cost" for candidate count and ranker size; the knee of that curve is where the system should sit. Left of the knee, each extra GPU buys real metric gains. Right of it, you pay a lot for almost nothing, and that budget is better spent elsewhere, for example on a bigger ranker with fewer candidates.
+
+### Key takeaways
+
+- The funnel exists because exhaustive scoring costs $N c$; with $N = 10^8$ and microsecond-scale rankers, it cannot fit in 100 ms. Each stage only needs to keep what the next stage would have liked.
+- Per-stage recalls multiply: three stages at 0.95 give about 0.86. Budget the loss per stage (for example 5% for retrieval, 3% for pre-ranking) and monitor it as an SLO; early stages maximise recall at a fixed candidate count $K$.
+- Split the p99 latency budget explicitly across stages with real slack. Fan-out amplifies tails: $1 - (1-p)^n$ means 100 shards at p99 give a slow request 63% of the time; use hedging, deadlines and partial results, and give each source its own deadline.
+- Run a portfolio of sources (lexical, embedding, graph, rules, trending, generative) and mix them with quotas, fusion, learned allocation or a source-aware pre-ranker; give new sources a warm-up exposure budget.
+- RRF ($k \approx 60$) is the zero-shot fusion default; tuned convex combination usually wins in-domain; learned fusion handles query-dependent weights; union then rerank is often simplest.
+- Shard for latency, replicate for throughput, and ask each shard for $K/S + c\sqrt{K/S}$ results rather than $K$. Pair a base index with a real-time delta and tombstones, and never mix tower versions.
+- Stages bias each other's training data; distil from the ranker, log full candidate sets, explore, and share one feature store. Evaluate early stages by recall against the ranker, and use ablations because marginal contribution is smaller than page share.
+- Treat cost as a design input: QPS times per-item cost times candidates gives GPU counts, and the right design sits at the knee of the business-metric-versus-cost curve.
 
 ## Question bank
 

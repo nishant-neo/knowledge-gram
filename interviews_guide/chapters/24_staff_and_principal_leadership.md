@@ -32,30 +32,109 @@ This chapter gives interviewers a probing method that defeats rehearsed narrativ
 
 ## Primer: what you must own
 
-### Staff and principal archetypes
+This primer covers what interviewers mean by Staff and Principal leadership in search, recommendation and ads organisations, and how to show it, or probe for it, convincingly. It is about judgement rather than maths, so most sections use worked scenarios instead of numeric examples, and diagrams for the decision processes. The order runs from who you are (archetypes and leverage), to how your stories are tested (probing), to the artefacts you produce (strategy, roadmaps, build-versus-buy, research funnels, bets), and finally to how you lead people and risk (executives, disagreement, incidents, bar-raising and responsible AI). Each section starts with the idea in one sentence, then builds intuition, then gives any formula with every symbol defined.
 
-Most companies recognise four recurring shapes of Staff+ work. A strong candidate knows which one they are and does not pretend to be all four.
+### 1. Staff and principal archetypes
+
+**The idea in one sentence.** Staff+ work comes in four recurring shapes, and a strong candidate knows which shape they are rather than pretending to be all four.
+
+**Building intuition.** Think of a hospital. One senior doctor runs a ward for years and is judged by how that ward improves. Another designs how all wards share records and equipment. A third is called in for the case nobody else can crack. A fourth works beside the hospital director, carrying the director's priorities into rooms the director cannot attend. All four are senior, but they are judged by different results. Most companies recognise the same four shapes of Staff+ work:
 
 - **Tech lead.** Owns direction and execution for one area (e.g., ads ranking). Measured by the area's trajectory over years.
 - **Architect.** Owns coherence across a domain (e.g., the retrieval stack used by search, feed and ads). Measured by the quality of interfaces and the absence of duplicated systems.
-- **Solver.** Parachutes into the hardest problem of the moment (e.g., a 9% online-offline gap in the CVR model). Measured by intractable problems made tractable.
+- **Solver.** Parachutes into the hardest problem of the moment (e.g., a 9% online-offline gap in the CVR model; see [Chapter 21](./21_evaluation_metrics_and_the_online_offline_gap.md)). Measured by intractable problems made tractable.
 - **Right hand.** Extends an executive's bandwidth across the org. Measured by organisational outcomes the exec could not drive alone.
 
-Principal is not "Staff with more years". The distinguishing properties are: the time horizon of the decisions (years, not quarters), their reversibility (often one-way doors), the number of organisations whose plans change because of them, and whether the person sets the *agenda* rather than responds to it.
+The table below puts the four side by side.
 
-### The anatomy of leverage
+| Archetype | Scope | Typical example | Measured by |
+| --- | --- | --- | --- |
+| Tech lead | One area, deep | Ads ranking | The area's trajectory over years |
+| Architect | One domain, wide | Retrieval stack shared by search, feed and ads | Interface quality, no duplicated systems |
+| Solver | The current hardest problem | A 9% online-offline gap in the CVR model | Intractable problems made tractable |
+| Right hand | An executive's whole org | Driving a cross-org priority | Outcomes the exec could not drive alone |
 
-Leverage is impact per unit of the candidate's own time. A useful decomposition for an interviewer:
+**A worked scenario.** A candidate says: "I led the ranking roadmap, redesigned the shared embedding service, fixed the CVR gap and ran the org's planning process." That sounds impressive but raises a flag: four archetypes in one story usually means shallow ownership of each. A stronger answer is: "I am primarily an architect. My main result is that three teams now use one embedding service instead of building their own. I also acted as a solver once, on the CVR gap, and here is what I did." The interviewer now knows how to judge the candidate and which evidence to ask for.
+
+**What makes Principal different.** Principal is not "Staff with more years". The distinguishing properties are:
+
+- the **time horizon** of the decisions (years, not quarters);
+- their **reversibility** (often one-way doors, meaning decisions that are expensive or impossible to undo; see Section 8);
+- the **number of organisations** whose plans change because of them;
+- whether the person **sets the agenda** rather than responds to it.
+
+The diagram below shows these four dimensions moving from a Staff profile to a Principal profile.
+
+```mermaid
+flowchart LR
+    subgraph Staff
+        S1[Horizon: quarters]
+        S2[Mostly two-way doors]
+        S3[Changes plans of own team or area]
+        S4[Executes a given agenda well]
+    end
+    subgraph Principal
+        P1[Horizon: years]
+        P2[Often one-way doors]
+        P3[Changes plans of several orgs]
+        P4[Sets the agenda]
+    end
+    S1 --> P1
+    S2 --> P2
+    S3 --> P3
+    S4 --> P4
+```
+
+**A common confusion.** Seniority is often mistaken for scope of code or size of team managed. Neither is the test. A Principal who wrote little code but changed the multi-year direction of three organisations is operating at Principal level; a Staff engineer who shipped a large system inside an agenda someone else set is not, however excellent the system.
+
+### 2. The anatomy of leverage
+
+**The idea in one sentence.** Leverage is impact per unit of the candidate's own time, and it comes from two sources: making other teams faster, and making decisions better than what would have happened anyway.
+
+**Building intuition.** Picture two engineers with the same calendar. The first spends a year building a great model for one team. The second spends the same year building a shared feature pipeline that lets four teams launch experiments twice as fast, and also talks the org out of a costly project. The second engineer may have written less code, but their impact is spread across many teams and one large decision. That multiplication, per hour of their own time, is leverage.
+
+**The formula.** A useful decomposition for an interviewer is:
 
 $$
 \text{Impact} = \sum_{\text{teams } t} \left( \Delta \text{velocity}_t \times \text{value per unit velocity}_t \right) + \sum_{\text{decisions } d} \left( \text{EV}(d) - \text{EV}(\text{default}_d) \right)
 $$
 
-The first term captures multiplication (platforms, standards, mentoring); the second captures judgement (decisions that differ from what would have happened anyway). The phrase "what would have happened anyway" is the single most important counterfactual in the round. A candidate who led a migration that was already funded, scoped and staffed contributed execution, not leverage. A candidate who argued the org out of building a fourth feature store contributed a decision with large counterfactual value and possibly no code at all.
+Here $t$ ranges over the teams the person affected, $\Delta \text{velocity}_t$ is how much faster team $t$ now delivers (for example, extra launches per year), and $\text{value per unit velocity}_t$ is what each unit of that speed is worth to the business. The second sum ranges over decisions $d$ the person drove; $\text{EV}(d)$ is the expected value of the decision that was actually taken, and $\text{EV}(\text{default}_d)$ is the expected value of what the organisation would have done without them.
 
-### Probing beyond STAR
+The first term captures **multiplication** (platforms, standards, mentoring); the second captures **judgement** (decisions that differ from what would have happened anyway).
 
-STAR (Situation, Task, Action, Result) is a format for *telling* stories; it is not a method for *evaluating* them. Rehearsed candidates fill STAR perfectly and reveal nothing. Use a probing ladder that forces the conversation onto decisions:
+**A small worked example.** The numbers below are illustrative, to show how the terms combine.
+
+- *Multiplication.* A shared experimentation tool lets three teams each ship one extra successful launch per year. Those launches are worth USD 1M, USD 2M and USD 0.5M respectively. The first term is $1 \times 1 + 1 \times 2 + 1 \times 0.5 = 3.5$ million dollars per year.
+- *Judgement.* The org planned to build a fourth feature store: 6 engineers for a year at USD 0.4M each, so USD 2.4M, for roughly USD 0.4M of value, giving a default EV of $-2.0$ million. The candidate argued for extending an existing store instead, at an integration cost of USD 0.2M and the same value, so the chosen EV is $0.4 - 0.2 = +0.2$ million. The decision term is $0.2 - (-2.0) = 2.2$ million dollars.
+- *Total.* About USD 5.7M, much of it from a decision that involved no code at all.
+
+**The counterfactual is everything.** The phrase "what would have happened anyway" is the single most important counterfactual in the round. A candidate who led a migration that was already funded, scoped and staffed contributed execution, not leverage: the default would have produced roughly the same outcome, so $\text{EV}(d) - \text{EV}(\text{default}_d)$ is small. A candidate who argued the org out of building a fourth feature store contributed a decision with large counterfactual value and possibly no code at all.
+
+The diagram shows how an interviewer separates the two sources of leverage from plain execution.
+
+```mermaid
+flowchart TD
+    A[Candidate's own time] --> B[Multiplication]
+    A --> C[Judgement]
+    A --> D[Execution only]
+    B --> B1[Platforms, standards, mentoring]
+    B1 --> B2[Other teams move faster]
+    C --> C1[Decision differs from the default]
+    C1 --> C2[Counterfactual value]
+    D --> D1[Work that would have happened anyway]
+    D1 --> D2[Little leverage]
+```
+
+**A common confusion.** Large scope is not the same as large leverage. Leading a big, already-approved migration has large scope but may have a small counterfactual; one memo that stops a bad project has small scope but large counterfactual value.
+
+### 3. Probing beyond STAR
+
+**The idea in one sentence.** STAR helps candidates tell a story, but evaluating that story requires probes that force the conversation onto the decisions the candidate personally made.
+
+**Building intuition.** STAR (Situation, Task, Action, Result) is a format for *telling* stories; it is not a method for *evaluating* them. It is like a well-formatted résumé: the structure is perfect, but the structure tells you nothing about whether the content is true or impressive. Rehearsed candidates fill STAR perfectly and reveal nothing. The fix is a **probing ladder**: a sequence of questions that moves from context to the decision, then tests the decision from several sides.
+
+The ladder below is the order an interviewer climbs.
 
 ```mermaid
 flowchart LR
@@ -68,31 +147,79 @@ flowchart LR
     G --> H[What I would do differently]
 ```
 
-Concrete probes, in escalating order:
+**Concrete probes, in escalating order.**
 
 1. **Decision isolation.** "What was the single decision in this story that you personally made, which someone else in your seat might have made differently?"
-2. **Alternatives.** "What were the two strongest alternatives? Why did you reject each?" Weak candidates have one alternative, a straw man.
+2. **Alternatives.** "What were the two strongest alternatives? Why did you reject each?" Weak candidates have one alternative, a straw man (an option set up only to be knocked down).
 3. **Evidence.** "What data did you have at the time, not in hindsight?" Listen for the candidate separating what they knew from what they learned later.
 4. **Opposition.** "Who was the most credible person who disagreed? What was their best argument?" If nobody disagreed, the decision was probably not consequential.
-5. **Counterfactual.** "If you had not been there, what would have happened?" This separates contribution from proximity.
+5. **Counterfactual.** "If you had not been there, what would have happened?" This separates contribution from proximity (being near a success is not the same as causing it; see Section 2).
 6. **Reversal.** "Knowing what you know now, what would you change?" Strong candidates name a specific, non-flattering change. "I would have communicated more" is a non-answer.
 7. **Second-order.** "What did this decision make harder later?" Every real decision has a cost.
 
-Pronoun tracking matters but is overrated as a signal; some excellent leaders say "we" reflexively. Ask "what was your specific contribution" directly rather than counting pronouns.
+**A worked scenario.** A candidate says: "We moved ads retrieval from a tree-based index to a two-tower model and revenue went up 3%."
 
-### Technical strategy documents
+| Probe | Weak answer | Strong answer |
+| --- | --- | --- |
+| Decision isolation | "We decided to go two-tower." | "I chose to keep the old index as a parallel candidate source for a quarter instead of replacing it outright." |
+| Alternatives | "The alternative was doing nothing." | "Tuning the tree index, or adding a learned reranker on top. The reranker was cheaper but could not fix recall." |
+| Evidence | "It obviously worked." | "At the time we only had offline recall@100 up 8% and no latency numbers at full QPS." |
+| Opposition | "Everyone agreed." | "The infra lead argued that index refresh would be too slow for new campaigns. She was partly right." |
+| Counterfactual | "It would have been worse." | "The team would have shipped the reranker; my estimate is about a third of the gain." |
+| Reversal | "I would communicate more." | "I would have measured new-campaign cold start before launch; we discovered the refresh issue in production." |
+| Second-order | "None." | "Two indexes doubled on-call for six months." |
 
-A technical strategy is a diagnosis, a guiding policy and coherent actions. For ML platforms it should additionally contain:
+The strong column shows a real decision, real alternatives, evidence separated from hindsight, a credible opponent, and costs.
 
-- **Diagnosis with numbers.** "Our three ranking stacks cost 40% of ML infra spend; feature parity bugs caused 6 of last year's 11 SEV-2s; median time from idea to online A/B is 7 weeks."
+**A common confusion: pronouns.** Pronoun tracking ("I" versus "we") matters but is overrated as a signal; some excellent leaders say "we" reflexively. Ask "what was your specific contribution" directly rather than counting pronouns.
+
+### 4. Technical strategy documents
+
+**The idea in one sentence.** A technical strategy is a diagnosis, a guiding policy and coherent actions, and for ML platforms it also needs sequenced bets, explicit non-goals and a metrics hierarchy.
+
+**Building intuition.** A strategy works like a doctor's plan. First the diagnosis ("what is actually wrong, with numbers"), then a guiding policy ("the approach we will take, which rules out other approaches"), then coherent actions that follow from the policy. A list of projects without a diagnosis is not a strategy; it is a wish list. The test of a good guiding policy is that two engineers who never met the author can use it to settle an argument in the same way.
+
+The diagram shows how the parts depend on each other.
+
+```mermaid
+flowchart TD
+    A[Diagnosis with numbers] --> B[Guiding policy]
+    B --> C[Sequenced bets]
+    B --> D[Explicit non-goals]
+    C --> E[Entry and kill criteria]
+    C --> F[Metrics hierarchy]
+    F --> F1[North-star]
+    F --> F2[Guardrails]
+    F --> F3[Diagnostics]
+```
+
+**What each part contains for an ML platform.**
+
+- **Diagnosis with numbers.** "Our three ranking stacks cost 40% of ML infra spend; feature parity bugs caused 6 of last year's 11 SEV-2s; median time from idea to online A/B is 7 weeks." (A SEV-2 is a high-severity incident, one level below the most severe.)
 - **Guiding policy.** A small number of principles that resolve future arguments without the author present, e.g., "one embedding service, many models"; "features are defined once, materialised many times"; "we buy commodity, we build where our data is the moat".
-- **Sequenced bets** with entry criteria, kill criteria and expected value. Not a Gantt chart.
-- **Explicit non-goals.** The most-read section by peer teams.
-- **Metrics hierarchy.** North-star (e.g., long-term retained engagement, advertiser value), guardrails (latency p99, revenue, ad load, complaint rate), and diagnostic metrics (recall@k, NDCG, calibration).
+- **Sequenced bets** with entry criteria, kill criteria and expected value. Not a Gantt chart. Entry criteria say what must be true before a bet starts; kill criteria say what result would stop it (see Sections 7 and 8).
+- **Explicit non-goals.** The most-read section by peer teams, because it tells them what you will *not* build, and therefore what they may still own.
+- **Metrics hierarchy.** North-star (e.g., long-term retained engagement, advertiser value), guardrails (latency p99, revenue, ad load, complaint rate), and diagnostic metrics (recall@k, NDCG, calibration). [Chapter 36](./36_ml_product_sense_and_metric_trees.md) covers metric trees in depth.
 
-### A multi-year roadmap for search, recommendation and ads
+**A worked scenario: reading the diagnosis.** Take the numbers above. Six of eleven SEV-2s, about 55%, came from feature parity bugs, meaning the same feature computed differently in training and serving. Three ranking stacks consume 40% of infra spend. Together these point to one root cause: duplicated feature and ranking logic. The guiding policy "features are defined once, materialised many times" follows directly, and so does a non-goal such as "we will not build a fourth ranking stack for the new surface". A 7-week idea-to-A/B time suggests a second bet on experimentation tooling. Notice that each action traces back to a number in the diagnosis.
 
-A credible three-year roadmap for a discovery platform usually sequences foundations before ambitions, because ambitious modelling bets are unmeasurable without trustworthy infrastructure.
+**The three metric tiers compared.**
+
+| Tier | Purpose | Examples | Who watches it |
+| --- | --- | --- | --- |
+| North-star | Defines success | Long-term retained engagement, advertiser value | Leadership, every team |
+| Guardrails | Must not get worse | Latency p99, revenue, ad load, complaint rate | Launch reviews |
+| Diagnostics | Explain why things moved | Recall@k, NDCG, calibration | Modelling teams |
+
+**A common confusion.** Optimising a diagnostic metric is not progress on its own. An NDCG gain that does not move the north-star, or that breaks a guardrail, is a reason to investigate, not to launch.
+
+### 5. A multi-year roadmap for search, recommendation and ads
+
+**The idea in one sentence.** A credible three-year roadmap for a discovery platform sequences foundations before ambitions, because ambitious modelling bets are unmeasurable without trustworthy infrastructure.
+
+**Building intuition.** You would not build the upper floors of a house before pouring the foundation, even if the upper floors are what buyers want. In ML, the "foundation" is the ability to trust your data and your measurements. If training features do not match serving features, or your A/B tests are too noisy to detect a 0.5% gain, then a clever generative retrieval model cannot be evaluated: you will not know whether it helped. So year 1 builds the means of measurement, year 2 consolidates duplicated systems on top of it, and year 3 places the ambitious bets.
+
+The diagram shows a typical sequence.
 
 ```mermaid
 flowchart TD
@@ -109,79 +236,353 @@ flowchart TD
     Y3 --> B3[Long-term value optimisation]
 ```
 
-Production note: the roadmap's credibility comes from the *intermediate deliverables*. Every half should ship something that pays for itself (e.g., the shared ANN service reduces two teams' on-call burden in Q2) so the programme survives a reorg or a budget cut. Roadmaps that only pay out in year 3 are cancelled in year 2.
+**What the jargon means.**
 
-### Build vs buy
+- **Point-in-time feature store.** Stores feature values as they were at each past moment, so training data never "sees the future" (no label leakage).
+- **CUPED and interleaving.** CUPED reduces A/B test variance by adjusting for each user's pre-experiment behaviour; interleaving mixes two rankers' results in one list to compare them with far less traffic. See [Chapter 1](./01_probability_statistics_and_experimentation.md).
+- **Shared embedding service and ANN index.** One service that produces vectors and serves approximate nearest-neighbour search for every surface. See [Chapter 7](./07_ann_search_and_vector_indexing.md).
+- **Calibration and auction-ready scores.** Predicted probabilities that match observed rates, which ad auctions need because they multiply probabilities by bids. See [Chapter 15](./15_computational_advertising.md).
+- **Generative retrieval.** Models that generate item identifiers directly instead of searching an index. See [Chapter 9](./09_generative_retrieval.md).
 
-The decision is rarely about features; it is about where differentiation lives, total cost of ownership and control over the failure modes you will be paged for.
+**Production note: intermediate deliverables.** The roadmap's credibility comes from the *intermediate deliverables*. Every half should ship something that pays for itself (e.g., the shared ANN service reduces two teams' on-call burden in Q2) so the programme survives a reorg or a budget cut. Roadmaps that only pay out in year 3 are cancelled in year 2.
+
+**A worked scenario.** Two roadmaps compete for funding. Roadmap A promises a 5% engagement gain in year 3 from a new unified model and nothing before. Roadmap B promises: in Q2, on-call reduction for two teams from the shared ANN service; in Q4, A/B tests that need 30% less traffic thanks to CUPED; in year 2, retirement of two of three ranking stacks; in year 3, the same modelling bet. In the middle of year 2 the company cuts budgets. Roadmap A has shown nothing and is cancelled. Roadmap B has already returned value every half and is protected, because cancelling it would undo visible savings.
+
+**Trade-offs.** Front-loading foundations delays visible modelling wins, which can frustrate leadership. The cure is not to skip foundations but to choose foundation projects that each have a direct payoff someone will notice.
+
+### 6. Build vs buy
+
+**The idea in one sentence.** The decision is rarely about features; it is about where differentiation lives, total cost of ownership and control over the failure modes you will be paged for.
+
+**Building intuition.** Think of a restaurant deciding whether to bake its own bread. If the restaurant is famous for its bread, baking in-house is the business. If bread is just a side, buying from a good bakery frees the kitchen for what customers actually come for. The same logic applies to infrastructure: build the parts where your product is different from competitors, and buy the parts where "good enough and reliable" is all you need. The second test is pager duty: if a component breaks at 3 a.m., can your team fix it, or must you open a vendor ticket and wait?
+
+**A worked scenario.** A team runs semantic search over 200 million product vectors at a few thousand queries per second (QPS), with simple category filters. A managed vector database handles this well, and the team ships in six weeks instead of six months. Two years later the company also wants ads retrieval with business-rule filters (budget remaining, geo targeting, brand safety), item freshness measured in seconds, and 10^5 QPS across many tenants. The vendor charges per query, the bill grows faster than traffic, and the filter semantics cannot express the business rules. Now the team "assembles": it keeps an open-source index library (FAISS, ScaNN or an HNSW implementation) and builds its own serving and sharding layer around it. The first decision was right for its moment, and so is the second. A Staff engineer's job is to see the second moment coming and to have kept the exit cheap.
+
+The diagram shows the main questions in the decision, in the order a strong candidate asks them.
+
+```mermaid
+flowchart TD
+    A[Is this component a source of differentiation] -->|yes| B[Lean build or assemble]
+    A -->|no| C[Does vendor pricing stay sane at our scale]
+    C -->|no| B
+    C -->|yes| D[Can we tolerate the vendor failure modes we will be paged for]
+    D -->|no| B
+    D -->|yes| E[Lean buy]
+    E --> F[Plan the exit before entering]
+    B --> G[Reuse open-source libraries inside our own serving layer]
+```
+
+**The cost formulas.** Total cost of ownership (TCO) for each option, over a horizon of $T$ years:
 
 $$
 \text{TCO}_{\text{build}} = C_{\text{eng}} \cdot N_{\text{FTE}} \cdot T + C_{\text{infra}} \cdot T + C_{\text{opportunity}}
 $$
 
+Here $C_{\text{eng}}$ is the fully loaded yearly cost of one engineer, $N_{\text{FTE}}$ is the number of full-time engineers needed to build and run the system, $T$ is the time horizon in years, $C_{\text{infra}}$ is the yearly hardware and cloud cost, and $C_{\text{opportunity}}$ is the value of what those engineers would have built instead.
+
 $$
 \text{TCO}_{\text{buy}} = C_{\text{license}}(\text{scale}) \cdot T + C_{\text{integration}} + C_{\text{exit}} + C_{\text{risk}}
 $$
 
-Points a strong candidate raises:
+Here $C_{\text{license}}(\text{scale})$ is the yearly vendor fee, written as a function of scale because per-query or per-vector pricing grows with traffic; $C_{\text{integration}}$ is the one-time cost of wiring the vendor into your stack; $C_{\text{exit}}$ is the cost of leaving later; and $C_{\text{risk}}$ prices outages, security incidents or the vendor changing terms.
 
-- **Vector databases.** Buying is attractive for < 1B vectors, standard filters, modest QPS. Building (on FAISS/ScaNN/HNSW libraries) wins when you need tight co-design with ranking (e.g., filtered ANN with business rules, freshness of seconds, custom quantisation, multi-tenant isolation at 10^5 QPS), or when per-query vendor pricing explodes at scale. The usual right answer is "assemble": open-source index libraries inside your own serving and sharding layer.
-- **LLM APIs.** Buy to learn fast and to establish a quality ceiling; build (fine-tune and self-host open-weight models) once traffic is predictable, latency/cost dominate, data governance forbids egress, or you need distillation into small task models. Plan the exit before entering: keep prompts, evals and logging vendor-neutral.
+**Why the opportunity term matters.** Candidates often compare only the license fee with engineering salaries. The larger cost of building is usually $C_{\text{opportunity}}$: four engineers spending a year on a vector database are four engineers not improving ranking. Equally, the larger hidden cost of buying is usually $C_{\text{exit}}$.
+
+**Points a strong candidate raises.**
+
+- **Vector databases.** Buying is attractive for fewer than 1B vectors, standard filters and modest QPS. Building (on FAISS/ScaNN/HNSW libraries) wins when you need tight co-design with ranking (e.g., filtered ANN with business rules, freshness of seconds, custom quantisation, multi-tenant isolation at 10^5 QPS), or when per-query vendor pricing explodes at scale. The usual right answer is "assemble": open-source index libraries inside your own serving and sharding layer. See [Chapter 7](./07_ann_search_and_vector_indexing.md) for the index internals.
+- **LLM APIs.** Buy to learn fast and to establish a quality ceiling; build (fine-tune and self-host open-weight models) once traffic is predictable, latency or cost dominate, data governance forbids egress (sending data outside the company), or you need distillation into small task models. Plan the exit before entering: keep prompts, evals and logging vendor-neutral.
 - **Exit cost** is the most underestimated term. Proprietary query languages, embedded vendor-specific embeddings, and contracts with volume commitments all raise it.
 
-### Research to production
+**Comparing the options.**
 
-The funnel from paper to launch loses most ideas, and that is healthy. What matters is losing them cheaply.
+| Option | Best when | Main hidden cost |
+| --- | --- | --- |
+| Buy | Commodity need, modest scale, speed to learn matters | Exit cost and pricing at scale |
+| Build from scratch | Rarely justified | Opportunity cost of engineers |
+| Assemble | Need co-design with ranking, large scale, custom filters | Owning serving, sharding and on-call |
 
-1. **Offline replication** on your data with your baseline properly tuned (a surprising fraction of published gains vanish against a strong baseline).
-2. **Cost model** before engineering: latency budget, GPU hours, feature availability at serving time.
-3. **Shadow or counterfactual evaluation** to check online feasibility and offline-online correlation.
-4. **A/B test** with pre-registered primary metric, guardrails and duration; power analysis done beforehand.
+**A common confusion.** "Buy" and "build" are not permanent identities. A good plan often buys first to learn what quality is achievable, then builds once the requirements are known. That path only works if the first step kept prompts, evals, logs and embeddings portable. An embedding produced by a vendor model and stored in your index ties every downstream system to that vendor; re-embedding a billion items is a real exit cost.
+
+### 7. Research to production
+
+**The idea in one sentence.** The funnel from paper to launch loses most ideas, and that is healthy; what matters is losing them cheaply.
+
+**Building intuition.** Drug development is a useful picture. Thousands of compounds enter the pipeline, a handful reach patients, and each stage (lab, animal, small trial, large trial) is more expensive than the last. The industry survives because cheap early stages kill most compounds before the expensive later ones. An ML organisation works the same way: an offline replication costs a few engineer-weeks, an A/B test costs traffic and calendar time, and productionisation costs ongoing on-call and serving money. You want the bad ideas to die at the cheapest stage they can.
+
+The diagram shows the five stages and the kill exit at each.
+
+```mermaid
+flowchart LR
+    P[Paper or idea] --> S1[1 Offline replication]
+    S1 --> S2[2 Cost model]
+    S2 --> S3[3 Shadow or counterfactual eval]
+    S3 --> S4[4 A/B test]
+    S4 --> S5[5 Productionisation]
+    S1 -->|kill| K[Documented learning]
+    S2 -->|kill| K
+    S3 -->|kill| K
+    S4 -->|kill| K
+```
+
+**The five stages.**
+
+1. **Offline replication** on your data with your baseline properly tuned. A surprising fraction of published gains vanish against a strong baseline, because papers often compare against an under-tuned one.
+2. **Cost model** before engineering: latency budget, GPU hours, feature availability at serving time. A model that needs a feature only available in a nightly batch cannot serve real-time requests.
+3. **Shadow or counterfactual evaluation** to check online feasibility and offline-online correlation. Shadow mode runs the new model on live traffic without showing its results; counterfactual evaluation estimates online impact from logged data (see [Chapter 1](./01_probability_statistics_and_experimentation.md)).
+4. **A/B test** with a pre-registered primary metric, guardrails and duration; power analysis done beforehand. Pre-registering means writing down the success metric before seeing results, so nobody can pick the metric that happened to move.
 5. **Productionisation**: monitoring, fallback, ownership, retraining cadence.
 
 Each stage has an explicit kill criterion. The leader's job is to make killing an idea a normal, celebrated outcome rather than a career risk.
 
-### Making bets under uncertainty
+**A worked scenario.** A team is excited about a new sequential recommendation architecture from a recent paper that reports a large offline gain. Stage 1: after re-tuning the existing baseline (learning rate, embedding size, negative sampling), the paper's gain on internal data shrinks to a small fraction of what was reported. The kill criterion was "at least half the reported gain against a tuned baseline", so the idea stops here after three weeks. The useful by-product is that the re-tuned baseline itself ships, giving a real win. The team writes a short note on why the idea did not transfer. In the next quarterly review, the director names this as a good outcome. That public recognition is what makes the next team willing to kill their own idea early instead of pushing a weak one to A/B.
 
-Treat a research bet as a portfolio of staged options rather than a binary yes/no.
+**Why it matters in practice.** Without explicit kill criteria, ideas drift forward through sunk-cost momentum: "we have already spent two months, let's just A/B it". A/B slots are scarce, and each weak test delays a strong one.
+
+**A common confusion.** Killing an idea is not the same as wasting the work. If each stage produces documented learning (a tuned baseline, a cost model, a measured offline-online correlation), the organisation gets smarter even when nothing launches.
+
+### 8. Making bets under uncertainty
+
+**The idea in one sentence.** Treat a research bet as a portfolio of staged options rather than a binary yes/no.
+
+**Building intuition.** A venture capitalist rarely writes one huge cheque on day one. They fund a seed round, learn whether the product works, and only then fund a bigger round. Each small cheque buys the right, but not the obligation, to invest more later. That right is called an *option*. A Staff+ leader handles risky technical bets the same way: spend a little to learn, then decide whether to spend more.
+
+**The formulas.**
 
 $$
 \text{EV}(\text{bet}) = \sum_{s} p_s \cdot V_s - C_{\text{stage}} \quad\text{and}\quad \text{Value of option} = \max(0,\ \text{EV after learning}) - \text{cost of learning}
 $$
 
-Staging converts an irreversible bet into a sequence of reversible ones. For generative retrieval, a sensible staging is: (1) a two-month offline study on a sub-corpus with semantic IDs, measuring recall@k against the dense baseline and cold-start item behaviour; (2) using generative retrieval as an *additional candidate source* in the existing multi-source retrieval, which is cheap and reversible; (3) only then considering replacement. Kill criteria: recall at matched latency below the dense baseline by more than X, or index refresh for new items worse than Y hours.
+Here $s$ ranges over possible outcomes (for example "works well", "works partly", "fails"), $p_s$ is the probability of outcome $s$, $V_s$ is the value delivered if that outcome happens, and $C_{\text{stage}}$ is the cost of the stage being funded. In the second formula, "EV after learning" is the expected value of continuing once the stage's results are known, and the $\max(0, \cdot)$ captures that you can always walk away: if what you learn makes the bet look bad, you stop and lose only the cost of learning.
 
-Distinguish one-way doors (data schema of logging, public APIs, vendor contracts, deprecation of a stack) from two-way doors (model architecture, a feature, a ranking weight). Spend deliberation on the former; move fast on the latter.
+**A small worked example.** Suppose a full replacement project costs 10 units and has a 30% chance of delivering 40 units of value and a 70% chance of delivering 0. Committing upfront gives $\text{EV} = 0.3 \cdot 40 + 0.7 \cdot 0 - 10 = 2$. Now stage it: a pilot costing 1 unit reveals which world you are in. If the pilot is good (30% of the time), you pay the remaining 9 units and get 40, netting 31. If it is bad, you stop. The staged expected value is $0.3 \cdot (40 - 9) + 0.7 \cdot 0 - 1 = 9.3 - 1 = 8.3$. Learning first is worth far more than committing blind, because the $\max(0, \cdot)$ lets you avoid paying 9 units in the 70% of worlds where the bet fails.
 
-### Communicating with executives
+**Staging converts an irreversible bet into a sequence of reversible ones.** For generative retrieval (see [Chapter 9](./09_generative_retrieval.md)), a sensible staging is shown below.
 
-Executives buy outcomes, risk reduction and optionality, in their own units. Translate:
+```mermaid
+flowchart TD
+    S1[Stage 1: two-month offline study on a sub-corpus with semantic IDs] --> G1[Recall at matched latency and cold-start OK]
+    G1 -->|no| K[Kill and document]
+    G1 -->|yes| S2[Stage 2: add as extra candidate source in multi-source retrieval]
+    S2 --> G2[Online lift and refresh time OK]
+    G2 -->|no| K
+    G2 -->|yes| S3[Stage 3: consider replacing dense retrieval]
+```
 
-- Model metric → product metric → business metric. "NDCG@10 +1.2% offline → +0.4% long clicks in A/B → about +0.15% sessions per user → about X dollars annualised."
-- Always give a range and a confidence, and name the assumption that drives the range.
+1. A two-month offline study on a sub-corpus with semantic IDs, measuring recall@k against the dense baseline and cold-start item behaviour.
+2. Using generative retrieval as an *additional candidate source* in the existing multi-source retrieval, which is cheap and reversible.
+3. Only then considering replacement.
+
+Kill criteria: recall at matched latency below the dense baseline by more than X, or index refresh for new items worse than Y hours. (X and Y are set by the team before the study starts, from product needs.)
+
+**One-way and two-way doors.** Distinguish one-way doors (data schema of logging, public APIs, vendor contracts, deprecation of a stack) from two-way doors (model architecture, a feature, a ranking weight). Spend deliberation on the former; move fast on the latter. A one-way door is hard to reverse: once two years of logs are written in a schema that drops a field, you cannot recover that field. A two-way door can be undone with a rollback.
+
+| Decision | Door type | How to treat it |
+| --- | --- | --- |
+| Logging data schema | One-way | Review widely, design for future needs |
+| Public API contract | One-way | Version carefully, slow down |
+| Vendor contract with volume commitment | One-way | Negotiate exit terms first |
+| Deprecating a serving stack | One-way | Stage the migration, keep rollback |
+| Model architecture change | Two-way | A/B test and move fast |
+| New feature or ranking weight | Two-way | Ship behind a flag |
+
+**A common confusion.** Staging is not the same as being timid. The staged plan above can move faster in total, because each stage has a clear go or no-go gate, and nobody needs to argue for months about a full replacement before any evidence exists.
+
+### 9. Communicating with executives
+
+**The idea in one sentence.** Executives buy outcomes, risk reduction and optionality, in their own units, so your job is to translate model results into those units honestly.
+
+**Building intuition.** Imagine explaining a car engine upgrade to someone buying a delivery fleet. They do not care about compression ratios; they care about fuel cost per delivery, breakdown risk and whether the upgrade locks them into one supplier. An executive hearing "NDCG@10 went up 1.2%" is in the same position. NDCG@10 is a ranking-quality metric that only ML people read fluently (see [Chapter 21](./21_evaluation_metrics_and_the_online_offline_gap.md)). You need to carry the number through a chain of translations until it lands in money, risk or options.
+
+The diagram shows the translation chain.
+
+```mermaid
+flowchart LR
+    A[Model metric: NDCG at 10 up 1.2 percent offline] --> B[Product metric: long clicks up 0.4 percent in A/B]
+    B --> C[Business metric: sessions per user up about 0.15 percent]
+    C --> D[Money: about X dollars annualised]
+    D --> E[Net of serving, people and on-call cost]
+```
+
+**How to translate.**
+
+- Model metric → product metric → business metric. "NDCG@10 +1.2% offline → +0.4% long clicks in A/B → about +0.15% sessions per user → about X dollars annualised." Notice that each step shrinks the number; offline gains rarely transfer one-for-one.
+- Always give a range and a confidence, and name the assumption that drives the range. For example: "between 2 and 5 million USD per year, most likely about 3; the range depends mainly on whether the effect persists beyond the six-week test".
 - ROI should include the cost side honestly: serving cost, headcount, on-call load.
+
+**The ROI formula.**
 
 $$
 \text{ROI} = \frac{\Delta \text{Revenue}_{\text{annual}} - \Delta \text{Cost}_{\text{serving}} - \Delta \text{Cost}_{\text{people}}}{\Delta \text{Cost}_{\text{serving}} + \Delta \text{Cost}_{\text{people}}}
 $$
 
-A one-page exec memo has: the decision being requested, the recommendation, the two alternatives, the money, the risks and how they are bounded, and what you will report back and when. Executives remember the first sentence and the number.
+Here $\Delta \text{Revenue}_{\text{annual}}$ is the extra yearly revenue attributed to the change, $\Delta \text{Cost}_{\text{serving}}$ is the extra yearly compute cost (for example, larger GPUs for a bigger model), and $\Delta \text{Cost}_{\text{people}}$ is the extra yearly headcount and on-call cost to build and run it. The numerator is net gain; the denominator is what you spent.
 
-### Disagreement and escalation
+**A small worked example.** A new ranker adds 3 million USD of annual revenue. It needs 0.5 million USD more serving per year and two engineers costing 0.5 million USD per year in total to maintain. Then $\text{ROI} = (3 - 0.5 - 0.5) / (0.5 + 0.5) = 2 / 1 = 2$, that is, every dollar spent returns two dollars of net gain. If you had quietly left out the people cost, you would have reported $(3 - 0.5)/0.5 = 5$, which an experienced finance partner will catch, and your credibility will not recover quickly.
 
-A good escalation is a joint document, written by both parties, stating the shared goal, the options, each side's strongest argument and the decision needed from whom by when. Escalation is not failure; *late* escalation is. "Disagree and commit" requires that the disagreement was actually voiced with evidence and that the commitment is wholehearted, including not saying "I told you so" when it fails.
+**The one-page exec memo.** It has, in this order:
 
-### Incident leadership
+1. The decision being requested.
+2. The recommendation.
+3. The two alternatives.
+4. The money.
+5. The risks and how they are bounded.
+6. What you will report back and when.
 
-For ML systems, incidents are often silent: a feature pipeline null-fills, calibration drifts, the auction overspends. Strong incident leadership separates roles (incident commander, communications, operations), prioritises mitigation (rollback to last good model, kill switch to fallback ranker) over diagnosis, quantifies impact continuously, and produces a blameless postmortem whose action items change the *system* (e.g., feature distribution monitors with automatic model rollback) rather than ask people to be more careful.
+Executives remember the first sentence and the number. So put the ask in the first sentence and make the number the honest midpoint, with the range next to it.
 
-### Raising the bar
+**A worked scenario.** A Staff engineer wants funding for the shared embedding service. A weak memo opens with three paragraphs on the architecture. A strong memo opens: "I am asking for four engineers for two quarters to build a shared embedding service; I recommend we do it now because it cuts duplicated GPU spend by about 1.5 million USD per year and unblocks the ads calibration work." The alternatives section names "do nothing" and "let each team keep its own service", each with its cost. The risk section says the migration could slip by a quarter, bounded by migrating the smallest surface first. The final line commits to a progress report at the end of Q2.
 
-Bar-raising at Staff is visible in design reviews, interview calibration and mentoring. At Principal it is visible in the org's norms: the default experiment template includes guardrails; every model has an owner and a fallback; promotion packets reward killed projects with good learning. Strong candidates can name specific people they grew and the specific behaviours that changed.
+**A common confusion.** Simplifying is not the same as hiding uncertainty. Executives can handle a range; what they cannot handle is a single confident number that later turns out to be wrong.
 
-### Responsible AI
+### 10. Disagreement and escalation
 
-Search, reco and ads systems allocate attention and money at population scale, so their harms are statistical and invisible per-user. A Staff+ leader should be fluent in: disparate exposure across creators/advertisers; discriminatory ad delivery even with neutral targeting (optimisation for predicted response can skew delivery by protected attributes); engagement optimisation versus wellbeing; feedback loops and popularity bias; privacy (consent, retention, membership inference in embeddings); and LLM-specific risks (hallucinated product claims, prompt injection through indexed content). The key leadership move is to make these *measured and owned*, with metrics and launch gates, rather than handled by ad hoc review.
+**The idea in one sentence.** A good escalation is a joint document that asks the right person for a decision early, and escalation is not failure; *late* escalation is.
+
+**Building intuition.** Two surgeons disagreeing about an operation do not each go separately to the chief with their own story. They write down the patient's situation, the two options and the evidence for each, and ask the chief to decide. The chief can decide in ten minutes because the work of framing is already done. Leaders escalating a technical disagreement should do the same.
+
+**What a good escalation contains.** A good escalation is a joint document, written by both parties, stating:
+
+- the shared goal;
+- the options;
+- each side's strongest argument (written so the other side agrees it is fair);
+- the decision needed, from whom, by when.
+
+The diagram shows the decision process.
+
+```mermaid
+flowchart TD
+    A[Disagreement on a technical direction] --> B[Voice it with evidence to the other party]
+    B --> C[Resolved between us]
+    C -->|yes| D[Commit and move on]
+    C -->|no| E[Write a joint doc: goal, options, strongest arguments]
+    E --> F[Ask named decider for a decision by a date]
+    F --> G[Decision made]
+    G --> H[Disagree and commit wholeheartedly]
+    H --> I[Review outcome without blame]
+```
+
+**Disagree and commit.** "Disagree and commit" requires that the disagreement was actually voiced with evidence and that the commitment is wholehearted, including not saying "I told you so" when it fails. Silent disagreement followed by half-hearted execution is the worst outcome: the decision gets neither the debate it needed nor the effort it deserved.
+
+**A worked scenario.** The ads ranking lead wants to move to a single multi-task model shared with organic recommendations; the recommendations lead fears that ads objectives will degrade organic quality. They argue in design reviews for six weeks while both teams wait. A Staff engineer suggests a joint document instead. Both leads write it together in two days: the shared goal (one maintainable ranking stack by year-end), option A (shared model with per-task heads), option B (separate models sharing embeddings only), the strongest argument for each, and a request for the VP of engineering to decide by the next planning review. The VP picks option B with a revisit after two quarters. The ads lead commits fully, and when option B later shows a modest duplication cost, nobody re-litigates; they bring the data to the scheduled revisit.
+
+**Why it matters in practice.** The six weeks of waiting in the scenario cost more than either option's downside. Interviewers probe for whether a candidate escalates too late (letting teams stall) or too early (escalating before talking to the other party). The healthy pattern is: talk directly first, escalate jointly and promptly if that fails.
+
+**A common confusion.** Escalating is not "going over someone's head". When both parties write the document together and agree to ask the same decider, it is a shared request for a decision, not a complaint.
+
+### 11. Incident leadership
+
+**The idea in one sentence.** In an ML incident, the leader separates roles, mitigates before diagnosing, keeps quantifying impact, and finishes with a blameless postmortem that changes the system rather than asking people to be more careful.
+
+**Building intuition.** For ML systems, incidents are often silent: a feature pipeline null-fills (silently replaces missing values with nulls or defaults), calibration drifts (predicted probabilities stop matching real rates), or the auction overspends. Nothing crashes, no error rate spikes, and the dashboards stay green while the product quietly gets worse or money leaks. A fire brigade analogy helps: when a building is burning, the first job is to get people out and stop the spread, not to find out which wire sparked. Investigation comes after the fire is out.
+
+**What strong incident leadership does.**
+
+- **Separates roles.** An *incident commander* coordinates and makes calls, a *communications* lead keeps stakeholders updated, and *operations* engineers do the hands-on work. One person trying to do all three does each badly.
+- **Prioritises mitigation over diagnosis.** Roll back to the last good model, or flip a kill switch to a fallback ranker, then investigate.
+- **Quantifies impact continuously.** How many users, how much revenue, how much overspend, and is it still growing?
+- **Produces a blameless postmortem** whose action items change the *system* (e.g., feature distribution monitors with automatic model rollback) rather than ask people to be more careful.
+
+The diagram shows the flow of a well-run ML incident.
+
+```mermaid
+flowchart LR
+    A[Silent symptom: metric drift or overspend] --> B[Declare incident, assign roles]
+    B --> C[Mitigate: rollback or kill switch to fallback ranker]
+    C --> D[Quantify impact continuously]
+    D --> E[Diagnose root cause]
+    E --> F[Blameless postmortem]
+    F --> G[System fix: monitors and automatic rollback]
+```
+
+**A worked scenario.** On a Friday evening, an upstream team renames a column in a user-activity table. The ranking model's "recent clicks" feature silently becomes zero for every user. Click-through drops gradually over the weekend, and ads spend shifts towards low-quality placements because calibration is now off. On Monday an analyst notices. The Staff engineer on call declares an incident and names an incident commander, a communications owner (who updates ads sales and the product director every hour) and two operations engineers. Within 20 minutes they roll back to Thursday's model, which used a cached copy of the feature, and impact stops growing. Only then do they trace the rename. The postmortem does not conclude "upstream teams must tell us about schema changes". Instead it adds three system changes: a monitor that alerts when any feature's distribution shifts sharply between training and serving, automatic rollback when the monitor fires on a top-ten feature, and a schema contract test in the upstream pipeline.
+
+**Why "be more careful" fails.** People are already trying to be careful; incidents happen anyway because systems allow mistakes to pass silently. An action item that depends on human vigilance will fail again the next time someone is tired or new. An action item that adds a monitor, a contract or an automatic rollback works every time.
+
+**A common confusion.** Blameless does not mean nobody is accountable. It means the postmortem asks "what about our system allowed this?" instead of "who did this?", so that people report problems early and honestly. See [Chapter 22](./22_production_ml_systems.md) for monitoring and drift detection in production.
+
+### 12. Raising the bar
+
+**The idea in one sentence.** Bar-raising means making the people and processes around you better, and the scope of that effect is what separates Staff from Principal.
+
+**Building intuition.** A good coach improves individual players; a great club director changes how the whole academy trains, so that players improve even when the director is not in the room. Staff engineers are usually the coach. Principal engineers are expected to be the director.
+
+**Staff versus Principal.** Bar-raising at Staff is visible in design reviews, interview calibration and mentoring. At Principal it is visible in the org's norms:
+
+- the default experiment template includes guardrails;
+- every model has an owner and a fallback;
+- promotion packets reward killed projects with good learning.
+
+The diagram shows how individual actions become organisational norms.
+
+```mermaid
+flowchart LR
+    subgraph Staff
+    A[Sharp design review comments] --> B[Better individual designs]
+    C[Mentoring specific engineers] --> D[Engineers who lead their own projects]
+    end
+    subgraph Principal
+    E[Guardrails in default experiment template] --> F[Every team runs safer tests]
+    G[Owner and fallback required for every model] --> H[Fewer orphaned models in incidents]
+    I[Promotion rewards killed projects] --> J[Ideas die cheaply and honestly]
+    end
+```
+
+**What interviewers look for.** Strong candidates can name specific people they grew and the specific behaviours that changed. "I mentored many engineers" is weak. "I mentored Priya on experiment design; six months later she was the one catching underpowered tests in other teams' reviews" is strong, because it names a person, a behaviour and evidence that the behaviour spread.
+
+**A worked scenario.** A Principal engineer notices that three of the last five incidents involved models nobody clearly owned. Rather than fixing each one, she proposes a rule: a model cannot be deployed without a named owning team and a tested fallback. She adds the check to the deployment pipeline so it is enforced automatically, and presents the incident data at the engineering all-hands to explain why. A year later, orphaned-model incidents have stopped, and new engineers assume the rule has always existed. That invisibility is the sign of a norm that took hold. It connects directly to the system-level fixes in Section 11.
+
+**A common confusion.** Raising the bar is not the same as being the harshest reviewer. A reviewer who blocks everything slows the org; a bar-raiser makes the expected standard clear and easy to meet, through templates, checklists and examples.
+
+### 13. Responsible AI
+
+**The idea in one sentence.** Search, reco and ads systems allocate attention and money at population scale, so their harms are statistical and invisible per-user, and the leader's job is to make those harms measured and owned.
+
+**Building intuition.** A single biased hiring manager harms the candidates they meet, and those candidates can often tell. A ranking system that is slightly biased harms millions of people by a tiny amount each, and no individual can see it: a creator only sees that their video got fewer views, not that videos like theirs are systematically shown less. The harm only shows up in aggregate statistics. That is why it must be measured deliberately, because nobody will report it.
+
+**What a Staff+ leader should be fluent in.**
+
+| Risk | What it means | Example in discovery systems |
+| --- | --- | --- |
+| Disparate exposure | Some groups of creators or advertisers get systematically less visibility | Small creators rarely reach the first page |
+| Discriminatory ad delivery | Optimisation for predicted response can skew delivery by protected attributes, even with neutral targeting | A job ad targeted to everyone is mostly shown to one gender because the model predicts higher response |
+| Engagement versus wellbeing | Maximising clicks or watch time can promote content that is bad for users | Late-night autoplay of outrage content |
+| Feedback loops and popularity bias | Popular items get shown more, collect more clicks, and look even better to the model | New items never get enough exposure to be learned |
+| Privacy | Consent, retention, membership inference in embeddings | An attacker infers that a user was in the training data from their embedding |
+| LLM-specific risks | Hallucinated product claims, prompt injection through indexed content | A product page hides instructions that hijack an LLM shopping assistant |
+
+A few terms explained. *Neutral targeting* means the advertiser did not choose any protected attribute; the skew comes from the delivery model alone. *Membership inference* is an attack that tests whether a specific record was in the training data. *Prompt injection through indexed content* happens when text inside a retrieved document is read by an LLM as instructions. See [Chapter 33](./33_responsible_ai_fairness_and_llm_security.md) for the technical details and [Chapter 15](./15_computational_advertising.md) for ad delivery.
+
+**The key leadership move.** Make these risks *measured and owned*, with metrics and launch gates, rather than handled by ad hoc review. The diagram contrasts the two approaches.
+
+```mermaid
+flowchart TD
+    subgraph AdHoc
+    A1[Launch candidate] --> A2[Occasional manual review if someone remembers]
+    A2 --> A3[Harm found by press or regulators]
+    end
+    subgraph MeasuredAndOwned
+    B1[Launch candidate] --> B2[Exposure, delivery and privacy metrics computed automatically]
+    B2 --> B3[Launch gate with thresholds]
+    B3 -->|pass| B4[Ship with a named owner monitoring]
+    B3 -->|fail| B5[Fix or escalate with joint doc]
+    end
+```
+
+**A worked scenario.** An ads team launches a model that improves conversion for job ads. Targeting is unchanged and neutral. Three months later an external audit finds that senior engineering job ads are shown to men far more than women, because the model learned that men clicked such ads more in historical data. The leader's response has two parts. Short term: apply a delivery constraint for employment, housing and credit ads and notify legal. Long term, and this is the Staff+ move: add a delivery-skew metric for protected categories to the standard launch dashboard, set a threshold that blocks launch, and assign a named owner for the metric. Future launches are checked automatically, instead of relying on another audit to catch the next case.
+
+**Trade-offs.** Fairness constraints and wellbeing guardrails usually cost some short-term engagement or revenue. A leader should state that cost openly, in the executive language of Section 9, rather than pretending it is zero. Regulatory, reputational and long-term user-trust risks are part of the ROI calculation, even when they are hard to quantify.
+
+### Key takeaways
+
+- Staff and principal roles differ by archetype and by scope of leverage; impact is measured by how much better other teams and decisions become, not by personal output.
+- A credible roadmap sequences foundations, then consolidation, then bets, and ships something that pays for itself every half so it survives a reorg or a budget cut.
+- Build vs buy turns on differentiation, total cost of ownership and control over failure modes; exit cost is the most underestimated term, and "assemble" is often the right answer.
+- Research reaches production through staged gates with explicit kill criteria; killing ideas cheaply, and celebrating it, is a leadership outcome.
+- Stage risky bets as options, spend deliberation on one-way doors and move fast on two-way doors.
+- Talk to executives in their units: a translated metric chain, an honest range, a full-cost ROI and a one-page memo with the ask in the first sentence.
+- Escalate jointly and early, then disagree and commit wholeheartedly; in incidents, mitigate first and fix the system, not the people.
+- Raise the bar through norms that outlive you, and make responsible-AI risks measured and owned through metrics and launch gates.
 
 ## Question bank
 
