@@ -10,6 +10,9 @@ on:
       - "mkdocs-interviews.yml"
       - "landing/**"
       - "scripts/build_library.sh"
+      - "scripts/build_papers.py"
+      - "Papers/**"
+      - "mkdocs-papers.yml"
       - "requirements-docs.txt"
       - ".github/workflows/pages.yml"
   pull_request:
@@ -21,6 +24,9 @@ on:
       - "mkdocs-interviews.yml"
       - "landing/**"
       - "scripts/build_library.sh"
+      - "scripts/build_papers.py"
+      - "Papers/**"
+      - "mkdocs-papers.yml"
       - "requirements-docs.txt"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -46,7 +52,7 @@ jobs:
           cache-dependency-path: requirements-docs.txt
       - name: Install documentation dependencies
         run: python -m pip install -r requirements-docs.txt
-      - name: Build the library home page and both books, validating links
+      - name: Build the library home page, both books and the paper notes, validating links
         run: bash scripts/build_library.sh
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'

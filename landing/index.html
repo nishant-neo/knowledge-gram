@@ -16,6 +16,8 @@
       --torch-2: #f29a3d;
       --guide: #5b4fd6;
       --guide-2: #2f6fde;
+      --papers: #0f8f7e;
+      --papers-2: #34b3a0;
       --shadow: 0 1px 3px rgba(0, 0, 0, 0.05), 0 12px 32px rgba(30, 30, 60, 0.07);
     }
 
@@ -95,6 +97,8 @@
     }
 
     .book.guide { --a: var(--guide); --b: var(--guide-2); }
+
+    .book.papers { --a: var(--papers); --b: var(--papers-2); }
 
     .book:hover, .book:focus-visible {
       transform: translateY(-4px);
@@ -193,7 +197,7 @@
     <header>
       <p class="eyebrow">Knowledge Gram</p>
       <h1>A library for <span>ML engineers</span></h1>
-      <p class="lede">Two working books. One covers how to make PyTorch models fast. The other covers how to hire, or be hired as, a Staff or Principal engineer in retrieval, ranking, recommendation and LLMs.</p>
+      <p class="lede">Two working books and a shelf of paper notes. One book covers how to make PyTorch models fast; the other, how to hire or be hired as a Staff or Principal engineer in retrieval, ranking, recommendation and LLMs. The paper notes summarise the research behind both.</p>
     </header>
 
     <section class="books" aria-label="Books">
@@ -240,6 +244,27 @@
             <li>System design, ML coding from scratch and leadership</li>
           </ul>
           <span class="cta">Open the guide</span>
+        </div>
+      </a>
+      <a class="book papers" href="papers/">
+        <div class="cover">
+          <div class="kicker">Reference</div>
+          <h2>Paper Notes</h2>
+        </div>
+        <div class="body">
+          <p class="subtitle">Summaries of the papers behind modern retrieval and ranking</p>
+          <p class="desc">Detailed notes on industrial and research papers, grouped by topic, with equations, tables and cross-links between related papers.</p>
+          <ul class="stats">
+            <li>40 papers</li>
+            <li>8 topics</li>
+          </ul>
+          <ul class="topics">
+            <li>Embedding models: SBERT, E5, BGE-M3, Qwen3, Gemma, NV-Embed</li>
+            <li>Generative retrieval: OneRec, HSTU, semantic IDs, OneSearch</li>
+            <li>Rerankers, cross-encoders and distillation</li>
+            <li>ANN search, LLM relevance judgement and production systems</li>
+          </ul>
+          <span class="cta">Browse the notes</span>
         </div>
       </a>
     </section>

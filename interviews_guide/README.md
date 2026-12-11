@@ -141,7 +141,7 @@ flowchart LR
 
 ## Read in a browser
 
-This guide is one of two books in a small library. A home page links to it and to the [PyTorch Optimization](../pytorch-optimization/) book, and the logo at the top of every page returns there. When GitHub Pages is enabled for the repository, the library is published at [nishant-neo.github.io/knowledge-gram](https://nishant-neo.github.io/knowledge-gram/).
+This guide is part of a small library. A home page links to it, to the [PyTorch Optimization](../pytorch-optimization/) book and to the [Paper Notes](../papers/), and the logo at the top of every page returns there. When GitHub Pages is enabled for the repository, the library is published at [nishant-neo.github.io/knowledge-gram](https://nishant-neo.github.io/knowledge-gram/).
 
 **Locally, both books:** from the repository root, install the documentation tools once, then build and serve the library:
 
@@ -152,7 +152,7 @@ python -m pip install -r requirements-docs.txt
 scripts/build_library.sh --serve
 ```
 
-Open `http://127.0.0.1:8000/knowledge-gram/` and choose a book.
+Open `http://127.0.0.1:8000/knowledge-gram/` and choose a book or the paper notes. The paper notes are generated from the Obsidian notes in `Papers/` by `scripts/build_papers.py`, so edit the notes there.
 
 **Locally, this guide only, with live reload while editing:**
 
