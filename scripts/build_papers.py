@@ -281,7 +281,9 @@ def main():
     write_indexes(notes, output, source)
     shutil.copytree(os.path.join(ASSETS, "javascripts"), os.path.join(output, "assets", "javascripts"),
                     ignore=shutil.ignore_patterns("qa.js"))
+    topics = len({n.rel_dir.split("/")[0] for n in notes if n.rel_dir})
     print(f"Converted {len(notes)} notes into {output}")
+    print(f"PAPER_STATS {len(notes)} {topics}")
 
 
 if __name__ == "__main__":
