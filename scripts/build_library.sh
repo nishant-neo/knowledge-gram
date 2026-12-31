@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the library site: a landing page, both books and the paper notes.
+# Build the library site: a landing page, the books and the paper notes.
 #
 #   scripts/build_library.sh              build into ./site
 #   scripts/build_library.sh --serve      build into ./.preview and serve it at
@@ -26,6 +26,7 @@ mkdir -p "$out"
 
 "$PYTHON" -m mkdocs build --strict -f mkdocs.yml -d "$out/pytorch-optimization"
 "$PYTHON" -m mkdocs build --strict -f mkdocs-interviews.yml -d "$out/interviews"
+"$PYTHON" -m mkdocs build --strict -f mkdocs-language-modeling.yml -d "$out/language-modeling"
 stats=$("$PYTHON" scripts/build_papers.py Papers .papers_docs | tee /dev/stderr | grep "^PAPER_STATS")
 "$PYTHON" -m mkdocs build --strict -f mkdocs-papers.yml -d "$out/papers"
 # Fill the paper counts on the home page from the converted notes.

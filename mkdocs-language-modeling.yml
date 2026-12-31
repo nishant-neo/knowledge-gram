@@ -1,0 +1,61 @@
+site_name: Language Modeling from Scratch
+site_description: A text-first study companion to Stanford CS336, Spring 2026.
+site_url: https://nishant-neo.github.io/knowledge-gram/language-modeling/
+repo_url: https://github.com/nishant-neo/knowledge-gram
+edit_uri: edit/main/language_modeling_book/
+docs_dir: language_modeling_book
+site_dir: site-language-modeling
+
+theme:
+  name: material
+  font: false
+  features:
+    - navigation.footer
+    - navigation.top
+    - content.code.copy
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: blue grey
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: blue grey
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+extra:
+  homepage: ../
+
+markdown_extensions:
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.superfences
+
+extra_javascript:
+  - assets/mathjax.js
+  - https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-mml-chtml.js
+
+validation:
+  nav:
+    omitted_files: warn
+  links:
+    anchors: warn
+
+nav:
+  - Start here: README.md
+  - "1. Text, tokens, and prediction": chapters/01-tokens.md
+  - "2. Accounting for training": chapters/02-accounting.md
+  - "3. Transformer architecture": chapters/03-architecture.md
+  - "4. Hardware and kernels": chapters/04-kernels.md
+  - "5. Distributed training": chapters/05-parallelism.md
+  - "6. Scaling and inference": chapters/06-scaling-inference.md
+  - "7. Evaluation and data": chapters/07-evaluation-data.md
+  - "8. Post-training and multimodality": chapters/08-post-training.md

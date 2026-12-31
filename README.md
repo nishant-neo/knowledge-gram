@@ -6,6 +6,7 @@ A personal library for ML engineering, readable as a website or as an Obsidian v
 | --- | --- | --- | --- |
 | PyTorch Optimization (book) | `pytorch_optimization_book/` | `mkdocs.yml` | `/pytorch-optimization/` |
 | Interviews Guide (book) | `interviews_guide/` | `mkdocs-interviews.yml` | `/interviews/` |
+| Language Modeling from Scratch (book) | `language_modeling_book/` | `mkdocs-language-modeling.yml` | `/language-modeling/` |
 | Paper Notes | `Papers/` | `mkdocs-papers.yml` | `/papers/` |
 | Library home page | `landing/index.html` | — | `/` |
 
@@ -68,6 +69,7 @@ Tips:
 
 - **PyTorch Optimization:** edit files in `pytorch_optimization_book/`. Navigation is defined in `mkdocs.yml`.
 - **Interviews Guide:** edit files in `interviews_guide/`. Navigation is defined in `mkdocs-interviews.yml`; a new chapter must be added there and linked from `interviews_guide/README.md`. The question-card interface depends on the question format described in `interviews_guide/chapters/00_how_to_use_this_guide.md` (`#### QNN.k — Title`, then a `` `Level: …` `` line, `**Ask:**`, `**Listen for:**`, a collapsed model answer, follow-ups and red flags).
+- **Language Modeling from Scratch:** edit files in `language_modeling_book/`. Its homepage maps chapters to the official CS336 lectures; keep that map and `mkdocs-language-modeling.yml` in sync.
 
 For live reloading while editing a single book, serve just that book:
 
@@ -85,7 +87,7 @@ The workflow `.github/workflows/pages.yml` builds the whole library and deploys 
 2. Push to `main`, or run **Deploy books to GitHub Pages** manually from the **Actions** tab.
 3. The library is published at <https://nishant-neo.github.io/knowledge-gram/>.
 
-A Pages site can be public even when the repository is private, and Pages for private repositories requires a paid GitHub plan. Review the content before enabling it. If the repository owner or name changes, update `site_url` in the three `mkdocs*.yml` files.
+A Pages site can be public even when the repository is private, and Pages for private repositories requires a paid GitHub plan. Review the content before enabling it. If the repository owner or name changes, update `site_url` in all `mkdocs*.yml` files.
 
 ## Open as an Obsidian vault
 
@@ -96,13 +98,15 @@ Open the repository folder (or any of the book folders) with **Open folder as va
 ```text
 .github/workflows/pages.yml   GitHub Pages build and deploy
 landing/index.html            library home page
-scripts/build_library.sh      builds the home page, both books and the paper notes
+scripts/build_library.sh      builds the home page, books and paper notes
 scripts/build_papers.py       converts Obsidian paper notes to MkDocs pages
 mkdocs.yml                    PyTorch Optimization site config
 mkdocs-interviews.yml         Interviews Guide site config
+mkdocs-language-modeling.yml  Language Modeling from Scratch site config
 mkdocs-papers.yml             Paper Notes site config
 pytorch_optimization_book/    PyTorch Optimization sources
 interviews_guide/             Interviews Guide sources
+language_modeling_book/       Language Modeling from Scratch sources
 Papers/                       paper notes (Obsidian)
 Core ML/                      other notes (Obsidian, not published)
 requirements-docs.txt         pinned MkDocs and Material versions

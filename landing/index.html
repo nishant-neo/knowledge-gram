@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Knowledge Gram: a library for ML engineers</title>
-  <meta name="description" content="Two books: PyTorch Optimization, and an interviews guide for Staff and Principal ML engineers in retrieval, ranking, recommendation and LLMs.">
+  <meta name="description" content="Three books on PyTorch optimization, Staff and Principal ML interviews, and language modeling from scratch, plus research paper notes.">
   <style>
     :root {
       --bg: #f7f7fb;
@@ -16,6 +16,8 @@
       --torch-2: #f29a3d;
       --guide: #5b4fd6;
       --guide-2: #2f6fde;
+      --lm: #9c3b64;
+      --lm-2: #b44852;
       --papers: #0f8f7e;
       --papers-2: #34b3a0;
       --shadow: 0 1px 3px rgba(0, 0, 0, 0.05), 0 12px 32px rgba(30, 30, 60, 0.07);
@@ -97,6 +99,8 @@
     }
 
     .book.guide { --a: var(--guide); --b: var(--guide-2); }
+
+    .book.lm { --a: var(--lm); --b: var(--lm-2); }
 
     .book.papers { --a: var(--papers); --b: var(--papers-2); }
 
@@ -197,10 +201,10 @@
     <header>
       <p class="eyebrow">Knowledge Gram</p>
       <h1>A library for <span>ML engineers</span></h1>
-      <p class="lede">Two working books and a shelf of paper notes. One book covers how to make PyTorch models fast; the other, how to hire or be hired as a Staff or Principal engineer in retrieval, ranking, recommendation and LLMs. The paper notes summarise the research behind both.</p>
+      <p class="lede">Three books and a shelf of paper notes. Learn to make PyTorch models fast, prepare for Staff and Principal ML interviews, or study how language models are built from scratch.</p>
     </header>
 
-    <section class="books" aria-label="Books">
+    <section class="books" aria-label="Books and references">
       <a class="book torch" href="pytorch-optimization/">
         <div class="cover">
           <div class="kicker">Book one</div>
@@ -246,6 +250,23 @@
           <span class="cta">Open the guide</span>
         </div>
       </a>
+      <a class="book lm" href="language-modeling/">
+        <div class="cover">
+          <div class="kicker">Book three</div>
+          <h2>Language Modeling from Scratch</h2>
+        </div>
+        <div class="body">
+          <p class="subtitle">A text-first study companion to Stanford CS336</p>
+          <p class="desc">Follow the Spring 2026 class from byte-pair tokenization to post-training, with worked examples and links to the official lecture materials.</p>
+          <ul class="topics">
+            <li>Transformers, attention alternatives and mixture of experts</li>
+            <li>Accelerators, Triton and distributed training</li>
+            <li>Scaling, inference, evaluation and data</li>
+            <li>Supervised fine-tuning, RL and multimodality</li>
+          </ul>
+          <span class="cta">Open the book</span>
+        </div>
+      </a>
       <a class="book papers" href="papers/">
         <div class="cover">
           <div class="kicker">Reference</div>
@@ -270,7 +291,7 @@
     </section>
 
     <footer>
-      Source on <a href="https://github.com/nishant-neo/knowledge-gram">GitHub</a>. Both books also open as Obsidian vaults.
+      Source on <a href="https://github.com/nishant-neo/knowledge-gram">GitHub</a>. The books also open as Obsidian vaults.
     </footer>
   </main>
 </body>
